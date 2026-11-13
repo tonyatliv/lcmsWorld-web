@@ -1,0 +1,331 @@
+
+/**
+ * Grid tile rendering (S8, B7). One R32F 2D array texture GRID_W x GRID_H x LAYERS,
+ * one R32F texture (GRID_H x LAYERS) for row_rt. A tile owns a layer slot.
+ * Shared mesh: GRID_W x GRID_H vertices (col,row,skirt) + skirt ring.
+ */
+
+export const GRID_W = 128;
+export const GRID_H = 64;
+export const HEIGHT = 0.35;
+
+import { FRAG_COMMON, HEIGHT_FN } from "./shaders.ts";
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+precision highp sampler2D;
+in vec3 aMesh; // col, row, skirt flag
+uniform mat4 uVP;
+// per tile (computed in doubles on the CPU, cast here)
+uniform vec3 uOrigin;        // tile corner in world (camera-relative)
+uniform float uCellX;        // world units per m/z cell
+uniform float uWorldPerSec;  // world units per second
+uniform ivec2 uSize;         // tile w,h
+uniform int uLayer;
+uniform float uExtent;       // tile time extent in world units (rt_max - rt_min)
+// globals
+uniform sampler2DArray uGrid;
+uniform sampler2D uRowRt;
+${HEIGHT_FN}
+out vec3 vWorld;
+out float vColorCoord;
+
+void main() {
+  int col = min(int(aMesh.x), uSize.x - 1);
+  int row = min(int(aMesh.y), uSize.y - 1);
+  float x;
+  if (aMesh.x <= 0.0) x = 0.0;
+  else if (aMesh.x >= float(uSize.x - 1)) x = float(uSize.x) * uCellX;
+  else x = (aMesh.x + 0.5) * uCellX;
+  float z;
+  if (aMesh.y <= 0.0) z = 0.0;
+  else if (aMesh.y >= float(uSize.y - 1)) z = uExtent;
+  else z = texelFetch(uRowRt, ivec2(row, uLayer), 0).r * uWorldPerSec;
+  float t = heightT(texelFetch(uGrid, ivec3(col, row, uLayer), 0).r);
+  float y = aMesh.z > 0.0 ? 0.0 : t * uHEIGHT * uSy;
+  vColorCoord = t / uTClampN;
+  vec3 world = uOrigin + vec3(x, y, z);
+  vWorld = world;
+  gl_Position = uVP * vec4(world, 1.0);
+}
+`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec3 vWorld;
+in float vColorCoord;
+out vec4 outColor;
+${FRAG_COMMON}
+void main() { outColor = shaded(vWorld, vColorCoord); }
+`;
+
+/** Control-point table (t, rgba) -> 256x1 RGBA8 ramp texture (S8 step 5). */
+const RAMP_STOPS: [number, [number, number, number]][] = [
+  [0.0, [0.05, 0.05, 0.25]],
+  [0.2, [0.0, 0.6, 0.9]],
+  [0.4, [0.1, 0.8, 0.25]],
+  [0.6, [0.95, 0.9, 0.1]],
+  [0.8, [0.95, 0.2, 0.1]],
+  [1.0, [1.0, 1.0, 1.0]],
+];
+
+export function rampTextureData(): Uint8Array {
+  const out = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let a = RAMP_STOPS[0];
+    let b = RAMP_STOPS[RAMP_STOPS.length - 1];
+    for (let s = 0; s < RAMP_STOPS.length - 1; s++) {
+      if (t >= RAMP_STOPS[s][0] && t <= RAMP_STOPS[s + 1][0]) {
+        a = RAMP_STOPS[s];
+        b = RAMP_STOPS[s + 1];
+        break;
+      }
+    }
+    const f = (t - a[0]) / Math.max(1e-9, b[0] - a[0]);
+    for (let c = 0; c < 3; c++) {
+      out[i * 4 + c] = Math.round((a[1][c] + (b[1][c] - a[1][c]) * f) * 255);
+    }
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+export class GridRenderer {
+  readonly layers: number;
+  private readonly gl: WebGL2RenderingContext;
+  private readonly program: WebGLProgram;
+  private readonly vao: WebGLVertexArrayObject;
+  private readonly indexCount: number;
+  private readonly gridTex: WebGLTexture;
+  private readonly rowRtTex: WebGLTexture;
+  private readonly rampTex: WebGLTexture;
+  private readonly free: number[];
+  private readonly u: Record<string, WebGLUniformLocation | null> = {};
+
+  private constructor(gl: WebGL2RenderingContext) {
+    this.gl = gl;
+    const maxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number;
+    this.layers = Math.min(2048, maxLayers);
+    this.program = this.link(VERT_SRC, FRAG_SRC);
+    for (const name of [
+      "uVP", "uOrigin", "uCellX", "uWorldPerSec", "uSize", "uLayer", "uExtent",
+      "uGrid", "uRowRt", "uGain", "uClampN", "uTClampN", "uMode",
+      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightDir", "uFlatLighting",
+    ]) {
+      this.u[name] = gl.getUniformLocation(this.program, name);
+    }
+    const mesh = this.buildMesh();
+    this.vao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.vao);
+    const vbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(this.program, "aMesh");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+    const ibo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    this.indexCount = mesh.indices.length;
+
+    this.gridTex = this.makeArrayTexture();
+    this.rowRtTex = this.makeRowRtTexture();
+    this.rampTex = this.makeRampTexture();
+    this.free = [];
+    for (let i = this.layers - 1; i >= 0; i--) this.free.push(i);
+  }
+
+  static create(gl: WebGL2RenderingContext): GridRenderer {
+    return new GridRenderer(gl);
+  }
+
+  private link(vs: string, fs: string): WebGLProgram {
+    const gl = this.gl;
+    const compile = (type: number, src: string): WebGLShader => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        throw new Error(`grid shader: ${gl.getShaderInfoLog(s)}`);
+      }
+      return s;
+    };
+    const p = gl.createProgram()!;
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(`grid link: ${gl.getProgramInfoLog(p)}`);
+    }
+    return p;
+  }
+
+  private makeArrayTexture(): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R32F, GRID_W, GRID_H, this.layers);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return tex;
+  }
+
+  private makeRowRtTexture(): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, GRID_H, this.layers);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    const zero = new Float32Array(GRID_H * this.layers);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, GRID_H, this.layers, gl.RED, gl.FLOAT, zero);
+    return tex;
+  }
+
+  private makeRampTexture(): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 256, 1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, rampTextureData());
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return tex;
+  }
+
+  /** GRID_W x GRID_H quad grid + skirt ring (S8 step 2). */
+  private buildMesh(): { vertices: Float32Array; indices: Uint32Array } {
+    const verts: number[] = [];
+    const idx: number[] = [];
+    const vi = (c: number, r: number) => r * GRID_W + c;
+    for (let r = 0; r < GRID_H; r++) {
+      for (let c = 0; c < GRID_W; c++) verts.push(c, r, 0);
+    }
+    for (let r = 0; r < GRID_H - 1; r++) {
+      for (let c = 0; c < GRID_W - 1; c++) {
+        const a = vi(c, r);
+        const b = vi(c + 1, r);
+        const d = vi(c, r + 1);
+        const e = vi(c + 1, r + 1);
+        idx.push(a, b, e, a, e, d);
+      }
+    }
+    const ring: number[] = [];
+    for (let c = 0; c < GRID_W; c++) ring.push(vi(c, 0));
+    for (let r = 1; r < GRID_H; r++) ring.push(vi(GRID_W - 1, r));
+    for (let c = GRID_W - 2; c >= 0; c--) ring.push(vi(c, GRID_H - 1));
+    for (let r = GRID_H - 2; r >= 1; r--) ring.push(vi(0, r));
+    const skirtBase = GRID_W * GRID_H;
+    for (const v of ring) {
+      verts.push(v % GRID_W, Math.floor(v / GRID_W), 1);
+    }
+    for (let i = 0; i < ring.length; i++) {
+      const b0 = ring[i];
+      const b1 = ring[(i + 1) % ring.length];
+      const r0 = skirtBase + i;
+      const r1 = skirtBase + ((i + 1) % ring.length);
+      idx.push(b0, r0, r1, b0, r1, b1);
+    }
+    return { vertices: new Float32Array(verts), indices: new Uint32Array(idx) };
+  }
+
+  allocLayer(): number | null {
+    return this.free.pop() ?? null;
+  }
+
+  freeLayer(layer: number): void {
+    this.free.push(layer);
+  }
+
+  /** Install a worker-produced padded plane (128*64) + padded rowRt (64) into a layer. */
+  uploadPlane(layer: number, plane: Float32Array, rowRt: Float32Array): void {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.gridTex);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, GRID_W, GRID_H, 1, gl.RED, gl.FLOAT, plane);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.rowRtTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, layer, GRID_H, 1, gl.RED, gl.FLOAT, rowRt);
+  }
+
+  draw(
+    vp: Float32Array,
+    tile: GridDrawInfo,
+    layer: number,
+    cellX: number,
+    worldPerSec: number,
+    originX: number,
+    originZ: number,
+    ui: GridUniforms,
+  ): void {
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.uniformMatrix4fv(this.u.uVP, false, vp);
+    gl.uniform3f(this.u.uOrigin, originX, 0, originZ);
+    gl.uniform1f(this.u.uCellX, cellX);
+    gl.uniform1f(this.u.uWorldPerSec, worldPerSec);
+    gl.uniform2i(this.u.uSize, tile.gridW, tile.gridH);
+    gl.uniform1i(this.u.uLayer, layer);
+    gl.uniform1f(this.u.uExtent, (tile.rtMax - tile.rtMin) * worldPerSec);
+    this.setSharedUniforms(ui);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.gridTex);
+    gl.uniform1i(this.u.uGrid, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.rowRtTex);
+    gl.uniform1i(this.u.uRowRt, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.rampTex);
+    gl.uniform1i(this.u.uRamp, 2);
+    gl.bindVertexArray(this.vao);
+    gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_INT, 0);
+    gl.bindVertexArray(null);
+  }
+
+  private setSharedUniforms(ui: GridUniforms): void {
+    const gl = this.gl;
+    gl.uniform1f(this.u.uGain, ui.gain);
+    gl.uniform1f(this.u.uClampN, ui.clampN);
+    gl.uniform1f(this.u.uTClampN, tOf(ui.clampN, ui.mode, ui.intensityMax));
+    gl.uniform1i(this.u.uMode, ui.mode);
+    gl.uniform1f(this.u.uIntensityMax, ui.intensityMax);
+    gl.uniform1f(this.u.uSy, ui.sy);
+    gl.uniform1f(this.u.uHEIGHT, HEIGHT);
+    gl.uniform3f(this.u.uLightDir, 0.4, 0.9, 0.3);
+    gl.uniform1f(this.u.uFlatLighting, ui.flatLighting ? 1 : 0);
+  }
+
+  /** Shared GPU state for other programs that reuse the ramp texture. */
+  get rampTexture(): WebGLTexture {
+    return this.rampTex;
+  }
+}
+
+export interface GridUniforms {
+  gain: number;
+  clampN: number;
+  mode: number; // 0 linear, 1 sqrt, 2 log
+  intensityMax: number;
+  sy: number;
+  flatLighting: boolean;
+}
+
+export interface GridDrawInfo {
+  gridW: number;
+  gridH: number;
+  mzMin: number;
+  mzMax: number;
+  rtMin: number;
+  rtMax: number;
+}
+
+export function tOf(n: number, mode: number, intensityMax: number): number {
+  if (mode === 0) return n;
+  if (mode === 1) return Math.sqrt(n);
+  return Math.log2(1 + n * intensityMax) / Math.log2(1 + intensityMax);
+}

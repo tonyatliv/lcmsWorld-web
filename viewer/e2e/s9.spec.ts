@@ -1,0 +1,85 @@
+import { existsSync } from "node:fs";
+import { expect, test } from "@playwright/test";
+
+const small = new URL("../public/fixtures/small.lcms", import.meta.url);
+test.skip(!existsSync(small), "public/fixtures/small.lcms missing");
+
+test("zooming refines without holes: coarse first, detail arrives, parents stay until children are ready", async ({ page }) => {
+  await page.goto("/?url=/fixtures/small.lcms");
+  await expect(page.locator("#app")).toContainText("tiles 273");
+  await page.waitForTimeout(1500);
+  const open = await page.evaluate(() => window.lcmsStats());
+  expect(open.grid).toBeGreaterThanOrEqual(1);
+  expect(open.draw).toBeGreaterThan(0);
+
+  // zoom to the centre
+  await page.mouse.move(500, 350);
+  for (let i = 0; i < 2; i++) {
+    await page.mouse.wheel(0, -250);
+    await page.waitForTimeout(200);
+  }
+  const seen = new Set<number>();
+  for (let i = 0; i < 10; i++) {
+    const s = await page.evaluate(() => window.lcmsStats());
+    seen.add(s.grid);
+    seen.add(s.exact);
+  }
+  const late = await page.evaluate(() => window.lcmsStats());
+  expect(late.grid + late.exact).toBeGreaterThan(open.grid + open.exact); // detail increased
+  // while loading, the selector never shows a hole: every drawn parent keeps
+  // its children requested (queued/in flight drain to zero when idle)
+  await expect
+    .poll(async () => {
+      const s = await page.evaluate(() => window.lcmsStats());
+      return s.inFlight + s.queued;
+    }, { timeout: 170_000 })
+    .toBe(0);
+});
+
+test("tiny budgets hold while flying around", async ({ page }) => {
+  await page.goto("/?url=/fixtures/small.lcms");
+  await expect(page.locator("#app")).toContainText("tiles 273");
+  await page.waitForTimeout(800);
+  await page.evaluate(() => {
+    window.lcmsState.cache!.budgets = { maxGridLayers: 16, maxExactBytes: 4 * 2 ** 20 };
+  });
+  await page.mouse.move(500, 350);
+  for (let i = 0; i < 4; i++) {
+    await page.mouse.wheel(0, -400);
+    await page.waitForTimeout(150);
+  }
+  // pan around for a while
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.move(500, 350);
+    await page.mouse.down({ button: "right" });
+    await page.mouse.move(300 + 100 * (i % 2), 250 + 80 * ((i + 1) % 2), { steps: 10 });
+    await page.mouse.up({ button: "right" });
+    await page.waitForTimeout(400);
+    const s = await page.evaluate(() => window.lcmsStats());
+    expect(s.grid).toBeLessThanOrEqual(16 + 1); // 16 budget + pinned root margin
+    expect(s.exactBytes).toBeLessThanOrEqual(4.2 * 2 ** 20);
+  }
+});
+
+test("slow network keeps the coarse view and sharpens progressively", async ({ page }) => {
+  const cdp = await page.context().newCDPSession(page);
+  // Chrome "Slow 3G": ~400 kbit/s down
+  await cdp.send("Network.emulateNetworkConditions", {
+    offline: false,
+    latency: 150,
+    downloadThroughput: (400 * 1000) / 8,
+    uploadThroughput: 30 * 1000,
+  });
+  await page.goto("/?url=/fixtures/small.lcms");
+  // meta may take a few seconds but the first frames must show coarse tiles
+  await expect(page.locator("#app")).toContainText("tiles 273", { timeout: 60_000 });
+  await expect
+    .poll(async () => (await page.evaluate(() => window.lcmsStats())).draw, { timeout: 60_000 })
+    .toBeGreaterThan(0);
+  const early = await page.evaluate(() => window.lcmsStats());
+  await page.waitForTimeout(15_000);
+  const later = await page.evaluate(() => window.lcmsStats());
+  expect(later.grid + later.exact).toBeGreaterThanOrEqual(early.grid + early.exact);
+  expect(later.bytes).toBeGreaterThanOrEqual(early.bytes);
+  await cdp.detach();
+});

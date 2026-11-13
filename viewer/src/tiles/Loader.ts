@@ -1,0 +1,188 @@
+import type { TileIndex } from "../format/tidx.ts";
+import type { FetchReply, FetchRequest } from "../workers/tileWorker.ts";
+
+export type LoaderSource = { url: string } | { blob: Blob };
+
+interface QueueItem {
+  idx: number;
+  priority: number;
+  retries: number;
+}
+
+interface Inflight {
+  reqId: number;
+  idx: number;
+  worker: number;
+  retries: number;
+  cancelled: boolean;
+}
+
+/**
+ * 3-worker tile fetch pool (B7): priority queue rebuilt each frame, unwanted
+ * queued requests dropped, unwanted in-flight HTTP aborted, at most 6 in
+ * flight, one retry on error then the tile is marked failed for 10 s.
+ */
+export class TileLoader {
+  readonly maxInFlight: number;
+  bytesFetched = 0;
+  onDone: (idx: number, reply: FetchReply) => void = () => {};
+
+  private workers: Worker[] = [];
+  private idle: number[] = [];
+  private queue: QueueItem[] = [];
+  private queued = new Set<number>();
+  private inflight = new Map<number, Inflight>();
+  private byIdx = new Map<number, Inflight>();
+  private failedUntil = new Map<number, number>();
+  private reqIdSeq = 1;
+  private disposed = false;
+
+  private source: LoaderSource;
+  private tidx: TileIndex;
+
+  constructor(
+    source: LoaderSource,
+    tidx: TileIndex,
+    scanTable: { scanIds: Int32Array; rtStart: Float64Array; rtEnd: Float64Array },
+    nWorkers = 3,
+    maxInFlight = 6,
+  ) {
+    this.source = source;
+    this.tidx = tidx;
+    this.maxInFlight = maxInFlight;
+    for (let i = 0; i < nWorkers; i++) {
+      const w = new Worker(new URL("../workers/tileWorker.ts", import.meta.url), {
+        type: "module",
+      });
+      w.postMessage({
+        kind: "init",
+        scanIds: scanTable.scanIds.slice(),
+        rtStart: scanTable.rtStart.slice(),
+        rtEnd: scanTable.rtEnd.slice(),
+      });
+      w.onmessage = (ev: MessageEvent) => this.handleReply(ev.data as FetchReply);
+      w.onerror = () => {};
+      this.workers.push(w);
+      this.idle.push(i);
+    }
+  }
+
+  failed(idx: number, now = Date.now()): boolean {
+    const until = this.failedUntil.get(idx);
+    if (until === undefined) return false;
+    if (until <= now) {
+      this.failedUntil.delete(idx);
+      return false;
+    }
+    return true;
+  }
+
+  get inFlight(): number {
+    return this.inflight.size;
+  }
+
+  get pending(): number {
+    return this.queue.length;
+  }
+
+  isResidentLike = (idx: number): boolean => idx < 0; // set by the controller (cache.has)
+
+  /** Rebuild the queue from the selector's wanted list each frame. */
+  sync(wanted: { idx: number; priority: number }[]): void {
+    const wantedIds = new Set<number>();
+    const now = Date.now();
+    const fresh: QueueItem[] = [];
+    for (const w of wanted) {
+      if (this.isResidentLike(w.idx)) continue;
+      if (this.failed(w.idx, now)) continue;
+      if (wantedIds.has(w.idx)) continue;
+      wantedIds.add(w.idx);
+      const fly = this.byIdx.get(w.idx);
+      if (fly !== undefined) continue; // still occupying its worker
+      fresh.push({ idx: w.idx, priority: w.priority, retries: fly ? fly.retries : 0 });
+    }
+    fresh.sort((a, b) => b.priority - a.priority);
+    this.queue = fresh;
+    this.queued = new Set(fresh.map((q) => q.idx));
+    // abort in-flight requests that are no longer wanted (roots stay: the
+    // controller always lists them while they load)
+    for (const fly of [...this.inflight.values()]) {
+      if (!wantedIds.has(fly.idx) && !this.isRoot(fly.idx)) {
+        this.cancel(fly);
+      }
+    }
+    this.pump();
+  }
+
+  isRoot: (idx: number) => boolean = (idx) => idx < this.tidx.rootCount;
+
+  private cancel(fly: Inflight): void {
+    // stays in inflight until its reply arrives, so the worker returns to idle
+    fly.cancelled = true;
+    this.workers[fly.worker].postMessage({ kind: "cancel", id: fly.reqId });
+  }
+
+  private pump(): void {
+    while (this.inflight.size < this.maxInFlight && this.queue.length > 0 && this.idle.length > 0) {
+      const item = this.queue.shift()!;
+      this.queued.delete(item.idx);
+      if (this.byIdx.has(item.idx)) continue;
+      const worker = this.idle.pop()!;
+      const reqId = this.reqIdSeq++;
+      const rec = this.tidx;
+      const req: FetchRequest = {
+        id: reqId,
+        kind: rec.kind[item.idx] === 0 ? "grid" : "exact",
+        encoding: rec.encoding[item.idx],
+        offset: rec.offset[item.idx],
+        length: rec.length[item.idx],
+        rawLength: rec.rawLength[item.idx],
+        source: this.source,
+        mzMin: rec.mzMin[item.idx],
+        rtMin: rec.rtMin[item.idx],
+      };
+      const fly: Inflight = { reqId, idx: item.idx, worker, retries: item.retries, cancelled: false };
+      this.inflight.set(reqId, fly);
+      this.byIdx.set(item.idx, fly);
+      this.workers[worker].postMessage({ kind: "fetch", req });
+    }
+  }
+
+  private handleReply(reply: FetchReply): void {
+    const fly = this.inflight.get(reply.id);
+    if (fly === undefined) return; // stale
+    this.inflight.delete(reply.id);
+    if (this.byIdx.get(fly.idx) === fly) this.byIdx.delete(fly.idx);
+    this.idle.push(fly.worker);
+    if (fly.cancelled) return; // aborted: reply dropped
+    if ("ok" in reply && reply.ok === true) {
+      this.bytesFetched += reply.bytes;
+      this.onDone(fly.idx, reply);
+    } else {
+      const err = "err" in reply ? reply.err : "unknown";
+      if (err === "aborted") {
+        this.pump();
+        return;
+      }
+      if (fly.retries < 1) {
+        this.queue.push({ idx: fly.idx, priority: 1e6, retries: 1 });
+        this.queue.sort((a, b) => b.priority - a.priority);
+        this.queued.add(fly.idx);
+      } else {
+        this.failedUntil.set(fly.idx, Date.now() + 10_000);
+      }
+      this.onDone(fly.idx, reply);
+    }
+    this.pump();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const w of this.workers) w.terminate();
+    this.workers = [];
+    this.queue = [];
+    this.inflight.clear();
+    this.byIdx.clear();
+  }
+}

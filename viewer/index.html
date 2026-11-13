@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>lcmsWorld viewer</title>
+    <style>
+      body { margin: 0; background: #0e1013; color: #cfd6dd; font-family: system-ui, sans-serif; }
+      #stage { position: relative; }
+      #axes { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+      .tick { position: absolute; width: 6px; height: 6px; border-left: 1px solid #7c8794; border-bottom: 1px solid #7c8794; transform: translate(-50%, -50%); }
+      .label { position: absolute; font: 11px monospace; color: #9fb0c0; }
+      .axis-title { position: absolute; font: 12px monospace; color: #cfd6dd; }
+      #panel { position: fixed; left: 8px; top: 8px; z-index: 5; background: #171a20d9; border: 1px solid #2a2f38; border-radius: 6px; padding: 4px 10px 8px; max-width: 330px; }
+      #panel summary { cursor: pointer; font: 12px monospace; color: #9fb0c0; }
+      .ctl { display: block; font: 12px monospace; margin: 5px 0; }
+      .ctl > span:first-child { display: inline-block; width: 118px; }
+      .ctl input[type="range"] { width: 130px; vertical-align: middle; }
+      .ctl .val { display: inline-block; width: 52px; text-align: right; color: #9fb0c0; }
+      #readout { white-space: pre; font: 13px monospace; color: #ffd766; position: fixed; right: 12px; top: 12px; text-align: right; z-index: 5; }
+      #status { white-space: pre; font: 12px monospace; color: #7c8794; padding: 4px 8px; }
+    </style>
+  </head>
+  <body>
+    <div id="panel"></div>
+    <div id="readout"></div>
+    <div id="status"></div>
+    <div id="app"></div>
+    <p>
+      <input type="file" id="file" accept=".lcms,.mzML,.mzXML,.xml,.gz" />
+      drop a .lcms to open it, or an mzML to build it in the tab
+      <button id="savelcms" style="display:none">Save .lcms</button>
+      <a id="demo" href="?url=demo/small.lcms" style="color:#7fb3ff">Load demo</a>
+    </p>
+    <div id="buildbar" style="display:none; gap:8px; align-items:center; padding:0 8px">
+      <progress id="buildprog" max="100" value="0" style="width:40%"></progress>
+      <span id="buildtext" style="font:12px monospace"></span>
+      <button id="buildcancel">Cancel</button>
+    </div>
+    <div id="stored" style="font:12px monospace; padding:4px 8px"></div>
+    <div id="stage">
+      <canvas id="gl" style="width: 100%; height: 70vh; display: block; background: #14161a"></canvas>
+      <div id="axes"></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

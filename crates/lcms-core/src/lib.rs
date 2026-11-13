@@ -1,0 +1,10 @@
+// lcms-core: streaming mzML reader, LOD builder, .lcms writer/reader.
+// Builds for both native and wasm32-unknown-unknown.
+
+pub mod builder;
+pub mod consts;
+pub mod format;
+pub mod mzml;
+pub mod reader;
+pub mod synth;
+pub mod verify;

@@ -1,0 +1,46 @@
+# Instructions for coding agents
+
+This project is built stage by stage from `PLAN.md`. That file is the single source of truth.
+
+## Before doing anything
+
+1. Read `PLAN.md` Part A5 (standing rules) and Part D (supervisor protocol).
+2. Read `PROGRESS.md` (if it exists) to find the current stage. If it does not exist, the
+   current stage is S0.
+3. Read only the current stage in Part C, plus the sections of Part B that the stage names.
+   Do not load the whole plan unless your context window is at least 64k tokens.
+
+## Rules that are never broken
+
+- Work on one stage at a time. Do not start the next stage until every "Done when" item of the
+  current one passes, with the command output shown.
+- Part B (file format, constants, algorithms) is normative. Do not change it. If it seems wrong
+  or impossible, stop and report; do not work around it.
+- Use only the dependencies listed in Part B. Do not add others.
+- When a design decision is not covered by the plan, read the original C++ source under
+  `$LCMS_CPP_SRC` (Part F maps features to files), follow it, and record the decision in
+  `DECISIONS.md`.
+- `$LCMS_CPP_SRC` and `$LCMS_TESTDATA` are read-only. Never write, move or delete there.
+- Never build or edit under `/mnt/`. The working copy is `~/dev/lcmsworld-web`.
+- No silent fallbacks, no stubbed functions, no skipped or deleted tests to make a stage pass.
+  A check that cannot be run is reported as "not run", with the reason.
+- Do not commit or push unless the user asks.
+- No network access except package installs and `localhost`.
+
+## Commands
+
+- Rust: `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace -- -D warnings`, `cargo fmt --check`
+- Viewer: `cd viewer && npm ci && npm run build && npm test`
+- Machine setup: `bash scripts/setup-machine.sh`
+
+## Paths (environment variables; always quote them, the Dropbox path has spaces)
+
+- `LCMS_TESTDATA` (default `/mnt/d/mzml`): real mzML test files
+- `LCMS_CPP_SRC` (default `/mnt/d/Dropbox/lcmsworld/lcmsWorld/src`)
+- `LCMS_DROPBOX` (default `/mnt/d/Dropbox/lcmsworld`)
+
+## Reporting
+
+At the end of a stage, update `PROGRESS.md` with: the stage, each "Done when" item and its
+result (pass / fail / not run), the commands run, and anything the next stage needs to know.
+The user is new to Rust: explain Rust-specific errors briefly.

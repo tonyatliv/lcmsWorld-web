@@ -1,0 +1,467 @@
+//! Structural and fidelity verification (PLAN.md Part C, S5 step 2).
+
+use crate::format::{self, ExactTile, TILE_KIND_EXACT, TILE_KIND_GRID};
+use crate::mzml::{self, MzmlReader};
+use crate::reader::{ByteSource, LcmsFile};
+
+#[derive(Debug, thiserror::Error)]
+pub enum VerifyError {
+    #[error("reader error: {0}")]
+    Read(#[from] crate::reader::ReadError),
+    #[error("source mzml error: {0}")]
+    Mzml(#[from] mzml::MzmlError),
+    #[error("format error: {0}")]
+    Format(#[from] format::FormatError),
+    #[error("meta options min_intensity {0:?} but verify was not given the same filter")]
+    FilterMismatch(String),
+    #[error("scan {index} (rt {rt}): mzML {mzml_count} points / hash {mzml_hash:#018x}, file {file_count} points / hash {file_hash:#018x}")]
+    ScanMismatch {
+        index: usize,
+        rt: f64,
+        mzml_count: u64,
+        file_count: u64,
+        mzml_hash: u64,
+        file_hash: u64,
+    },
+    #[error("scan {index} (rt {rt}): file rt {file_rt} != mzML rt {mzml_rt}")]
+    RtMismatch {
+        index: usize,
+        rt: f64,
+        file_rt: f64,
+        mzml_rt: f64,
+    },
+    #[error("mzML has {mzml} MS1 scans but the file's scan table has {file}")]
+    ScanCountMismatch { mzml: u64, file: u64 },
+    #[error("{count} structural problems found (see printed list)")]
+    Structure { count: usize },
+}
+
+/// 64-bit order-sensitive hash of one point, combined per point with
+/// wrapping addition (B-fidelity spec: `sum hash(mz_bits, intensity_bits)`).
+pub fn point_hash(mz: f64, intensity: f32) -> u64 {
+    let m = mz.to_bits();
+    let q = u64::from(intensity.to_bits());
+    m.rotate_left(11).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q.rotate_left(29)
+}
+
+/// All structural checks from S5, collected rather than short-circuited.
+/// Returns the list of problems (empty means the file is structurally sound).
+pub fn verify_structure<S: ByteSource>(file: &mut LcmsFile<S>) -> Vec<String> {
+    let mut problems: Vec<String> = Vec::new();
+    let t = &file.tiles;
+    let n = t.len();
+
+    // payload ranges inside the file and non-overlapping with each other
+    let mut ranges: Vec<(u64, u64, usize)> = t
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.offset, r.offset + u64::from(r.length), i))
+        .collect();
+    for (a, b, i) in &ranges {
+        if *b > file.header.file_length {
+            problems.push(format!(
+                "tile {i}: payload {a}..{b} extends past file end {}",
+                file.header.file_length
+            ));
+        }
+    }
+    ranges.sort();
+    for w in ranges.windows(2) {
+        if w[0].1 > w[1].0 {
+            problems.push(format!(
+                "tile {} payload {}..{} overlaps tile {} {}..{}",
+                w[0].2, w[0].0, w[0].1, w[1].2, w[1].0, w[1].1
+            ));
+        }
+    }
+
+    // counts agree with META
+    if file.scans.len() as u64 != file.meta.scan_count {
+        problems.push(format!(
+            "scan table has {} records but META says {}",
+            file.scans.len(),
+            file.meta.scan_count
+        ));
+    }
+    let scan_points: u64 = file.scans.iter().map(|s| u64::from(s.n_points)).sum();
+    if scan_points != file.meta.point_count {
+        problems.push(format!(
+            "scan table point sum {scan_points} != META point_count {}",
+            file.meta.point_count
+        ));
+    }
+    let root_points: u64 = file.tiles[..file.root_count as usize]
+        .iter()
+        .map(|r| u64::from(r.n_points))
+        .sum();
+    if root_points != file.meta.point_count {
+        problems.push(format!(
+            "roots' n_points sum {root_points} != META point_count {}",
+            file.meta.point_count
+        ));
+    }
+
+    // children contiguous, in range, inside parent, and consistent
+    for (i, r) in t.iter().enumerate() {
+        if r.kind == TILE_KIND_GRID && r.child_count == 0 {
+            problems.push(format!("tile {i}: grid tile has no children"));
+        }
+        if r.kind == TILE_KIND_EXACT && r.child_count != 0 {
+            problems.push(format!("tile {i}: exact tile has children"));
+        }
+        if r.child_count == 0 {
+            continue;
+        }
+        let f = r.first_child as usize;
+        if f >= n || f + r.child_count as usize > n {
+            problems.push(format!(
+                "tile {i}: children {f}..{} outside tile table ({n})",
+                f + r.child_count as usize
+            ));
+            continue;
+        }
+        let mut max_child = 0.0f32;
+        let mut sum_child = 0u64;
+        for (j, c) in t.iter().skip(f).take(r.child_count as usize).enumerate() {
+            let j = f + j;
+            if c.mz_min < r.mz_min || c.mz_max > r.mz_max {
+                problems.push(format!(
+                    "tile {j}: mz [{}, {}] outside parent {i} [{}, {}]",
+                    c.mz_min, c.mz_max, r.mz_min, r.mz_max
+                ));
+            }
+            if c.rt_min < r.rt_min || c.rt_max > r.rt_max {
+                problems.push(format!(
+                    "tile {j}: rt [{}, {}] outside parent {i} [{}, {}]",
+                    c.rt_min, c.rt_max, r.rt_min, r.rt_max
+                ));
+            }
+            max_child = max_child.max(c.max_intensity);
+            sum_child += u64::from(c.n_points);
+        }
+        if max_child != r.max_intensity {
+            problems.push(format!(
+                "tile {i}: max_intensity {} != max of children {max_child}",
+                r.max_intensity
+            ));
+        }
+        if sum_child != u64::from(r.n_points) {
+            problems.push(format!(
+                "tile {i}: n_points {} != sum of children {sum_child}",
+                r.n_points
+            ));
+        }
+    }
+
+    // payload contents match the records (decodes every tile, streaming)
+    for i in 0..n {
+        match file.read_tile(i) {
+            Ok(crate::reader::Tile::Grid { record, tile }) => {
+                if tile.w != record.grid_w || tile.h != record.grid_h {
+                    problems.push(format!(
+                        "tile {i}: payload {}x{} != record {}x{}",
+                        tile.w, tile.h, record.grid_w, record.grid_h
+                    ));
+                }
+                let cell_max = tile.value.iter().copied().fold(0.0f32, f32::max);
+                if cell_max != record.max_intensity {
+                    problems.push(format!(
+                        "tile {i}: grid cell max {cell_max} != max_intensity {}",
+                        record.max_intensity
+                    ));
+                }
+            }
+            Ok(crate::reader::Tile::Exact { record, tile }) => {
+                let declared: u32 = tile.scans.iter().map(|s| s.point_count).sum();
+                if declared as usize != tile.mz.len() || declared != record.n_points {
+                    problems.push(format!(
+                        "tile {i}: exact point counts {declared} vs payload {}",
+                        tile.mz.len()
+                    ));
+                }
+                for sc in &tile.scans {
+                    let rng = sc.point_offset as usize..(sc.point_offset + sc.point_count) as usize;
+                    let pts = &tile.mz[rng.clone()];
+                    // the reader guarantees non-decreasing m/z (real profile files
+                    // contain duplicated m/z values); strict ordering is not required
+                    if let Some(w) = pts.windows(2).find(|w| w[1] < w[0]) {
+                        problems.push(format!(
+                            "tile {i}: m/z decreasing in scan {}: {w:?}",
+                            sc.scan_id
+                        ));
+                    }
+                    for x in pts {
+                        if *x < record.mz_min || *x > record.mz_max {
+                            problems.push(format!(
+                                "tile {i}: point {x} outside bbox [{}, {}]",
+                                record.mz_min, record.mz_max
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => problems.push(format!("tile {i}: payload unreadable: {e}")),
+        }
+    }
+    problems
+}
+
+/// Fidelity: re-reads the source mzML and proves every scan's points are
+/// exactly represented in the file's exact tiles (count + hash), and that the
+/// scan table's RTs match the mzML. Streaming, constant memory per scan.
+pub fn verify_fidelity<S: ByteSource, R: std::io::Read>(
+    file: &mut LcmsFile<S>,
+    mzml: R,
+) -> Result<u64, VerifyError> {
+    let filter: Option<f32> = if file.meta.faithful {
+        None
+    } else {
+        match file.meta.options.min_intensity {
+            Some(v) => Some(v),
+            None => {
+                return Err(VerifyError::FilterMismatch("file not faithful".into()));
+            }
+        }
+    };
+
+    #[derive(Default, Clone, Copy)]
+    struct Acc {
+        count: u64,
+        hash: u64,
+    }
+    let mut from_mzml: Vec<Acc> = Vec::with_capacity(file.scans.len());
+    let mut reader = MzmlReader::new(mzml)?;
+    let mut mzml_rt: Vec<f64> = Vec::with_capacity(file.scans.len());
+    while let Some(scan) = reader.next_scan()? {
+        let mut acc = Acc::default();
+        for (x, i) in scan.mz.iter().zip(scan.intensity.iter()) {
+            if let Some(min) = filter {
+                if *i < min {
+                    continue;
+                }
+            }
+            acc.count += 1;
+            acc.hash = acc.hash.wrapping_add(point_hash(*x, *i));
+        }
+        from_mzml.push(acc);
+        mzml_rt.push(scan.rt_seconds);
+    }
+    if from_mzml.len() as u64 != file.meta.scan_count {
+        return Err(VerifyError::ScanCountMismatch {
+            mzml: from_mzml.len() as u64,
+            file: file.meta.scan_count,
+        });
+    }
+    for (i, (rec, rt)) in file.scans.iter().zip(mzml_rt.iter()).enumerate() {
+        if rec.rt != *rt {
+            return Err(VerifyError::RtMismatch {
+                index: i,
+                rt: *rt,
+                file_rt: rec.rt,
+                mzml_rt: *rt,
+            });
+        }
+    }
+
+    // collect the file side from all exact tiles
+    let mut from_file: Vec<Acc> = vec![Acc::default(); file.scans.len()];
+    for i in 0..file.tiles.len() {
+        let t = file.tiles[i];
+        if t.kind != TILE_KIND_EXACT {
+            continue;
+        }
+        let payload = file.tile_payload(i)?;
+        let tile = ExactTile::decode(&payload)?;
+        for sc in &tile.scans {
+            let rng = sc.point_offset as usize..(sc.point_offset + sc.point_count) as usize;
+            let acc = &mut from_file[sc.scan_id as usize];
+            for (x, it) in tile.mz[rng.clone()].iter().zip(tile.intensity[rng].iter()) {
+                acc.count += 1;
+                acc.hash = acc.hash.wrapping_add(point_hash(*x, *it));
+            }
+        }
+    }
+
+    let mut mismatches = 0usize;
+    for (i, (a, b)) in from_mzml.iter().zip(from_file.iter()).enumerate() {
+        if a.count != b.count || a.hash != b.hash {
+            if mismatches < 10 {
+                eprintln!(
+                    "scan {i} (rt {}): mzML {} points / hash {:#018x}, file {} points / hash {:#018x}",
+                    file.scans[i].rt, a.count, a.hash, b.count, b.hash
+                );
+            }
+            mismatches += 1;
+        }
+    }
+    if mismatches > 0 {
+        return Err(VerifyError::Structure { count: mismatches });
+    }
+    Ok(file.scans.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::{self, BuilderOptions, VecSink};
+    use crate::mzml::MzmlReader as R;
+    use crate::reader::MemSource;
+    use crate::synth;
+
+    fn build_pair() -> (Vec<u8>, Vec<u8>) {
+        let mzml = synth::generate(&synth::presets::tiny());
+        let mut buf = Vec::new();
+        synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
+        let mut reader = R::new(&buf[..]).unwrap();
+        let mut sink = VecSink::default();
+        let opts = BuilderOptions {
+            source_name: "t.mzml".into(),
+            source_size_bytes: buf.len() as u64,
+            strip_max_scans: 4,
+            leaf_max_points: 400,
+            ..Default::default()
+        };
+        builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
+        (buf, sink.bytes)
+    }
+
+    #[test]
+    fn structure_and_fidelity_pass_on_a_built_file() {
+        let (mzml, file) = build_pair();
+        let mut f = LcmsFile::open(MemSource::new(file)).unwrap();
+        assert_eq!(verify_structure(&mut f), Vec::<String>::new());
+        let matched = verify_fidelity(&mut f, &mzml[..]).unwrap();
+        assert_eq!(matched, f.meta.scan_count);
+    }
+
+    #[test]
+    fn corrupt_payload_byte_is_caught() {
+        let (mzml, file) = build_pair();
+        let len = file.len();
+        // a byte from the tail of the file: the SCAN/last payload area
+        let mut bad = file.clone();
+        let mid = len / 2;
+        bad[mid] ^= 0xFF;
+        let mut f = match LcmsFile::open(MemSource::new(bad)) {
+            Ok(f) => f,
+            Err(_) => return, // corrupting the tail sections may fail open: still correct
+        };
+        let problems = verify_structure(&mut f);
+        let fidelity = verify_fidelity(&mut f, &mzml[..]);
+        assert!(
+            !problems.is_empty() || fidelity.is_err(),
+            "corruption at byte {mid} went unnoticed"
+        );
+    }
+
+    #[test]
+    fn fidelity_with_min_intensity_filter_matches() {
+        let mzml_scans = synth::generate(&synth::presets::tiny());
+        let mut mzml = Vec::new();
+        synth::write_mzml(&mzml_scans, &mut mzml, &synth::WriteOptions::default()).unwrap();
+        let mut reader = R::new(&mzml[..]).unwrap();
+        let mut sink = VecSink::default();
+        let opts = BuilderOptions {
+            source_name: "t.mzml".into(),
+            source_size_bytes: mzml.len() as u64,
+            min_intensity: Some(100.0),
+            ..Default::default()
+        };
+        builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
+        let mut f = LcmsFile::open(MemSource::new(sink.bytes)).unwrap();
+        assert_eq!(verify_structure(&mut f), Vec::<String>::new());
+        assert_eq!(
+            verify_fidelity(&mut f, &mzml[..]).unwrap(),
+            f.meta.scan_count
+        );
+    }
+
+    #[test]
+    fn tampered_scan_table_is_caught() {
+        let (mzml, file) = build_pair();
+        let mut bad = file.clone();
+        // find the SCAN section via the directory and flip an rt byte
+        let mut f0 = LcmsFile::open(MemSource::new(file)).unwrap();
+        let e = f0.dir.iter().find(|e| e.tag == *b"SCAN").unwrap();
+        bad[e.offset as usize + 8] ^= 0x40; // second record's rt mantissa
+        let mut f = match LcmsFile::open(MemSource::new(bad)) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let problems = verify_structure(&mut f);
+        let fidelity = verify_fidelity(&mut f, &mzml[..]);
+        assert!(!problems.is_empty() || fidelity.is_err());
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+    use crate::builder::{self, BuilderOptions, VecSink};
+    use crate::mzml::MzmlReader as R;
+    use crate::reader::MemSource;
+    use crate::synth::{self, WriteOptions};
+
+    /// Reduced fixture reproducing the real-data failure found on
+    /// datasetB_noncent.mzML:
+    /// profile spectra contain *duplicated* m/z values. Duplicates must survive
+    /// build and verification (the reader guarantees non-decreasing, not strictly
+    /// increasing, m/z).
+    #[test]
+    fn duplicated_mz_survives_build_and_verify() {
+        let params = SynthParamsFixture::params();
+        let mut scans = synth::generate(&params);
+        let mut injected = 0usize;
+        for s in &mut scans {
+            if s.ms_level == 1 && s.mz.len() > 3 {
+                let (x, i) = (s.mz[2], s.intensity[2]);
+                s.mz.insert(2, x); // same value as the next element: duplicate
+                s.intensity.insert(2, i);
+                injected += 1;
+            }
+        }
+        assert!(injected >= 2);
+        let mut mzml = Vec::new();
+        synth::write_mzml(
+            &scans,
+            &mut mzml,
+            &WriteOptions {
+                bits64: true,
+                zlib: false,
+                indexed: false,
+                rt_minutes: false,
+            },
+        )
+        .unwrap();
+        let mut reader = R::new(&mzml[..]).unwrap();
+        let mut sink = VecSink::default();
+        let opts = BuilderOptions {
+            source_name: "dup.mzml".into(),
+            source_size_bytes: mzml.len() as u64,
+            ..Default::default()
+        };
+        let summary = builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
+        assert_eq!(reader.warnings, 0); // duplicates do not trigger the sort
+        let ms1_points: u64 = scans
+            .iter()
+            .filter(|s| s.ms_level == 1)
+            .map(|s| s.mz.len() as u64)
+            .sum();
+        assert_eq!(summary.point_count, ms1_points);
+        let mut f = LcmsFile::open(MemSource::new(sink.bytes)).unwrap();
+        assert_eq!(verify_structure(&mut f), Vec::<String>::new());
+        assert_eq!(verify_fidelity(&mut f, &mzml[..]).unwrap(), 4);
+    }
+
+    struct SynthParamsFixture;
+    impl SynthParamsFixture {
+        fn params() -> synth::SynthParams {
+            synth::SynthParams {
+                n_scans: 4,
+                mz_step: 1.0,
+                ..synth::presets::tiny()
+            }
+        }
+    }
+}

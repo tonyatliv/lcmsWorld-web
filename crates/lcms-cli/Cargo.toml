@@ -1,0 +1,14 @@
+[package]
+name = "lcms-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lcms"
+path = "src/main.rs"
+
+[dependencies]
+lcms-core = { path = "../lcms-core" }
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }

@@ -1,0 +1,71 @@
+import { FormatError } from "./header.ts";
+
+export type SpectrumMode = "profile" | "centroid" | "mixed";
+
+export interface Meta {
+  format_version: number;
+  builder: string;
+  source: { name: string; size_bytes: number };
+  options: { min_intensity: number | null; ms_level: number };
+  faithful: boolean;
+  spectrum_mode: SpectrumMode;
+  mz_min: number;
+  mz_max: number;
+  rt_min: number;
+  rt_max: number;
+  intensity_max: number;
+  scan_count: number;
+  point_count: number;
+  grid_w: number;
+  grid_h: number;
+  leaf_max_points: number;
+  gap_mz: number;
+}
+
+export function decodeMeta(buf: ArrayBuffer): Meta {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(buf));
+  } catch (e) {
+    throw new FormatError(`META: invalid JSON (${e})`);
+  }
+  const m = parsed as Meta;
+  for (const k of [
+    "format_version",
+    "builder",
+    "source",
+    "options",
+    "faithful",
+    "spectrum_mode",
+    "mz_min",
+    "mz_max",
+    "rt_min",
+    "rt_max",
+    "intensity_max",
+    "scan_count",
+    "point_count",
+    "grid_w",
+    "grid_h",
+    "leaf_max_points",
+    "gap_mz",
+  ] as const) {
+    if (m[k] === undefined) throw new FormatError(`META: missing field ${k}`);
+  }
+  return m;
+}
+
+export function metaText(m: Meta): string {
+  const lines = [
+    `source:   ${m.source.name} (${m.source.size_bytes} bytes)`,
+    `builder:  ${m.builder}`,
+    `faithful: ${m.faithful}`,
+    `mode:     ${m.spectrum_mode}`,
+    `m/z:      [${m.mz_min}, ${m.mz_max}]   RT: [${m.rt_min}, ${m.rt_max}]`,
+    `max int:  ${m.intensity_max}`,
+    `scans:    ${m.scan_count}`,
+    `points:   ${m.point_count}`,
+    `grid ${m.grid_w}x${m.grid_h}  leaf_max ${m.leaf_max_points}  gap_mz ${m.gap_mz}  ` +
+      `min_intensity ${m.options.min_intensity}`,
+  ];
+  return lines.join("\n");
+}
