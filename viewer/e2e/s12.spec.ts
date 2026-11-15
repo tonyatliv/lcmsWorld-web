@@ -22,8 +22,14 @@ async function waitStreamed(page: import("@playwright/test").Page): Promise<void
 }
 
 test("side panel exists and m/z stretch pulls in finer tiles (no reloads)", async ({ page }) => {
-  test.setTimeout(420_000);
+  // F2: the canvas now fills the window (was 70vh). A window-sized canvas makes
+  // the LOD selector legitimately want ~3x more tiles at the same slider value
+  // (~240 vs ~78 on small.lcms); at this VM's swiftshader streaming rate that
+  // alone exceeds the old timeout. Pin a viewport close to the old canvas so
+  // the test asserts what it always asserted (draw grows, no reloads).
+  test.setTimeout(600_000);
   await page.goto("/?url=/fixtures/small.lcms");
+  await page.setViewportSize({ width: 800, height: 500 });
   await waitStreamed(page);
   await expect(page.locator("#panel summary")).toHaveText("View controls");
   const before = await page.evaluate(() => window.lcmsStats().draw);
@@ -91,4 +97,21 @@ test("settings and camera persist across reload", async ({ page }) => {
   expect(v.detail).toBe(8);
   expect(v.dist).toBeCloseTo(2.2);
   expect(v.az).toBeCloseTo(1.0);
+});
+
+test("input still works after opening a second file (camera instance reused)", async ({ page }) => {
+  test.setTimeout(420_000);
+  await page.goto("/");
+  const fileInput = page.locator("#file");
+  await fileInput.setInputFiles(new URL(fixture).pathname);
+  await waitStreamed(page);
+  const d0 = await page.evaluate(() => window.lcmsState.camera.distance);
+  await fileInput.setInputFiles(new URL(fixture).pathname); // second showFile: old code replaced the camera and detached input
+  await waitStreamed(page);
+  const box = await page.locator("#gl").boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, -240);
+  await page.waitForTimeout(200);
+  const d1 = await page.evaluate(() => window.lcmsState.camera.distance);
+  expect(d1).toBeLessThan(d0); // wheel zoom acts on the live camera
 });

@@ -55,7 +55,7 @@ test("static dist served from a sub-directory loads the demo", async ({ page }) 
   test.skip(!existsSync(new URL("demo/small.lcms", DIST)), "run `npm run build` first (dist/ missing)");
   test.setTimeout(240_000);
   await page.goto(`http://localhost:${PORT}/app/?url=demo/small.lcms`);
-  await expect(page.locator("#app")).toContainText("tiles", { timeout: 120_000 });
+  await expect(page.locator("#ip-file")).toContainText("small.lcms", { timeout: 120_000 });
   await page.waitForFunction(() => window.lcmsStats().draw > 0, undefined, { timeout: 120_000 });
 });
 
@@ -64,11 +64,11 @@ test("landing page demo button opens the bundled file", async ({ page }) => {
   test.setTimeout(240_000);
   await page.goto(`http://localhost:${PORT}/app/`);
   await page.click("#demo");
-  await expect(page.locator("#app")).toContainText("tiles", { timeout: 120_000 });
+  await expect(page.locator("#ip-file")).toContainText("small.lcms", { timeout: 120_000 });
 });
 
 test("a server without Range support gives the explanatory error", async ({ page }) => {
   test.skip(!existsSync(new URL("demo/small.lcms", DIST)), "run `npm run build` first (dist/ missing)");
   await page.goto(`http://localhost:${PORT}/norange/app/?url=demo/small.lcms`);
-  await expect(page.locator("#app")).toContainText("does not support range requests", { timeout: 60_000 });
+  await expect(page.locator("#banner")).toContainText("does not support range requests", { timeout: 60_000 });
 });

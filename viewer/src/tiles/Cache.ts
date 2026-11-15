@@ -1,5 +1,6 @@
 import type { TileBuffers } from "../render/ExactRenderer.ts";
 import type { FetchOk } from "../workers/tileWorker.ts";
+import type { TileIndex } from "../format/tidx.ts";
 
 export interface CacheEntry {
   idx: number;
@@ -96,20 +97,65 @@ export class TileCache {
   }
 
   /**
-   * B7 eviction: when over budget, evict least-recently-drawn tiles that have
-   * no resident children (roots are pinned), down to 90 % of each budget.
+   * D5/F12: re-key resident tiles after a checkpoint. Tile payload offsets are
+   * stable identities (D5), so entries survive when their offset appears in the
+   * new index; entries whose offset is gone are freed. Surviving entries take
+   * the new BFS index and refreshed firstChild/childCount.
    */
-  evict(isRoot: (idx: number) => boolean, freed: (e: CacheEntry) => void): void {
-    const gridOver = this.gridLayersUsed > this.budgets.maxGridLayers;
-    const exactOver = this.exactBytesUsed > this.budgets.maxExactBytes;
-    if (!gridOver && !exactOver) return;
+  remap(oldTidx: TileIndex, newTidx: TileIndex, freed: (e: CacheEntry) => void): void {
+    const byOffset = new Map<number, number>();
+    for (let i = 0; i < newTidx.tileCount; i++) byOffset.set(newTidx.offset[i], i);
+    const oldEntries = [...this.entries.values()];
+    this.entries.clear();
+    for (const e of oldEntries) {
+      const offset = oldTidx.offset[e.idx];
+      const ni = offset === undefined ? undefined : byOffset.get(offset);
+      if (ni === undefined) {
+        // free the GPU/CPU resources of a tile that left the index
+        if (e.kind === "grid") this.gridLayersUsed--;
+        else this.exactBytesUsed -= e.gpuBytes;
+        freed(e);
+        continue;
+      }
+      const moved: CacheEntry = {
+        ...e,
+        idx: ni,
+        firstChild: newTidx.firstChild[ni],
+        childCount: newTidx.childCount[ni],
+      };
+      this.entries.set(ni, moved);
+    }
+  }
+
+  /**
+   * B7 eviction (F1/R5): free least-recently-drawn tiles that have no resident
+   * children (roots are pinned) until `used + need <= budget * 0.9` for each
+   * requested kind. `need` is what the caller wants to allocate: without it a
+   * kind is only freed when it is already over budget (freeing down to 90 %).
+   * Tiles drawn in the current or previous frame are never evicted. If too
+   * little can be freed the caller's allocation still fails; the caller then
+   * drops the tile and asks the loader to back off (no fetch loop).
+   */
+  evict(
+    isRoot: (idx: number) => boolean,
+    freed: (e: CacheEntry) => void,
+    need: { gridLayers?: number; exactBytes?: number } = {},
+  ): void {
+    const gNeed = need.gridLayers ?? 0;
+    const eNeed = need.exactBytes ?? 0;
+    const gridTrigger = this.gridLayersUsed + gNeed > this.budgets.maxGridLayers;
+    const exactTrigger = this.exactBytesUsed + eNeed > this.budgets.maxExactBytes;
+    if (!gridTrigger && !exactTrigger) return;
     const candidates = [...this.entries.values()].filter(
-      (e) => !isRoot(e.idx) && !this.hasResidentChildren(e),
+      (e) =>
+        !isRoot(e.idx) &&
+        !this.hasResidentChildren(e) &&
+        e.lastDrawnFrame < this.frame - 1, // drawn this or last frame: pinned (F1/R5)
     );
     candidates.sort((a, b) => a.lastDrawnFrame - b.lastDrawnFrame);
     for (const e of candidates) {
-      const gridOk = this.gridLayersUsed <= this.budgets.maxGridLayers * 0.9;
-      const exactOk = this.exactBytesUsed <= this.budgets.maxExactBytes * 0.9;
+      const gridOk = this.gridLayersUsed + gNeed <= this.budgets.maxGridLayers * 0.9;
+      const exactOk = this.exactBytesUsed + eNeed <= this.budgets.maxExactBytes * 0.9;
       if (gridOk && exactOk) break;
       if (e.kind === "grid" ? gridOk : exactOk) continue;
       this.remove(e.idx, freed);

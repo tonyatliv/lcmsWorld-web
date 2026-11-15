@@ -131,6 +131,8 @@ pub struct LcmsFile<S: ByteSource> {
     pub header: Header,
     pub dir: Vec<DirEntry>,
     pub meta: Meta,
+    /// D5: the META `provisional` key when this file is a checkpoint build.
+    pub provisional: Option<format::ProvisionalInfo>,
     pub root_count: u32,
     pub tiles: Vec<TileRecord>,
     pub scans: Vec<ScanRecord>,
@@ -138,7 +140,13 @@ pub struct LcmsFile<S: ByteSource> {
 }
 
 impl<S: ByteSource> LcmsFile<S> {
-    pub fn open(mut src: S) -> Result<LcmsFile<S>, ReadError> {
+    pub fn open(src: S) -> Result<LcmsFile<S>, ReadError> {
+        Self::open_with(src, false)
+    }
+
+    /// `allow_incomplete` (F11): accept a checkpoint file - build flag clear and a
+    /// provisional META. Structure is otherwise checked exactly the same way.
+    pub fn open_with(mut src: S, allow_incomplete: bool) -> Result<LcmsFile<S>, ReadError> {
         let file_len = src.len()?;
         if file_len < consts::HEADER_SIZE as u64 {
             return Err(ReadError::Format(format::FormatError::Truncated {
@@ -149,10 +157,20 @@ impl<S: ByteSource> LcmsFile<S> {
         }
         let head = src.read(0, consts::HEADER_SIZE)?;
         let header = Header::decode(&head)?;
-        if header.flags & format::FLAG_BUILD_COMPLETE == 0 {
+        if header.flags & format::FLAG_BUILD_COMPLETE == 0 && !allow_incomplete {
             return Err(ReadError::Incomplete);
         }
-        if header.file_length != file_len {
+        // A complete file ends exactly at its last tail. A checkpoint file may be
+        // longer: bytes past the checkpoint tail belong to strips not yet indexed
+        // (D5), and the header's file_length marks the end of the readable part.
+        let incomplete = header.flags & format::FLAG_BUILD_COMPLETE == 0;
+        if header.file_length != file_len && !(allow_incomplete && incomplete) {
+            return Err(ReadError::BadFileLength {
+                declared: header.file_length,
+                actual: file_len,
+            });
+        }
+        if allow_incomplete && incomplete && file_len < header.file_length {
             return Err(ReadError::BadFileLength {
                 declared: header.file_length,
                 actual: file_len,
@@ -173,10 +191,12 @@ impl<S: ByteSource> LcmsFile<S> {
         let (root_count, tiles) = format::decode_tidx(&tidx_raw)?;
         let scans_raw = Self::read_section(&mut src, &dir, format::TAG_SCAN)?;
         let scans = format::decode_scans(&scans_raw)?;
+        let provisional = meta.provisional;
         Ok(LcmsFile {
             header,
             dir,
             meta,
+            provisional,
             root_count,
             tiles,
             scans,
@@ -251,14 +271,14 @@ mod tests {
         let mzml = synth::generate(&synth::presets::tiny());
         let mut buf = Vec::new();
         synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
-        let mut reader = MzmlReader::new(&buf[..]).unwrap();
-        let mut sink = VecSink::default();
+        let reader = MzmlReader::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
         let opts = BuilderOptions {
             source_name: "t.mzml".into(),
             source_size_bytes: buf.len() as u64,
             ..opts.clone()
         };
-        builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
+        let (_, sink) = builder::build(reader, sink, &opts, &mut |_b, _s| {}).unwrap();
         sink.bytes
     }
 
@@ -339,8 +359,7 @@ mod tests {
                 t.offset + 1,
                 (t.length as u64 * 100).min(u32::MAX as u64) as usize,
             )
-            .err()
-            .expect("out-of-range read");
+            .expect_err("out-of-range read");
         assert!(matches!(e, ReadError::OutOfRange { .. }), "{e}");
         // tile index beyond the table
         assert!(f.tile_payload(f.tiles.len()).is_err());

@@ -39,6 +39,14 @@ enum Command {
         /// Drop points with intensity below this value
         #[arg(long)]
         min_intensity: Option<f32>,
+        /// Write a checkpoint (provisional tail + header) after a strip when at
+        /// least n seconds have passed since the last one (F11/D5)
+        #[arg(long)]
+        checkpoint_secs: Option<f64>,
+        /// Strip size override (F12 e2e compares browser builds built with the
+        /// same strip layout)
+        #[arg(long)]
+        strip_max_scans: Option<usize>,
     },
     /// Print META, tile counts and compression ratio
     Info { file: PathBuf },
@@ -48,6 +56,10 @@ enum Command {
         /// Source mzML to check point-for-point fidelity against
         #[arg(long)]
         source: Option<PathBuf>,
+        /// Accept a checkpointed (incomplete) file: clear build flag, provisional
+        /// META key, strip roots as roots (F11 step 4)
+        #[arg(long)]
+        allow_incomplete: bool,
     },
     /// Generate a synthetic mzML file
     GenMzml {
@@ -87,9 +99,15 @@ fn real_main(cli: Cli) -> Result<()> {
             input,
             out,
             min_intensity,
-        } => cmd_build(input, out, min_intensity),
+            checkpoint_secs,
+            strip_max_scans,
+        } => cmd_build(input, out, min_intensity, checkpoint_secs, strip_max_scans),
         Command::Info { file } => cmd_info(file),
-        Command::Verify { file, source } => cmd_verify(file, source),
+        Command::Verify {
+            file,
+            source,
+            allow_incomplete,
+        } => cmd_verify(file, source, allow_incomplete),
         Command::GenMzml {
             preset,
             mb,
@@ -103,15 +121,21 @@ fn real_main(cli: Cli) -> Result<()> {
     }
 }
 
-fn cmd_build(input: PathBuf, out: Option<PathBuf>, min_intensity: Option<f32>) -> Result<()> {
+fn cmd_build(
+    input: PathBuf,
+    out: Option<PathBuf>,
+    min_intensity: Option<f32>,
+    checkpoint_secs: Option<f64>,
+    strip_max_scans: Option<usize>,
+) -> Result<()> {
     let out = out.unwrap_or_else(|| input.with_extension("lcms"));
     let size = std::fs::metadata(&input)
         .with_context(|| format!("open {}", input.display()))?
         .len();
     let file = std::fs::File::open(&input).with_context(|| input.display().to_string())?;
-    let mut reader = MzmlReader::new(BufReader::new(file)).context("parse mzML header")?;
-    let mut sink = FileSink::create(&out).with_context(|| out.display().to_string())?;
-    let options = BuilderOptions {
+    let reader = MzmlReader::new(BufReader::new(file)).context("parse mzML header")?;
+    let sink = FileSink::create(&out).with_context(|| out.display().to_string())?;
+    let mut options = BuilderOptions {
         source_name: input
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -120,20 +144,42 @@ fn cmd_build(input: PathBuf, out: Option<PathBuf>, min_intensity: Option<f32>) -
         min_intensity,
         ..Default::default()
     };
+    if let Some(n) = strip_max_scans {
+        options.strip_max_scans = n;
+    }
     let started = Instant::now();
     let mut last_print = Instant::now();
-    let mut summary = builder::build(&mut reader, &mut sink, &options, &mut |bytes, scans| {
-        if last_print.elapsed().as_secs_f64() >= 1.0 {
-            let secs = started.elapsed().as_secs_f64();
-            eprint!(
-                "\r{:.0} MB, {scans} scans, {:.1} MB/s   ",
-                bytes as f64 / 1e6,
-                bytes as f64 / 1e6 / secs
-            );
-            let _ = std::io::stderr().flush();
-            last_print = Instant::now();
+    let mut last_ckpt = Instant::now();
+    let started_p = started;
+    let mut session =
+        builder::BuildSession::with_progress(reader, sink, options, move |bytes, scans| {
+            if last_print.elapsed().as_secs_f64() >= 1.0 {
+                let secs = started_p.elapsed().as_secs_f64();
+                eprint!(
+                    "\r{:.0} MB, {scans} scans, {:.1} MB/s   ",
+                    bytes as f64 / 1e6,
+                    bytes as f64 / 1e6 / secs
+                );
+                let _ = std::io::stderr().flush();
+                last_print = Instant::now();
+            }
+        });
+    let mut summary;
+    loop {
+        let st = session.step(16)?;
+        if st == builder::StepStatus::StripBuilt {
+            // D5: write a checkpoint after a strip when enough time has passed
+            if let Some(secs) = checkpoint_secs {
+                if last_ckpt.elapsed().as_secs_f64() >= secs {
+                    session.checkpoint()?;
+                    last_ckpt = Instant::now();
+                }
+            }
+        } else if st == builder::StepStatus::InputEnded {
+            break;
         }
-    })?;
+    }
+    summary = session.finish()?;
     let secs = started.elapsed().as_secs_f64();
     eprint!("\r");
     summary.file_length = std::fs::metadata(&out)?.len();
@@ -166,8 +212,12 @@ fn cmd_build(input: PathBuf, out: Option<PathBuf>, min_intensity: Option<f32>) -
 }
 
 fn open(file: &Path) -> Result<LcmsFile<FileSource>> {
+    open_with(file, false)
+}
+
+fn open_with(file: &Path, allow_incomplete: bool) -> Result<LcmsFile<FileSource>> {
     let src = FileSource::open(file).with_context(|| file.display().to_string())?;
-    LcmsFile::open(src).with_context(|| file.display().to_string())
+    LcmsFile::open_with(src, allow_incomplete).with_context(|| file.display().to_string())
 }
 
 fn cmd_info(file: PathBuf) -> Result<()> {
@@ -231,8 +281,15 @@ fn cmd_info(file: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify(file: PathBuf, source: Option<PathBuf>) -> Result<()> {
-    let mut f = open(&file)?;
+fn cmd_verify(file: PathBuf, source: Option<PathBuf>, allow_incomplete: bool) -> Result<()> {
+    let mut f = open_with(&file, allow_incomplete)?;
+    if allow_incomplete {
+        println!(
+            "checkpoint: provisional {:?}",
+            f.provisional
+                .map(|p| (p.bytes_consumed, p.source_size_bytes))
+        );
+    }
     let problems = verify::verify_structure(&mut f);
     for p in &problems {
         println!("STRUCTURE: {p}");

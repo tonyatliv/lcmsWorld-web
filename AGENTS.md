@@ -2,6 +2,14 @@
 
 This project is built stage by stage from `PLAN.md`. That file is the single source of truth.
 
+## Current work
+
+The MVP stages S0–S15 of `PLAN.md` are complete, and most of `PLAN_FINISH.md` (F0–F13).
+**Current work is `PLAN_FIX2.md`, stages G0–G4**, which takes priority over both. For the
+older plan, `PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
+decisions that stage names. `PLAN.md` remains the reference for the file format, the builder
+and the viewer architecture.
+
 ## Before doing anything
 
 1. Read `PLAN.md` Part A5 (standing rules) and Part D (supervisor protocol).
@@ -24,7 +32,8 @@ This project is built stage by stage from `PLAN.md`. That file is the single sou
 - Never build or edit under `/mnt/`. The working copy is `~/dev/lcmsworld-web`.
 - No silent fallbacks, no stubbed functions, no skipped or deleted tests to make a stage pass.
   A check that cannot be run is reported as "not run", with the reason.
-- Do not commit or push unless the user asks.
+- Do not commit or push unless the user asks. (Exception: `PLAN_FINISH.md` Part 1,
+  "Autonomous run", authorises one commit per finished stage. Never push.)
 - No network access except package installs and `localhost`.
 
 ## Commands

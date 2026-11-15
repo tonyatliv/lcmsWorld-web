@@ -77,6 +77,7 @@ impl Read for ReadAdapter {
 
 struct JsSink {
     write: Function,
+    truncate: Function,
 }
 
 impl Sink for JsSink {
@@ -84,6 +85,13 @@ impl Sink for JsSink {
         let arr = Uint8Array::from(data);
         self.write
             .call2(&JsValue::NULL, &(offset as f64).into(), &arr.into())
+            .map_err(|e| BuildError::Io(js_text(&e)))?;
+        Ok(())
+    }
+
+    fn truncate(&mut self, len: u64) -> Result<(), BuildError> {
+        self.truncate
+            .call1(&JsValue::NULL, &(len as f64).into())
             .map_err(|e| BuildError::Io(js_text(&e)))?;
         Ok(())
     }
@@ -118,38 +126,25 @@ pub fn build(
     progress: &Function,
     options_json: &str,
 ) -> Result<String, JsValue> {
-    let opts: BuildOpts = serde_json::from_str(options_json)
-        .map_err(|e| JsError::new(&format!("options_json: {e}")))?;
-    let defaults = BuilderOptions::default();
-    let options = BuilderOptions {
-        source_name: opts.source_name,
-        source_size_bytes: input_len as u64,
-        min_intensity: opts.min_intensity.map(|x| x as f32),
-        strip_max_points: opts.strip_max_points.unwrap_or(defaults.strip_max_points),
-        strip_max_scans: opts.strip_max_scans.unwrap_or(defaults.strip_max_scans),
-        leaf_max_points: opts.leaf_max_points.unwrap_or(defaults.leaf_max_points),
-        max_depth: opts.max_depth.unwrap_or(defaults.max_depth),
-        grid_w: opts.grid_w.unwrap_or(defaults.grid_w),
-        grid_h: opts.grid_h.unwrap_or(defaults.grid_h),
-        root_fanout: opts.root_fanout.unwrap_or(defaults.root_fanout),
-        root_max: opts.root_max.unwrap_or(defaults.root_max),
-    };
+    let options = options_from_json(options_json, input_len)?;
 
     let adapter = ReadAdapter {
         read: read.clone(),
         offset: 0.0,
         total: input_len,
     };
-    let mut reader =
+    let reader =
         MzmlReader::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
-    let mut sink = JsSink {
+    let sink = JsSink {
         write: write.clone(),
+        // one-shot path: nothing is ever written past file_length
+        truncate: write.clone(),
     };
 
     let started = Date::now();
     let mut last_emit = 0.0f64;
     let mut progress_err: Option<String> = None;
-    let result = builder::build(&mut reader, &mut sink, &options, &mut |bytes, scans| {
+    let result = builder::build(reader, sink, &options, &mut |bytes, scans| {
         if progress_err.is_some() {
             return;
         }
@@ -171,7 +166,7 @@ pub fn build(
         }
     });
     match result {
-        Ok(summary) => {
+        Ok((summary, _sink)) => {
             serde_json::to_string(&summary).map_err(|e| JsValue::from(JsError::new(&e.to_string())))
         }
         Err(e) => {
@@ -190,4 +185,126 @@ pub fn build(
 #[wasm_bindgen(start)]
 pub fn start() {
     console_error_panic_hook::set_once();
+}
+
+fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOptions, JsValue> {
+    let opts: BuildOpts = serde_json::from_str(options_json)
+        .map_err(|e| JsError::new(&format!("options_json: {e}")))?;
+    let defaults = BuilderOptions::default();
+    Ok(BuilderOptions {
+        source_name: opts.source_name,
+        source_size_bytes: input_len as u64,
+        min_intensity: opts.min_intensity.map(|x| x as f32),
+        strip_max_points: opts.strip_max_points.unwrap_or(defaults.strip_max_points),
+        strip_max_scans: opts.strip_max_scans.unwrap_or(defaults.strip_max_scans),
+        leaf_max_points: opts.leaf_max_points.unwrap_or(defaults.leaf_max_points),
+        max_depth: opts.max_depth.unwrap_or(defaults.max_depth),
+        grid_w: opts.grid_w.unwrap_or(defaults.grid_w),
+        grid_h: opts.grid_h.unwrap_or(defaults.grid_h),
+        root_fanout: opts.root_fanout.unwrap_or(defaults.root_fanout),
+        root_max: opts.root_max.unwrap_or(defaults.root_max),
+    })
+}
+
+/// F12/D5: a resumable build that JS drives one time-slice at a time, so the
+/// worker can serve tile reads between steps and open the .lcms file while it
+/// is still being written.
+#[wasm_bindgen]
+pub struct WasmBuild {
+    session: Option<builder::BuildSession<MzmlReader<ReadAdapter>, JsSink>>,
+}
+
+#[wasm_bindgen]
+impl WasmBuild {
+    /// `read(offset, len) -> Uint8Array | undefined`, `write(offset, bytes)`,
+    /// `truncate(len)`, options as JSON (same keys as `build`).
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        read: &Function,
+        input_len: f64,
+        write: &Function,
+        truncate: &Function,
+        options_json: &str,
+    ) -> Result<WasmBuild, JsValue> {
+        let options = options_from_json(options_json, input_len)?;
+        let adapter = ReadAdapter {
+            read: read.clone(),
+            offset: 0.0,
+            total: input_len,
+        };
+        let reader =
+            MzmlReader::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
+        let sink = JsSink {
+            write: write.clone(),
+            truncate: truncate.clone(),
+        };
+        Ok(WasmBuild {
+            session: Some(builder::BuildSession::new(reader, sink, options)),
+        })
+    }
+
+    /// Pull scans for at most `max_ms` milliseconds (in slices of 16 scans).
+    /// Returns 0 = Working, 1 = StripBuilt, 2 = InputEnded (the final partial
+    /// strip is built before InputEnded).
+    pub fn step(&mut self, max_ms: f64) -> Result<u32, JsValue> {
+        let session = self.session()?;
+        let started = Date::now();
+        loop {
+            let st = session
+                .step(16)
+                .map_err(|e| JsError::new(&format!("build step: {e}")))?;
+            match st {
+                builder::StepStatus::Working => {
+                    if Date::now() - started >= max_ms {
+                        return Ok(0);
+                    }
+                }
+                builder::StepStatus::StripBuilt => return Ok(1),
+                builder::StepStatus::InputEnded => return Ok(2),
+            }
+        }
+    }
+
+    /// Write the provisional tail (D5). JSON CheckpointInfo.
+    pub fn checkpoint(&mut self) -> Result<String, JsValue> {
+        let info = self
+            .session()?
+            .checkpoint()
+            .map_err(|e| JsError::new(&format!("checkpoint: {e}")))?;
+        serde_json::to_string(&info).map_err(|e| JsValue::from(JsError::new(&e.to_string())))
+    }
+
+    pub fn finish(&mut self) -> Result<String, JsValue> {
+        let session = self
+            .session
+            .take()
+            .ok_or_else(|| JsError::new("build already finished"))?;
+        let summary = session
+            .finish()
+            .map_err(|e| JsError::new(&format!("finish: {e}")))?;
+        serde_json::to_string(&summary).map_err(|e| JsValue::from(JsError::new(&e.to_string())))
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn bytes_consumed(&self) -> f64 {
+        self.session
+            .as_ref()
+            .map(|s| s.bytes_consumed())
+            .unwrap_or(0) as f64
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn scans_done(&self) -> f64 {
+        self.session.as_ref().map(|s| s.scans_done()).unwrap_or(0) as f64
+    }
+}
+
+impl WasmBuild {
+    fn session(
+        &mut self,
+    ) -> Result<&mut builder::BuildSession<MzmlReader<ReadAdapter>, JsSink>, JsValue> {
+        self.session
+            .as_mut()
+            .ok_or_else(|| JsValue::from(JsError::new("build already finished")))
+    }
 }

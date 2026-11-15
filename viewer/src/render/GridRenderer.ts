@@ -7,7 +7,8 @@
 
 export const GRID_W = 128;
 export const GRID_H = 64;
-export const HEIGHT = 0.35;
+import { HEIGHT } from "../coords.ts"; // F1/R13: one definition (coords.ts)
+export { HEIGHT };
 
 import { FRAG_COMMON, HEIGHT_FN } from "./shaders.ts";
 
@@ -20,18 +21,23 @@ uniform mat4 uVP;
 // per tile (computed in doubles on the CPU, cast here)
 uniform vec3 uOrigin;        // tile corner in world (camera-relative)
 uniform float uCellX;        // world units per m/z cell
+uniform float uLine;         // 1 = wireframe pass
 uniform float uWorldPerSec;  // world units per second
 uniform ivec2 uSize;         // tile w,h
 uniform int uLayer;
 uniform float uExtent;       // tile time extent in world units (rt_max - rt_min)
+uniform float uShowSmall;    // F9: draw lines whose top is below 0.2% of the height scale
+uniform float uFade;         // F9: wireframe line fade for this tile (0..1)
 // globals
 uniform sampler2DArray uGrid;
 uniform sampler2D uRowRt;
 ${HEIGHT_FN}
 out vec3 vWorld;
 out float vColorCoord;
+out float vFade;
 
 void main() {
+  vFade = uFade;
   int col = min(int(aMesh.x), uSize.x - 1);
   int row = min(int(aMesh.y), uSize.y - 1);
   float x;
@@ -43,6 +49,12 @@ void main() {
   else if (aMesh.y >= float(uSize.y - 1)) z = uExtent;
   else z = texelFetch(uRowRt, ivec2(row, uLayer), 0).r * uWorldPerSec;
   float t = heightT(texelFetch(uGrid, ivec3(col, row, uLayer), 0).r);
+  if (uLine > 0.5 && uShowSmall < 0.5 && t < 0.002) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vWorld = vec3(0.0);
+    vColorCoord = 0.0;
+    return;
+  }
   float y = aMesh.z > 0.0 ? 0.0 : t * uHEIGHT * uSy;
   vColorCoord = t / uTClampN;
   vec3 world = uOrigin + vec3(x, y, z);
@@ -51,13 +63,22 @@ void main() {
 }
 `;
 
+// One program for fills and the wireframe pass (F9), as in ExactRenderer.
 const FRAG_SRC = `#version 300 es
 precision highp float;
 in vec3 vWorld;
 in float vColorCoord;
+in float vFade;
 out vec4 outColor;
 ${FRAG_COMMON}
-void main() { outColor = shaded(vWorld, vColorCoord); }
+uniform float uMixBlack; // 0.55 for the wireframe pass, 0 for fills
+uniform float uUseFade;  // 1 for the wireframe pass (alpha = 0.6 * vFade)
+void main() {
+  nearFade(); // F10
+  vec4 c = shaded(vWorld, vColorCoord);
+  float a = uUseFade > 0.5 ? 0.6 * vFade : c.a;
+  outColor = vec4(mix(c.rgb, vec3(0.0), uMixBlack), a);
+}
 `;
 
 /** Control-point table (t, rgba) -> 256x1 RGBA8 ramp texture (S8 step 5). */
@@ -97,7 +118,9 @@ export class GridRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly program: WebGLProgram;
   private readonly vao: WebGLVertexArrayObject;
+  private readonly vaoLine: WebGLVertexArrayObject;
   private readonly indexCount: number;
+  private readonly lineIndexCount: number;
   private readonly gridTex: WebGLTexture;
   private readonly rowRtTex: WebGLTexture;
   private readonly rampTex: WebGLTexture;
@@ -109,13 +132,13 @@ export class GridRenderer {
     const maxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number;
     this.layers = Math.min(2048, maxLayers);
     this.program = this.link(VERT_SRC, FRAG_SRC);
-    for (const name of [
+    const UNIS = [
       "uVP", "uOrigin", "uCellX", "uWorldPerSec", "uSize", "uLayer", "uExtent",
       "uGrid", "uRowRt", "uGain", "uClampN", "uTClampN", "uMode",
       "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightDir", "uFlatLighting",
-    ]) {
-      this.u[name] = gl.getUniformLocation(this.program, name);
-    }
+      "uLine", "uShowSmall", "uFade", "uMixBlack", "uUseFade", "uCamDist",
+    ];
+    for (const name of UNIS) this.u[name] = gl.getUniformLocation(this.program, name);
     const mesh = this.buildMesh();
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
@@ -128,7 +151,33 @@ export class GridRenderer {
     const ibo = gl.createBuffer()!;
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+    // F9: the fill VAO's element binding is complete; bind null before the line
+    // index buffer, otherwise the line buffer overwrites the fill VAO's ibo.
     gl.bindVertexArray(null);
+    // F9: wireframe index buffer over the same mesh - for each cell the edge to
+    // the next column and the edge to the next row (skirt ring excluded)
+    const lineIdx: number[] = [];
+    const mvi = (c: number, r: number) => r * GRID_W + c;
+    for (let r = 0; r < GRID_H; r++) {
+      for (let c = 0; c < GRID_W; c++) {
+        if (c + 1 < GRID_W) lineIdx.push(mvi(c, r), mvi(c + 1, r));
+        if (r + 1 < GRID_H) lineIdx.push(mvi(c, r), mvi(c, r + 1));
+      }
+    }
+    const lineIbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(lineIdx), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    const vaoLine = gl.createVertexArray()!;
+    gl.bindVertexArray(vaoLine);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    const locL = gl.getAttribLocation(this.program, "aMesh");
+    gl.enableVertexAttribArray(locL);
+    gl.vertexAttribPointer(locL, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIbo);
+    gl.bindVertexArray(null);
+    this.vaoLine = vaoLine;
+    this.lineIndexCount = lineIdx.length;
     this.indexCount = mesh.indices.length;
 
     this.gridTex = this.makeArrayTexture();
@@ -236,6 +285,11 @@ export class GridRenderer {
     return this.free.pop() ?? null;
   }
 
+  /** F1/R6 e2e hook: how many layer slots are unallocated. */
+  get freeLayers(): number {
+    return this.free.length;
+  }
+
   freeLayer(layer: number): void {
     this.free.push(layer);
   }
@@ -260,6 +314,7 @@ export class GridRenderer {
     originX: number,
     originZ: number,
     ui: GridUniforms,
+    camDist: number,
   ): void {
     const gl = this.gl;
     gl.useProgram(this.program);
@@ -272,6 +327,10 @@ export class GridRenderer {
     gl.uniform2i(this.u.uSize, tile.gridW, tile.gridH);
     gl.uniform1i(this.u.uLayer, layer);
     gl.uniform1f(this.u.uExtent, (tile.rtMax - tile.rtMin) * worldPerSec);
+    gl.uniform1f(this.u.uLine, 0);
+    gl.uniform1f(this.u.uMixBlack, 0);
+    gl.uniform1f(this.u.uUseFade, 0);
+    gl.uniform1f(this.u.uCamDist, camDist);
     this.setSharedUniforms(ui);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.gridTex);
@@ -287,17 +346,72 @@ export class GridRenderer {
     gl.bindVertexArray(null);
   }
 
-  private setSharedUniforms(ui: GridUniforms): void {
+  /** Wireframe pass (F9): caller skips the call when the tile fade < 0.02. */
+  drawLine(
+    vp: Float32Array,
+    tile: GridDrawInfo,
+    layer: number,
+    cellX: number,
+    worldPerSec: number,
+    originX: number,
+    originZ: number,
+    ui: GridUniforms,
+    fade: number,
+    showSmallValues: boolean,
+    camDist: number,
+  ): void {
     const gl = this.gl;
-    gl.uniform1f(this.u.uGain, ui.gain);
-    gl.uniform1f(this.u.uClampN, ui.clampN);
-    gl.uniform1f(this.u.uTClampN, tOf(ui.clampN, ui.mode, ui.intensityMax));
-    gl.uniform1i(this.u.uMode, ui.mode);
-    gl.uniform1f(this.u.uIntensityMax, ui.intensityMax);
-    gl.uniform1f(this.u.uSy, ui.sy);
-    gl.uniform1f(this.u.uHEIGHT, HEIGHT);
-    gl.uniform3f(this.u.uLightDir, 0.4, 0.9, 0.3);
-    gl.uniform1f(this.u.uFlatLighting, ui.flatLighting ? 1 : 0);
+    gl.useProgram(this.program);
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.uniformMatrix4fv(this.u.uVP, false, vp);
+    gl.uniform3f(this.u.uOrigin, originX, 0, originZ);
+    gl.uniform1f(this.u.uCellX, cellX);
+    gl.uniform1f(this.u.uWorldPerSec, worldPerSec);
+    gl.uniform2i(this.u.uSize, tile.gridW, tile.gridH);
+    gl.uniform1i(this.u.uLayer, layer);
+    gl.uniform1f(this.u.uExtent, (tile.rtMax - tile.rtMin) * worldPerSec);
+    gl.uniform1f(this.u.uLine, 1);
+    gl.uniform1f(this.u.uShowSmall, showSmallValues ? 1 : 0);
+    gl.uniform1f(this.u.uFade, fade);
+    gl.uniform1f(this.u.uMixBlack, 0.55);
+    gl.uniform1f(this.u.uUseFade, 1);
+    gl.uniform1f(this.u.uCamDist, camDist);
+    this.setSharedUniformsOn(this.u, ui);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.gridTex);
+    gl.uniform1i(this.u.uGrid, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.rowRtTex);
+    gl.uniform1i(this.u.uRowRt, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.rampTex);
+    gl.uniform1i(this.u.uRamp, 2);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.bindVertexArray(this.vaoLine);
+    gl.drawElements(gl.LINES, this.lineIndexCount, gl.UNSIGNED_SHORT, 0);
+    gl.bindVertexArray(null);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+
+  private setSharedUniforms(ui: GridUniforms): void {
+    this.setSharedUniformsOn(this.u, ui);
+  }
+
+  private setSharedUniformsOn(u: Record<string, WebGLUniformLocation | null>, ui: GridUniforms): void {
+    const gl = this.gl;
+    gl.uniform1f(u.uGain, ui.gain);
+    gl.uniform1f(u.uClampN, ui.clampN);
+    gl.uniform1f(u.uTClampN, tOf(ui.clampN, ui.mode, ui.intensityMax));
+    gl.uniform1i(u.uMode, ui.mode);
+    gl.uniform1f(u.uIntensityMax, ui.intensityMax);
+    gl.uniform1f(u.uSy, ui.sy);
+    gl.uniform1f(u.uHEIGHT, HEIGHT);
+    gl.uniform3f(u.uLightDir, 0.4, 0.9, 0.3);
+    gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
   }
 
   /** Shared GPU state for other programs that reuse the ramp texture. */

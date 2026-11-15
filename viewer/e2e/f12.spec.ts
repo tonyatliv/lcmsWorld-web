@@ -1,0 +1,155 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { expect, test } from "@playwright/test";
+
+// F12: viewing a build while it is being written (D5 checkpoints).
+// The debug hooks stretch the build (tiny strips, per-slice delay) so at least
+// three checkpoints land while the view is open.
+
+const mzml = new URL("../public/fixtures/small.mzML", import.meta.url);
+const SOURCE = new URL("../../testdata/synth/small.mzML", import.meta.url);
+
+test.skip(!existsSync(mzml), "public/fixtures/small.mzML missing (copy from testdata/synth)");
+
+function sha256(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+test("build while viewing: strips appear, camera survives checkpoints, final file matches native @slow", async ({
+  page,
+}) => {
+  test.setTimeout(420_000);
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.lcmsBuildOptions = { strip_max_scans: 5 };
+    w.lcmsStepMs = 5;
+    w.lcmsBuildDelayMs = 400;
+  });
+  await page.goto("/");
+  await page.setInputFiles("#file", mzml.pathname);
+
+  // first checkpoint: the partial file opens automatically and shows data
+  await page.waitForFunction(
+    () => window.lcmsState.file !== null && window.lcmsStats().draw > 0,
+    undefined,
+    { timeout: 180_000 },
+  );
+  const provisionalAtOpen = await page.evaluate(() => window.lcmsState.file?.provisional != null);
+  expect(provisionalAtOpen).toBe(true);
+
+  const t0 = Date.now();
+  const logPhase = (m: string): void => console.log(`phase +${((Date.now() - t0) / 1000).toFixed(1)}s: ${m}`);
+  logPhase("camera set");
+  // the camera distance set right after the first checkpoint must survive the
+  // later checkpoint swaps and the final swap to the stored file
+  await page.evaluate(() => window.lcmsState.camera.setDistance(2.5));
+
+  // poll the open file until the build finishes: the scan count must climb
+  // through at least three checkpoints, with data on screen the whole time
+  const poll = await page.evaluate(async () => {
+    const scanCounts = new Set<number>();
+    let anyDraw = false;
+    let anyProvisional = false;
+    let waited = 0;
+    while (waited < 240_000) {
+      const s = window.lcmsStats();
+      if (s.draw > 0) anyDraw = true;
+      if (window.lcmsState.file?.provisional != null) anyProvisional = true;
+      if (s.scans > 0) scanCounts.add(s.scans);
+      const bar = document.querySelector<HTMLElement>("#buildbar");
+      if (!bar || getComputedStyle(bar).display === "none") break;
+      await new Promise((r) => setTimeout(r, 500));
+      waited += 500;
+    }
+    return { counts: [...scanCounts].sort((a, b) => a - b), anyDraw, anyProvisional };
+  });
+  expect(poll.anyDraw, "canvas showed data during the build").toBe(true);
+  expect(poll.counts.length, `scan counts seen: ${poll.counts.join(",")}`).toBeGreaterThanOrEqual(3);
+  expect(poll.counts).toEqual([...poll.counts].sort((a, b) => a - b));
+
+  logPhase("waiting stored");
+  await expect(page.locator("#stored")).toContainText("small.lcms", { timeout: 240_000 });
+  logPhase("stored seen");
+  await page.waitForFunction(() => window.lcmsStats().draw > 0, undefined, { timeout: 60_000 });
+
+  // camera untouched across all swaps
+  const cam = await page.evaluate(() => ({
+    dist: window.lcmsState.camera.distance,
+    provisional: window.lcmsState.file?.provisional ?? null,
+  }));
+  expect(Math.abs(cam.dist - 2.5)).toBeLessThan(0.01);
+  expect(cam.provisional).toBeNull(); // the open file is now the complete stored file
+
+  // byte-identical to the native build with the SAME strip layout (the CLI
+  // strip-size override exists for exactly this comparison)
+  logPhase("native build");
+  const native = "/tmp/opencode/f12_native_small.lcms";
+  execFileSync(
+    "cargo",
+    ["-q", "run", "-p", "lcms-cli", "--", "build", SOURCE.pathname, "--out", native, "--strip-max-scans", "5"],
+    { stdio: "ignore", timeout: 60_000 },
+  );
+  logPhase("download");
+  const consoleTexts: string[] = [];
+  page.on("console", (m) => consoleTexts.push(m.text()));
+  const dl = page.waitForEvent("download", { timeout: 60_000 });
+  const ok = await page.evaluate(() => window.lcmsSaveCopy());
+  expect(ok).toBe(true);
+  logPhase("save copy invoked");
+  let d;
+  try {
+    d = await dl;
+  } catch (e) {
+    console.log("download wait failed; page console was:", JSON.stringify(consoleTexts.slice(-15)));
+    throw e;
+  }
+  logPhase("download event");
+  const stored = "/tmp/opencode/f12_stored_small.lcms";
+  await d.saveAs(stored);
+  expect(sha256(stored)).toBe(sha256(native));
+
+  for (let i = 0; i < 6; i++) {
+    console.log("post-done stats:", JSON.stringify(await page.evaluate(() => window.lcmsStats())));
+    await page.waitForTimeout(1000);
+  }
+
+  // the view equals opening that file directly: same index, and a fresh open
+  // of the stored file lands on the same numbers
+  const afterDone = await page.evaluate(() => ({
+    tiles: window.lcmsStats().tiles,
+    scans: window.lcmsStats().scans,
+  }));
+  // the built file is already open, so the landing-page stored list is hidden;
+  // reload to reopen it the same way a previously stored file is opened
+  await page.reload();
+  await expect(page.locator("#stored")).toContainText("small.lcms", { timeout: 30_000 });
+  await page.click("#stored button:text-is('open')");
+  await page.waitForFunction(() => window.lcmsStats().draw > 0, undefined, { timeout: 120_000 });
+  const reopened = await page.evaluate(() => ({
+    tiles: window.lcmsStats().tiles,
+    scans: window.lcmsStats().scans,
+  }));
+  expect(reopened).toEqual(afterDone);
+});
+
+test("cancel during a build with a partial view open closes the view and stores nothing @slow", async ({
+  page,
+}) => {
+  test.setTimeout(240_000);
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.lcmsBuildOptions = { strip_max_scans: 5 };
+    w.lcmsStepMs = 5;
+    w.lcmsBuildDelayMs = 400;
+  });
+  await page.goto("/");
+  await page.setInputFiles("#file", mzml.pathname);
+
+  // wait for the first checkpoint (partial view open), then cancel
+  await page.waitForFunction(() => window.lcmsState.file !== null, undefined, { timeout: 120_000 });
+  await page.evaluate(() => document.querySelector<HTMLButtonElement>("#buildcancel")?.click());
+  await expect(page.locator("#banner")).toContainText("Build cancelled.", { timeout: 30_000 });
+  await page.waitForFunction(() => window.lcmsState.file === null, undefined, { timeout: 30_000 });
+  expect((await page.locator("#stored").textContent())?.trim()).toBe("");
+});

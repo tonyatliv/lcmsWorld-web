@@ -44,7 +44,7 @@ async function nonBackgroundFraction(page: import("@playwright/test").Page): Pro
 
 test("root grid tiles render; console uniforms repaint without reload", async ({ page }) => {
   await page.goto("/?url=/fixtures/small.lcms");
-  await expect(page.locator("#app")).toContainText("tiles");
+  await expect(page.locator("#ip-file")).toContainText("small.lcms"); // F3: open marker is the panel name row
   await page.evaluate(() => {
     window.lcmsState.detail = 1; // coarse LOD: keep this test about uniforms, not refinement
     window.lcmsUi.gain = 1;
@@ -82,7 +82,7 @@ const datasetA = new URL("../public/fixtures/datasetA.lcms", import.meta.url);
 test("no visible ground gaps between adjacent root tiles (datasetA, 5 roots)", async ({ page }) => {
   test.skip(!existsSync(datasetA), "public/fixtures/datasetA.lcms missing (copy from testdata/out)");
   await page.goto("/?url=/fixtures/datasetA.lcms");
-  await expect(page.locator("#app")).toContainText("roots 5");
+  await expect(page.locator("#ip-file")).toContainText("datasetA"); // F3: "roots 5" tile dump is gone; the gap test below is the 5-root check
   await page.waitForTimeout(800);
 
   // top-down view so tile silhouettes lie side by side without perspective tricks

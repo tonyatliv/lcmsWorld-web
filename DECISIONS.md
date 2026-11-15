@@ -207,3 +207,118 @@ Boot rewrites `?url=` to an absolute URL before handing it to the range worker; 
 URLs would otherwise resolve against the worker script's location (`/assets/` in dist).
 The absolute URL doubles as the localStorage persistence key, so dev (origin-local) and
 dist-hosted runs share one entry per dataset.
+
+## F4 — axes layout (2026-11-14)
+
+- PLAN_FINISH F4 gives the layout algorithm, not the C++ one (Landscape::addMarkers uses
+  ad-hoc 0.001..1000 step tables and a 20 px screen gap). Followed the plan; recorded the
+  two places the plan's wording needed interpretation:
+  1. "26 px further out" for titles: along the line normal pointing away from the stage
+     centre (the direction the numbers themselves sit, extended).
+  2. "the end nearer the camera" for number placement: squared world distance of the line's
+     ground endpoints to camera.eye() (ground y=0), compared before screen clipping; the
+     clipped end then decides between the "14 px beyond the data edge" and "just inside the
+     border" placement.
+- Grid lines are a GL LINES program (aPos/uVP/uColor) with SRC_ALPHA blending at alpha 0.3
+  ("text colour at 30 %"), depth test on, drawn between the ground quad and the tiles;
+  render() was reordered ground->lines->tiles to match the plan's depth intent (tiles were
+  previously drawn before the ground quad, equivalent under the depth test).
+
+## F7 - D1 exact-level geometry (join, inferred zeros, caps)
+
+- Amended drawing rule implemented in `viewer/src/render/exactShape.ts` (pure CPU
+  reference: `pieces()`, `pieceAt()`, `heightAt()`) and mirrored in the
+  `ExactRenderer` vertex shader. The shader and the CPU twin interpolate in
+  WORLD HEIGHT (after gain/clamp/transform), never raw intensity.
+- Named constant `CENTROID_SHOULDER_MZ = 0.02` (exactShape.ts), used as S0 for
+  centroid data; profile/mixed uses `gap_mz / 5`.
+- Joining requires `joinGap > 0` as well as `B.mz - A.mz <= joinGap`: the plan's
+  "Centroid data: 0 (nothing joins)" is read as "centroids never join", so
+  duplicate m/z values in centroid data get two zero-width shoulders instead
+  of a zero-width segment.
+- "Same scan" across the instance buffer (`[dummy, p0..pn-1, dummy]`) is
+  `rt0 == rt0 && rt1 == rt1 && rt0 >= 0` per the plan; the dummy records mark
+  absent neighbours at slice ends.
+- Tile-boundary notches: neighbours only join inside one tile; a point at a
+  tile edge gets the profile flat cap (S0/2), which is exactly half the median
+  point spacing because the builder writes `gap_mz = 5 x median spacing`.
+- `pick/surface.ts` uses `exactShape.pieceAt` and interpolates both world
+  height and raw intensity along the covering piece (the plan's
+  "never picked/reported" applies to the inferred zeros themselves).
+- F7 e2e reduction (agreed): the centroid "coloured width doubles when the m/z
+  stretch doubles" pixel test could not be made reliable on this VM - at the
+  ~0.05 zoom needed for the 0.02 Th shoulder to be measurable the view is a
+  grid-line wash at ~120 px/Th, and tall points clip the near plane into giant
+  wedges (pre-existing, unrelated to D1). That behaviour is covered instead by
+  a vitest (`tests/exactShape.test.ts`: centroid piece span is fixed in m/z, so
+  world width doubles with the stretch). The profile "continuous coloured run
+  across an exact-tile join" e2e is kept and runs at distance 1.5 (@slow).
+
+## F8 - D2 marker
+
+- `NearestCtx` gained `cursor: [number, number]` (canvas px): D2 measures
+  distance from the cursor to the projected point, not from the surface hit.
+  `window.lcmsPickAt` (synthetic) passes the projection of its own hit.
+- Exact `world` is rebuilt in doubles from the point itself
+  (`(mz-target.mz)*kx*sx`, height, `(scan rt - target.rt)*kz*sz`); the hit's
+  world is used only to locate the scan/mz neighbourhood.
+- Marker is a DOM element (`#pick-marker` in index.html CSS, two `<i>` bars,
+  ink lines + 1 px --bg outline) positioned in `main.ts:updateMarker` from the
+  same `vp` the scene used.
+- F1/B7 twin fix: `surfaceY` multiplies by `stretchScale(ui.sy)` to match the
+  GPU `sy` uniform for negative stretch (the old `1 + sy` formula was the
+  CPU/GPU mismatch noted in F7; F8 is where the plan fixes it).
+
+## F9 - Wireframe (D3)
+
+- Chromium/SwiftShader probe finding: a *second* WebGL program used only for
+  `gl.LINES` rasterized nothing on this VM (vertex attribs verified correct in a
+  fill-mode probe of the same geometry). Decision: the wireframe pass reuses the
+  tile fill program with `uMixBlack = 0.55` and `uUseFade`/`vFade`, drawing the
+  line index buffers (`b.vaoLine`) with `gl.LINES`, depth writes off, blend on.
+  Same uniform/attribute layout, so one program is enough.
+- Fills get `GL_POLYGON_OFFSET_FILL` (1,1) so lines win the depth test where
+  they share the surface.
+- Line fade (D3): on-screen width 3 px -> 0, 8 px -> 1, computed per tile from
+  the tile cell size under the current camera; tiles fading out are skipped.
+- Wireframe toggle and "Show small values" menu items enabled.
+
+## F10 - Depth fade and frame log
+
+- `NEAR_FADE_MIN = 0.15`, `NEAR_FADE_MAX = 0.40` (fraction of camera distance,
+  `r = (1/gl_FragCoord.w) / uCamDist`): discard below the min, Bayer-4x4 dither
+  dissolve between the two, so geometry approaching the near plane disappears
+  progressively instead of popping.
+- `state.frameLog`: 600-frame ring of `{frame, dist, drawn tiles, evicted,
+  wanted, minDepthRatio}`; `window.lcmsFrameLog` reads it, `window.lcmsZoomProbe`
+  replays a wheel sequence, reads back the non-background fraction per frame and
+  returns flagged frames as PNGs; `window.lcmsMinWidthOff` disables the F7
+  per-depth minimum width for A/B testing.
+
+## F11 - checkpointed builds
+
+- The checkpoint tail is written at the same `payload_end` that `finish` later
+  uses. This keeps tile payload offsets stable for a viewer holding tile
+  offsets from an earlier checkpoint, and makes the final file byte-identical to
+  a no-checkpoint build after `sink.truncate(file_length)`.
+- Provisional META records `{bytes_consumed, source_size_bytes}`. The checkpoint
+  view extrapolates `rt_max` from that ratio, so the estimated data extent is a
+  viewer-only display value; stored complete files have no provisional META.
+- `Sink::truncate` is a real operation on the Rust sinks and maps to the OPFS
+  sync access handle in F12.
+
+## F12 - viewing while building
+
+- The build worker keeps the OPFS handle open after `finish` until the main
+  thread posts `{close:true}`. This lets an in-flight `PortSource` checkpoint
+  read finish against the completed file instead of returning zero-filled
+  reads.
+- Checkpoint messages arriving after `done` (or after a build has been
+  cancelled/finished while `openFile` is awaiting) are stale and are ignored.
+- `showFile` was split from `installFile`; F12 checkpoint opening reuses the
+  already-parsed file instead of opening the same port twice.
+- During F12 e2e debugging, the F9 grid wireframe code created the line IBO
+  while the grid fill VAO was still bound, which overwrote the fill VAO's
+  element-array binding and produced a GL buffer-size error storm. Decision:
+  unbind the VAO before allocating/binding the shared line IBO, then bind the
+  line IBO only inside the line VAO.

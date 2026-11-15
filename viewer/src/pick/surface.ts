@@ -2,8 +2,9 @@ import type { Meta } from "../format/meta.ts";
 import type { ScanTable } from "../format/scans.ts";
 import type { TileIndex } from "../format/tidx.ts";
 import type { TileCache } from "../tiles/Cache.ts";
-import type { WorldTransform } from "../coords.ts";
+import { HEIGHT, stretchScale, type WorldTransform } from "../coords.ts";
 import { tOf } from "../render/GridRenderer.ts";
+import { CENTROID_SHOULDER_MZ, pieceAt, type ShapeParams } from "../render/exactShape.ts";
 
 /**
  * CPU-side surface height from the CPU copies of the drawn tiles (S11/B7).
@@ -11,7 +12,7 @@ import { tOf } from "../render/GridRenderer.ts";
  * picking and shading agree.
  */
 
-export const SURFACE_HEIGHT = 0.35;
+const SURFACE_HEIGHT = HEIGHT; // F1/R13: one definition (coords.ts)
 
 export interface SurfaceCtx {
   tidx: TileIndex;
@@ -26,7 +27,7 @@ export interface SurfaceCtx {
 }
 
 export function surfaceY(raw: number, ui: { gain: number; clampN: number; mode: number; sy: number }, intensityMax: number): number {
-  return tOf(Math.min(raw * ui.gain / intensityMax, ui.clampN), ui.mode, intensityMax) * SURFACE_HEIGHT * (1 + ui.sy);
+  return tOf(Math.min(raw * ui.gain / intensityMax, ui.clampN), ui.mode, intensityMax) * SURFACE_HEIGHT * stretchScale(ui.sy);
 }
 
 export interface SurfaceHit {
@@ -93,33 +94,25 @@ export function heightAt(ctx: SurfaceCtx, mz: number, rt: number): SurfaceHit | 
   if (slot < 0) return null;
   const off = offs[slot];
   const count = counts[slot];
-  const stickHalf = ctx.stickHalfMz;
-  // binary search the point covering mz within this scan
-  let lo = off;
-  let hi = off + count - 1;
-  let i = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (mzs[mid] === mz) {
-      i = mid;
-      break;
-    }
-    if (mzs[mid] < mz) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  let raw = 0;
-  if (i >= 0) raw = intens[i];
-  else {
-    const j = hi; // last point below mz
-    if (j >= off && j + 1 < off + count) {
-      const gap = ctx.meta.gap_mz;
-      const connected = mzs[j + 1] - mzs[j] <= gap && ctx.meta.spectrum_mode !== "centroid";
-      if (connected && mz >= mzs[j] && mz <= mzs[j + 1]) {
-        const f = (mz - mzs[j]) / (mzs[j + 1] - mzs[j]);
-        raw = intens[j] + (intens[j + 1] - intens[j]) * f;
-      } else if (mz - mzs[j] <= stickHalf) raw = intens[j];
-      else if (mzs[j + 1] - mz <= stickHalf) raw = intens[j + 1];
-    } else if (j >= off && mz - mzs[j] <= stickHalf) raw = intens[j];
-  }
-  return { y: surfaceY(raw, ui, imax), raw, tileIdx: idx, kind: "exact" };
+  if (count <= 0) return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
+
+  // D1/F7: the drawn shape - joined runs, shoulders, caps - via the shared
+  // reference implementation. Minimum width uses the pixel size at the target
+  // distance (acceptable on the CPU side, per the plan).
+  const profile = ctx.meta.spectrum_mode !== "centroid";
+  const params: ShapeParams = {
+    joinGap: profile ? ctx.meta.gap_mz : 0,
+    shoulder: profile ? ctx.meta.gap_mz / 5 : CENTROID_SHOULDER_MZ,
+    profile,
+    minHalfWidthMz: ctx.stickHalfMz,
+  };
+  const found = pieceAt(mzs, off, count, mz, params);
+  if (!found) return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
+  const { i, pc } = found;
+  const f = pc.x1 > pc.x0 ? (mz - pc.x0) / (pc.x1 - pc.x0) : 0;
+  const rawAt = (code: 0 | 1 | 2): number =>
+    code === 0 ? 0 : code === 1 ? intens[off + i] : intens[off + i + 1];
+  const raw = rawAt(pc.h0) + (rawAt(pc.h1) - rawAt(pc.h0)) * f;
+  const y = surfaceY(rawAt(pc.h0), ui, imax) + (surfaceY(rawAt(pc.h1), ui, imax) - surfaceY(rawAt(pc.h0), ui, imax)) * f;
+  return { y, raw, tileIdx: idx, kind: "exact" };
 }

@@ -7,14 +7,25 @@ declare global {
   }
 }
 
+import type { CheckpointInfo } from "../workers/buildWorker.ts";
+
 export interface BuildHost {
   openStored(name: string): Promise<void>;
   report(message: string): void;
+  /** F12: a checkpoint tail was written; open/refresh the partial view. */
+  onCheckpoint(worker: Worker, name: string, info: CheckpointInfo): Promise<void>;
+  /** F12: the build completed; swap the partial view to the stored file. */
+  onDone(name: string): Promise<void>;
+  /** F12: a build with a partial view open was cancelled. */
+  onCancelled(): void;
 }
 
 export interface BuildUi {
   handleFile(file: File): boolean; // true when the file was accepted for build
   refreshStored(): void;
+  storedList(): { name: string; size: number }[]; // cached list for File ▸ Stored files (F2)
+  saveCopy(): boolean; // File ▸ Save a copy of the .lcms…
+  deleteStored(name: string): void;
 }
 
 const MZML = /\.(mzml|xml)(\.gz)?$/i;
@@ -36,11 +47,12 @@ export function attachBuildUi(host: BuildHost): BuildUi {
   const text = document.querySelector<HTMLSpanElement>("#buildtext");
   const cancelBtn = document.querySelector<HTMLButtonElement>("#buildcancel");
   const stored = document.querySelector<HTMLDivElement>("#stored");
-  const saveBtn = document.querySelector<HTMLButtonElement>("#savelcms");
 
   let worker: Worker | null = null;
+  let checkpointed = false;
   let currentOut: string | null = null;
   let pendingCancel = false;
+  let cache: { name: string; size: number }[] = [];
 
   void navigator.storage?.persist?.().catch(() => undefined); // ask for durable storage (S13 step 3)
 
@@ -62,30 +74,66 @@ export function attachBuildUi(host: BuildHost): BuildUi {
       return;
     }
     showBar(`building ${file.name}...`);
+    checkpointed = false;
+    const dbg = window as unknown as {
+      lcmsBuildOptions?: Record<string, unknown>;
+      lcmsStepMs?: number;
+      lcmsBuildDelayMs?: number;
+    };
+    const debug = dbg.lcmsBuildOptions;
+    const stepMs = dbg.lcmsStepMs;
+    const delayMs = dbg.lcmsBuildDelayMs;
     worker = new Worker(new URL("../workers/buildWorker.ts", import.meta.url), { type: "module" });
     worker.onmessage = (e: MessageEvent) => {
-      const m = e.data as { type: string; name?: string; size?: number; bytes?: number; scans?: number; mbps?: number; mem?: number; message?: string };
+      const m = e.data as {
+        type: string;
+        name?: string;
+        size?: number;
+        bytes?: number;
+        scans?: number;
+        mbps?: number;
+        mem?: number;
+        message?: string;
+        cancelled?: boolean;
+        info?: CheckpointInfo;
+      };
       if (m.mem != null) (window as { lcmsBuildMem?: number }).lcmsBuildMem = m.mem;
       if (m.type === "progress" && m.bytes != null) {
-        if (prog) prog.value = (100 * m.bytes) / file.size;
-        if (text) text.textContent = `${(m.bytes / 2 ** 20).toFixed(0)} MB of ${(file.size / 2 ** 20).toFixed(0)} MB - ${m.scans ?? 0} scans - ${(m.mbps ?? 0).toFixed(1)} MB/s`;
+        const pct = Math.round((100 * m.bytes) / file.size);
+        if (prog) prog.value = pct;
+        if (text) {
+          text.textContent = checkpointed
+            ? `building - ${pct} % - showing the part converted so far`
+            : `${(m.bytes / 2 ** 20).toFixed(0)} MB of ${(file.size / 2 ** 20).toFixed(0)} MB - ${m.scans ?? 0} scans`;
+        }
+      } else if (m.type === "checkpoint" && m.info && m.name) {
+        if (currentOut || !worker) return; // a queued checkpoint after the final swap is stale
+        checkpointed = true;
+        void host.onCheckpoint(worker, m.name, m.info);
       } else if (m.type === "done") {
         hideBar();
-        worker?.terminate();
+        // F12: the worker keeps serving reads until the viewer swaps to the
+        // stored file; close() is sent by the host after the swap
         worker = null;
         currentOut = m.name ?? null;
         host.report(`built ${m.name} (${((m.size ?? 0) / 2 ** 20).toFixed(1)} MB)`);
-        void openStored(m.name ?? "");
-        refreshStored();
+        void host.onDone(m.name ?? "").finally(() => refreshStored());
       } else if (m.type === "error") {
         hideBar();
-        worker?.terminate();
+        if (worker) worker.terminate();
         worker = null;
+        if (m.cancelled) host.onCancelled();
         host.report(friendly(m.message ?? "unknown error"));
         refreshStored();
       }
     };
-    worker.postMessage({ name: file.name, file });
+    worker.postMessage({
+      name: file.name,
+      file,
+      ...(debug ? { options: debug } : {}),
+      ...(stepMs ? { stepMs } : {}),
+      ...(delayMs ? { delayMs } : {}),
+    });
     if (pendingCancel) {
       worker.postMessage({ cancel: true });
       pendingCancel = false;
@@ -94,13 +142,12 @@ export function attachBuildUi(host: BuildHost): BuildUi {
 
   async function openStored(name: string): Promise<void> {
     if (!name) return;
+    currentOut = name; // File > Save a copy of the .lcms... works for reopened files (F2)
     await host.openStored(name);
-    if (saveBtn) saveBtn.style.display = "inline-block";
   }
 
   async function refreshStored(): Promise<void> {
-    if (!stored) return;
-    stored.textContent = "";
+    cache = [];
     let dir: FileSystemDirectoryHandle;
     try {
       dir = await navigator.storage.getDirectory();
@@ -110,42 +157,58 @@ export function attachBuildUi(host: BuildHost): BuildUi {
     for await (const [name, handle] of dir.entries()) {
       if (!name.toLowerCase().endsWith(".lcms")) continue;
       const file = handle as FileSystemFileHandle;
-      const parent = dir;
       const f = await file.getFile();
+      cache.push({ name, size: f.size });
+    }
+    if (!stored) return;
+    stored.textContent = "";
+    for (const { name, size } of cache) {
       const row = document.createElement("div");
       const label = document.createElement("span");
-      label.textContent = `${name}  ${(f.size / 2 ** 20).toFixed(1)} MB  `;
+      label.textContent = `${name}  ${(size / 2 ** 20).toFixed(1)} MB  `;
       const open = document.createElement("button");
       open.textContent = "open";
       open.addEventListener("click", () => void openStored(name));
       const del = document.createElement("button");
       del.textContent = "delete";
-      del.addEventListener("click", () => {
-        void parent.removeEntry(name).then(() => refreshStored());
-      });
+      del.addEventListener("click", () => void deleteStored(name));
       row.append(label, open, del);
       stored.append(row);
     }
+  }
+
+  async function deleteStored(name: string): Promise<void> {
+    try {
+      const dir = await navigator.storage.getDirectory();
+      await dir.removeEntry(name);
+    } catch {
+      /* already gone */
+    }
+    if (currentOut === name) currentOut = null;
+    await refreshStored();
+  }
+
+  function saveCopy(): boolean {
+    if (!currentOut) return false;
+    const name = currentOut;
+    void (async () => {
+      const dir = await navigator.storage.getDirectory();
+      const h = await dir.getFileHandle(name);
+      const f = await h.getFile();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(f);
+      a.download = name;
+      console.log(`saveCopy: ${name} ${f.size} bytes -> ${a.href}`);
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    })();
+    return true;
   }
 
   cancelBtn?.addEventListener("click", () => {
     if (worker) worker.postMessage({ cancel: true });
     else pendingCancel = true; // cancel arrived before the worker spun up
     if (text) text.textContent = "cancelling...";
-  });
-
-  saveBtn?.addEventListener("click", () => {
-    if (!currentOut) return;
-    void (async () => {
-      const dir = await navigator.storage.getDirectory();
-      const h = await dir.getFileHandle(currentOut ?? "");
-      const f = await h.getFile();
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(f);
-      a.download = currentOut ?? "out.lcms";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
-    })();
   });
 
   refreshStored();
@@ -156,5 +219,8 @@ export function attachBuildUi(host: BuildHost): BuildUi {
       return true;
     },
     refreshStored: () => void refreshStored(),
+    storedList: () => [...cache],
+    saveCopy,
+    deleteStored: (name) => void deleteStored(name),
   };
 }

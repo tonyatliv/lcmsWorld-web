@@ -5,6 +5,7 @@ import { TILE_KIND_EXACT } from "../src/format/header.ts";
 import { TileTree } from "../src/tiles/TileTree.ts";
 import { HttpRangeSource, type ByteSource } from "../src/io/ByteSource.ts";
 import { TINY_LCMS_B64 } from "./fixtures/tiny.lcms.base64.ts";
+import { fmtIntensity, fmtMz, fmtRtMin, fmtRtSec } from "../src/ui/format.ts"; // F1/R2
 
 /** ByteSource over an in-memory byte array (tests only). */
 class BufferSource implements ByteSource {
@@ -145,5 +146,20 @@ describe("HttpRangeSource", () => {
     await expect(src.read(0, 64)).rejects.toThrow(/range requests/);
     expect(fetchMock.mock.calls[0][1].headers.Range).toBe("bytes=0-63");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("ui/format (F1/R2)", () => {
+  it("fmtRtMin: 1774.2 s -> 29.570 min", () => {
+    expect(fmtRtMin(1774.2)).toBe("29.570");
+  });
+  it("fmtRtSec: 2 decimals", () => {
+    expect(fmtRtSec(1774.2)).toBe("1774.20");
+  });
+  it("fmtMz: 5 decimals", () => {
+    expect(fmtMz(240.04)).toBe("240.04000");
+  });
+  it("fmtIntensity: sci notation", () => {
+    expect(fmtIntensity(946910)).toBe("9.4691e+5");
   });
 });

@@ -27,7 +27,7 @@ async function canvasPixelHash(page: import("@playwright/test").Page): Promise<s
 
 test("ground rectangle is visible and all controls move the view", async ({ page }) => {
   await page.goto("/?url=/fixtures/tiny.lcms");
-  await expect(page.locator("#app")).toContainText("points:   7676");
+  await expect(page.locator("#ip-file")).toContainText("7676"); // F3: points row in the information panel
   await page.waitForTimeout(300); // first render
 
   const base = await canvasPixelHash(page);

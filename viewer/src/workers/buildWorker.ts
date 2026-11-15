@@ -1,29 +1,103 @@
 /// <reference lib="webworker" />
-// mzML -> .lcms in-browser build (S13): reads the dropped File in 8 MB slices,
-// drives lcms-wasm, writes the OPFS file through a sync access handle.
-// Offsets cross the wasm boundary as f64 (files > 4 GB).
+// mzML -> .lcms in-browser build (S13, F12): reads the dropped File in 8 MB
+// slices, drives lcms-wasm one time-slice at a time (WasmBuild), writes the
+// OPFS file through a sync access handle, checkpoints after strips (D5) and
+// serves random reads over MessagePorts so the viewer can watch while it
+// builds. Offsets cross the wasm boundary as f64 (files > 4 GB).
 
-import initWasm, { build } from "../wasm-pkg/lcms_wasm.js";
+import initWasm, { WasmBuild } from "../wasm-pkg/lcms_wasm.js";
 
 interface StartMsg {
   name: string;
   file: File;
+  // F12 e2e/debug hooks: builder options override (strip_max_scans, ...) and
+  // the per-step millisecond budget
+  options?: Record<string, unknown>;
+  stepMs?: number;
+  /** e2e hook: sleep after every time slice so checkpoints spread out */
+  delayMs?: number;
 }
 interface CancelMsg {
   cancel: true;
 }
+interface CloseMsg {
+  close: true;
+}
+interface AttachMsg {
+  attach: true;
+  port: MessagePort;
+}
+type WorkerMsg = StartMsg | CancelMsg | CloseMsg | AttachMsg;
 
-let cancelled = false;
+export interface CheckpointInfo {
+  tail_offset: number;
+  file_length: number;
+  scan_count: number;
+  tile_count: number;
+}
+
+const STATUS_WORKING = 0;
+const STATUS_STRIP = 1;
+const STATUS_END = 2;
 
 const CHUNK = 8 * 1024 * 1024;
+const CHECKPOINT_MS = 1500;
+const PROGRESS_MS = 200;
+
+let cancelled = false;
+let handle: FileSystemSyncAccessHandle | null = null;
+let outName: string | null = null;
+let dir: FileSystemDirectoryHandle | null = null;
+let buildDone = false;
+
+/** Serve {id, offset, length} -> {id, bytes} from the sync access handle. */
+function attachReadPort(port: MessagePort): void {
+  port.onmessage = (ev: MessageEvent) => {
+    const { id, offset, length } = ev.data as { id: number; offset: number; length: number };
+    const buf = new Uint8Array(length);
+    try {
+      if (handle) {
+        const got = handle.read(buf, { at: offset });
+        // past the end of the written part: zero-fill, the header bounds reads
+        if (got < length) buf.fill(0, got);
+      }
+    } catch {
+      /* reply zeros */
+    }
+    port.postMessage({ id, bytes: buf.buffer }, [buf.buffer]);
+  };
+  port.start();
+}
+
+/** Yield to the event loop so attached read ports and messages are served. */
+function zeroTurn(): Promise<void> {
+  return new Promise((resolve) => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => resolve();
+    ch.port2.postMessage(0);
+  });
+}
+
+async function removePartial(): Promise<void> {
+  try {
+    if (handle) handle.close();
+  } catch {
+    /* already closed */
+  }
+  handle = null;
+  try {
+    if (dir && outName) await dir.removeEntry(outName);
+  } catch {
+    /* nothing to remove */
+  }
+}
 
 async function run(msg: StartMsg): Promise<void> {
   cancelled = false;
-  const outName = msg.name.replace(/\.(mzML|xml)(\.gz)?$/i, "") + ".lcms";
-  const dir = await navigator.storage.getDirectory();
+  buildDone = false;
+  outName = msg.name.replace(/\.(mzML|xml)(\.gz)?$/i, "") + ".lcms";
+  dir = await navigator.storage.getDirectory();
   const entry = await dir.getFileHandle(outName, { create: true });
-  let handle: FileSystemSyncAccessHandle | null = null;
-  let closed = false;
   try {
     handle = await entry.createSyncAccessHandle();
     await initWasm();
@@ -58,35 +132,59 @@ async function run(msg: StartMsg): Promise<void> {
         throw new Error(`write at ${offset} failed: ${String(err)}`, { cause: err });
       }
     };
-
-    let lastPost = 0;
-    const progress = (a: Float64Array): void => {
-      const now = Date.now();
-      if (now - lastPost < 200) return; // at most 5 posts per second (S13 step 2)
-      lastPost = now;
-      const mem = (self.performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize;
-      postMessage({ type: "progress", bytes: a[0], scans: a[1], mbps: a[2], mem });
+    const truncate = (len: number): void => {
+      if (cancelled) throw new Error("cancelled");
+      try {
+        h.truncate(len);
+      } catch (err) {
+        throw new Error(`truncate to ${len} failed: ${String(err)}`, { cause: err });
+      }
     };
 
-    const summaryJson = build(read, msg.file.size, write, progress, JSON.stringify({ source_name: msg.name }));
+    const options: Record<string, unknown> = { source_name: msg.name, ...(msg.options ?? {}) };
+    const b = new WasmBuild(read, msg.file.size, write, truncate, JSON.stringify(options));
+
+    const stepMs = msg.stepMs ?? 40;
+    const delayMs = msg.delayMs ?? 0;
+    let lastPost = 0;
+    let lastCk = 0;
+    let firstStrip = true;
+    let status = STATUS_WORKING;
+    while (status !== STATUS_END) {
+      status = b.step(stepMs);
+      if (status === STATUS_STRIP && (firstStrip || Date.now() - lastCk >= CHECKPOINT_MS)) {
+        const info = JSON.parse(b.checkpoint()) as CheckpointInfo;
+        h.flush();
+        firstStrip = false;
+        lastCk = Date.now();
+        postMessage({ type: "checkpoint", name: outName, info, scans: b.scans_done });
+      }
+      const now = Date.now();
+      if (now - lastPost >= PROGRESS_MS) {
+        lastPost = now;
+        const mem = (self.performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
+          ?.usedJSHeapSize;
+        postMessage({
+          type: "progress",
+          bytes: b.bytes_consumed,
+          scans: b.scans_done,
+          mem,
+        });
+      }
+      if (status === STATUS_END) break;
+      // reads posted while the step ran are served here
+      await zeroTurn();
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    }
+
+    const summaryJson = b.finish();
     h.flush();
     const size = h.getSize();
-    h.close();
-    closed = true;
-    handle = null;
+    buildDone = true;
     postMessage({ type: "done", name: outName, size, summary: JSON.parse(summaryJson) as unknown });
+    // keep serving reads until the viewer swaps to the stored file and closes us
   } catch (e) {
-    // delete the partial file (S13 step 2: cancel leaves nothing behind)
-    try {
-      if (handle && !closed) handle.close();
-    } catch {
-      /* already closed */
-    }
-    try {
-      await dir.removeEntry(outName);
-    } catch {
-      /* nothing to remove */
-    }
+    await removePartial();
     const raw = e instanceof Error ? e.message : String(e);
     // the cancellation marker is often swallowed by the XML parser's error chain;
     // trust the flag rather than the text
@@ -95,10 +193,26 @@ async function run(msg: StartMsg): Promise<void> {
   }
 }
 
-self.onmessage = (e: MessageEvent<StartMsg | CancelMsg>) => {
-  if ("cancel" in e.data) {
+self.onmessage = (e: MessageEvent<WorkerMsg>) => {
+  const d = e.data;
+  if ("cancel" in d) {
     cancelled = true;
     return;
   }
-  void run(e.data);
+  if ("close" in d) {
+    try {
+      if (handle && buildDone) handle.close();
+    } catch {
+      /* already closed */
+    }
+    handle = null;
+    // close the OPFS file handle; the built file itself stays stored
+    self.close();
+    return;
+  }
+  if ("attach" in d) {
+    attachReadPort(d.port);
+    return;
+  }
+  void run(d);
 };

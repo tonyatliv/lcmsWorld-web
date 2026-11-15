@@ -10,6 +10,8 @@ export interface InputHooks {
   requestRender(): void;
   /** optional S11 override: pick data (mz, rt) under a screen point */
   pickData?(px: number, py: number): { mz: number; rt: number } | null;
+  /** F6 (D3): stretch sliders by keyboard/wheel, slider units per event */
+  adjustStretch?(axis: "sx" | "sy" | "sz", delta: number): void;
 }
 
 const ROTATE_SPEED = 0.006; // radians per pixel (C++ Globals::mouseSpeed equivalent)
@@ -54,6 +56,12 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
 
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    // F6 (D3): Ctrl+wheel m/z stretch, Ctrl+Shift+wheel time stretch (Input2.cpp:142)
+    if ((e.ctrlKey || e.metaKey) && h.adjustStretch && e.deltaY !== 0) {
+      h.adjustStretch(e.shiftKey ? "sz" : "sx", (e.deltaY < 0 ? 1 : -1) * 0.1);
+      h.requestRender();
+      return;
+    }
     cam.zoomBy(Math.exp(e.deltaY * 0.0015)); // multiplicative toward the target
     h.requestRender();
   });
@@ -82,6 +90,39 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
   });
 
   window.addEventListener("keydown", (e) => {
+    // never treat typing in a field (file input, dialog inputs) as camera keys (F2)
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    // F6 (D3): Ctrl-arrow stretch before plain-arrow panning (0.1 units/event,
+    // key repeat gives continuous change; clamped in the hook)
+    if ((e.ctrlKey || e.metaKey) && h.adjustStretch) {
+      let axis: "sx" | "sy" | "sz" | null = null;
+      let delta = 0;
+      switch (e.key) {
+        case "ArrowLeft":
+          axis = "sx";
+          delta = -0.1;
+          break;
+        case "ArrowRight":
+          axis = "sx";
+          delta = 0.1;
+          break;
+        case "ArrowUp":
+          axis = e.shiftKey ? "sz" : "sy";
+          delta = 0.1;
+          break;
+        case "ArrowDown":
+          axis = e.shiftKey ? "sz" : "sy";
+          delta = -0.1;
+          break;
+      }
+      if (axis) {
+        e.preventDefault();
+        h.adjustStretch(axis, delta);
+        h.requestRender();
+        return;
+      }
+    }
     const mx = (h.meta.mz_max - h.meta.mz_min) * ARROW_STEP;
     const rt = (h.meta.rt_max - h.meta.rt_min) * ARROW_STEP;
     const cur = h.getTarget();

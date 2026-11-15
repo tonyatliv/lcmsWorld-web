@@ -1,28 +1,55 @@
 import { OrbitCamera } from "./camera/OrbitCamera.ts";
 import { attachCameraInput } from "./camera/input.ts";
 import { buildPanel } from "./ui/controls.ts";
-import { updateAxes } from "./ui/axes.ts";
+import { layoutAxes, renderAxesDom, type AxesLayout } from "./ui/axes.ts";
 import { loadView, saveView } from "./ui/store.ts";
 import { attachBuildUi } from "./ui/build.ts";
-import { clampTarget, makeTransform, mzToWorld, rtToWorld, stretchScale, type WorldTransform } from "./coords.ts";
+import { loadSettings, saveSettings, settings, subscribe } from "./ui/settings.ts";
+import { buildMenuBar, type MenuItem } from "./ui/menu.ts";
+import { showDialog } from "./ui/dialog.ts";
+import {
+  applyTheme,
+  groundFillColor,
+  groundOutlineColor,
+  inkColor,
+  parseHex,
+} from "./ui/theme.ts";
+import {
+  clampTarget,
+  HEIGHT,
+  makeTransform,
+  mzToWorld,
+  rtToWorld,
+  stretchScale,
+  type WorldTransform,
+} from "./coords.ts";
+import { buildInfoPanel } from "./ui/infoPanel.ts";
+import { fmtMz, fmtRtMin } from "./ui/format.ts";
 import { headerText } from "./format/header.ts";
 import { metaText } from "./format/meta.ts";
-import { openFile, type LcmsFile } from "./format/open.ts";
-import { BlobSource, HttpRangeSource, type ByteSource } from "./io/ByteSource.ts";
+import { openFile, type LcmsFile, type OpenOptions } from "./format/open.ts";
+import type { Meta } from "./format/meta.ts";
+import { BlobSource, HttpRangeSource, PortSource, type ByteSource } from "./io/ByteSource.ts";
 import { ExactRenderer, type TileBuffers } from "./render/ExactRenderer.ts";
+import { CENTROID_SHOULDER_MZ } from "./render/exactShape.ts";
 import { GridRenderer, tOf, type GridUniforms } from "./render/GridRenderer.ts";
+import { GridLinesRenderer } from "./render/gridlines.ts";
+import { createOrientationMarker } from "./ui/orientation.ts";
 import { createWebGL2, linkProgram, ShaderError } from "./render/gl.ts";
 import { TileCache, type CacheEntry } from "./tiles/Cache.ts";
 import { TileLoader } from "./tiles/Loader.ts";
 import { march, type MarchHit } from "./pick/march.ts";
 import { nearest, type PickResult } from "./pick/nearest.ts";
 import type { SurfaceCtx } from "./pick/surface.ts";
+import { heightAt } from "./pick/surface.ts";
 import { select } from "./tiles/Selector.ts";
 import type { FetchReply } from "./workers/tileWorker.ts";
 
-const app = document.querySelector<HTMLDivElement>("#app");
-const statusLine = document.querySelector<HTMLDivElement>("#status");
+const bannerEl = document.querySelector<HTMLDivElement>("#banner");
+const bannerText = document.querySelector<HTMLSpanElement>("#banner-text");
 const canvas = document.querySelector<HTMLCanvasElement>("#gl");
+const fileInput = document.querySelector<HTMLInputElement>("#file");
+const landingEl = document.querySelector<HTMLDivElement>("#landing");
 
 const VS = `#version 300 es
 in vec3 aPos;
@@ -47,7 +74,6 @@ interface GpuResources {
 
 const state = {
   file: null as LcmsFile | null,
-  transform: null as WorldTransform | null,
   target: { mz: 0, rt: 0 },
   camera: new OrbitCamera(),
   gpu: null as GpuResources | null,
@@ -59,6 +85,20 @@ const state = {
   showGrid: true, // debug/e2e LOD toggles
   showExact: true,
   lastRenderMs: 0,
+  lineDraws: 0,
+  frameLog: [] as {
+    frame: number;
+    dist: number;
+    tiles: [number, number, number][]; // idx, kind (0 grid / 1 exact), level
+    evicted: number;
+    wanted: number;
+    minDepthRatio: number; // smallest eye-space depth of any drawn tile box / distance
+  }[],
+  probeCapture: null as null | { frac: number; w: number; h: number; data: Uint8Array },
+  probeOn: false,
+  pixelProbe: null as null | { samples: [number, number][] },
+  pixelProbeResult: null as null | Uint8Array,
+  minWidthOff: false, // F10 debug flag: disables the per-depth minimum width
   frame: 0,
   lastDraw: [] as number[],
   ui: {
@@ -72,15 +112,48 @@ const state = {
   },
   inputAttached: false,
   label: "",
+  storedName: null as string | null, // OPFS name when the open file is a stored file (F2)
   needRender: false,
+  lastGroundCorners: null as Float32Array | null, // corners used by the last rendered frame (F1/R1 e2e)
+  gridLines: null as GridLinesRenderer | null, // F4 ground grid lines
   hover: null as { x: number; y: number } | null,
   pick: null as PickResult | null,
   pickDirty: false,
   camSig: "",
+  // F12/D5: an in-browser build being viewed while it is written
+  build: null as null | {
+    worker: Worker;
+    name: string;
+    portSource: PortSource;
+    bytesConsumed: number;
+    sourceSize: number;
+  },
 };
 
 let panelRefresh: (() => void) | null = null;
+let infoRefresh: (() => void) | null = null;
+let orientMarker: ReturnType<typeof createOrientationMarker> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+/* F3: dismissible banner for errors and build messages (replaces #app text). */
+function showBanner(message: string): void {
+  if (!bannerEl || !bannerText) return;
+  bannerText.textContent = message;
+  bannerEl.hidden = false;
+}
+
+function diagnosticsLine(): string {
+  if (!state.cache || !state.loader) return "";
+  const c = state.cache;
+  const l = state.loader;
+  return (
+    `${state.label} | ` +
+    `tiles resident: ${c.gridResident} grid / ${c.exactResident} exact ` +
+    `(${(c.exactBytes / 2 ** 20).toFixed(1)} MB exact, ${c.gridLayers} layers) | ` +
+    `in flight: ${l.inFlight} queued: ${l.pending} | fetched: ${(l.bytesFetched / 2 ** 20).toFixed(1)} MB` +
+    (state.pick ? ` | ${fmtMz(state.pick.mz)} m/z @ ${fmtRtMin(state.pick.rt)} min` : "")
+  );
+}
 
 function currentView() {
   return {
@@ -108,8 +181,8 @@ function resetView(): void {
   state.camera.elevation = 0.7;
   state.camera.setDistance(3);
   if (state.file) {
-    const m = state.file.meta;
-    state.target = { mz: (m.mz_min + m.mz_max) / 2, rt: (m.rt_min + m.rt_max) / 2 };
+    const vm = viewMeta();
+    state.target = { mz: (vm.mz_min + vm.mz_max) / 2, rt: (vm.rt_min + vm.rt_max) / 2 };
   }
   state.ui.sx = 0;
   state.ui.sz = 0;
@@ -131,14 +204,14 @@ function initGpu(): GpuResources | null {
   if (!canvas) return null;
   const gl = createWebGL2(canvas);
   if (!gl) {
-    if (app) app.textContent = "WebGL2 is not available in this browser.";
+    showBanner("WebGL2 is not available in this browser.");
     return null;
   }
   let program: WebGLProgram;
   try {
     program = linkProgram(gl, VS, FS, "ground");
   } catch (e) {
-    if (app && e instanceof ShaderError) app.textContent = `shader error: ${e.message}`;
+    if (e instanceof ShaderError) showBanner(`shader error: ${e.message}`);
     throw e;
   }
   const vao = gl.createVertexArray()!;
@@ -183,9 +256,14 @@ function installTile(idx: number, reply: FetchReply): void {
   if (reply.kind === "grid") {
     let layer = state.grid.allocLayer();
     if (layer === null) {
-      state.cache.evict(isRoot, freedGpu);
+      // F1/R5: make room for exactly this one layer; if that still fails,
+      // drop the tile and make the loader back off for 2 s (no fetch loop).
+      state.cache.evict(isRoot, freedGpu, { gridLayers: 1 });
       layer = state.grid.allocLayer();
-      if (layer === null) return; // at budget: the selector will retry
+      if (layer === null) {
+        state.loader?.markFailed(idx);
+        return;
+      }
     }
     state.grid.uploadPlane(layer, reply.plane!, reply.rowRt!);
     state.cache.insert({ ...base, kind: "grid", gpuLayer: layer });
@@ -195,29 +273,32 @@ function installTile(idx: number, reply: FetchReply): void {
   }
 }
 
-function groundCorners(): Float32Array {
-  // data bbox -> camera-relative world corners (B7; doubles first, float32 storage)
-  const m = state.file!.meta;
-  const t = state.transform!;
+function groundQuad(t: WorldTransform, mzMin: number, mzMax: number, rtMin: number, rtMax: number): number[] {
+  // bbox -> camera-relative world corners (B7; doubles first, float32 storage)
   const tMz = state.target.mz;
   const tRt = state.target.rt;
   const pts: number[] = [];
   for (const [dMz, dRt] of [
-    [m.mz_min, m.rt_min],
-    [m.mz_max, m.rt_min],
-    [m.mz_max, m.rt_max],
-    [m.mz_min, m.rt_max],
+    [mzMin, rtMin],
+    [mzMax, rtMin],
+    [mzMax, rtMax],
+    [mzMin, rtMax],
   ] as [number, number][]) {
     pts.push(mzToWorld(dMz, tMz, t), 0, rtToWorld(dRt, tRt, t));
   }
-  return new Float32Array(pts);
+  return pts;
+}
+
+function groundCorners(t: WorldTransform): Float32Array {
+  const vm = viewMeta();
+  return new Float32Array(groundQuad(t, vm.mz_min, vm.mz_max, vm.rt_min, vm.rt_max));
 }
 
 function render(): void {
   state.needRender = false;
   const renderT0 = performance.now();
   const gpu = state.gpu;
-  if (!gpu || !canvas || !state.file || !state.transform) return;
+  if (!gpu || !canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
   const hh = Math.max(1, Math.round(canvas.clientHeight * dpr));
@@ -227,21 +308,108 @@ function render(): void {
   }
   const gl = gpu.gl;
   gl.viewport(0, 0, w, hh);
-  gl.clearColor(0.08, 0.09, 0.11, 1);
+  // F2 (D4): the background is an application setting, not a constant
+  const bg = parseHex(settings().background);
+  gl.enable(gl.POLYGON_OFFSET_FILL); // F9: fills recede so the wireframe lines pass depth
+  gl.polygonOffset(1, 1);
+  gl.clearColor(bg[0] / 255, bg[1] / 255, bg[2] / 255, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!state.file) {
+    state.lastGroundCorners = null;
+    if (state.probeOn && canvas && state.gpu) {
+      const pw = canvas.width;
+      const ph = canvas.height;
+      const buf = new Uint8Array(pw * ph * 4);
+      state.gpu.gl.readPixels(0, 0, pw, ph, state.gpu.gl.RGBA, state.gpu.gl.UNSIGNED_BYTE, buf);
+      const emptyBg = parseHex(settings().background);
+      let non = 0;
+      for (let i = 0; i < pw * ph; i++) {
+        if (Math.abs(buf[i * 4] - emptyBg[0]) > 12 || Math.abs(buf[i * 4 + 1] - emptyBg[1]) > 12 || Math.abs(buf[i * 4 + 2] - emptyBg[2]) > 12) non++;
+      }
+      state.probeCapture = { frac: non / (pw * ph), w: pw, h: ph, data: buf };
+    }
+    state.lastRenderMs = performance.now() - renderT0;
+    return; // empty stage: background only
+  }
 
   const vp = state.camera.viewProjection(
     canvas.clientWidth,
     canvas.clientHeight,
   ) as unknown as Float32Array;
 
-  // streaming pipeline: select -> evict -> load -> draw (S9)
   const m = state.file.meta;
-  const t = makeTransform(m, state.ui.sx, state.ui.sz);
+  const vm = viewMeta();
+  const t = makeTransform(vm, state.ui.sx, state.ui.sz);
+
+  // F4 order: ground, then grid lines, then tiles (depth test hides lines under peaks)
+  const corners = groundCorners(t);
+  state.lastGroundCorners = corners;
+  gl.useProgram(gpu.program);
+  gl.enable(gl.DEPTH_TEST);
+  gl.uniformMatrix4fv(gpu.uVP, false, vp);
+  gl.bindVertexArray(gpu.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbo);
+  const gfill = groundFillColor(settings().background);
+  const gotl = groundOutlineColor(settings().background);
+  const bgc = parseHex(settings().background);
+  if (vm.rt_max > m.rt_max) {
+    // F12: while building, the ground beyond the built part is 50 % lighter and
+    // a line marks the build frontier
+    const built = new Float32Array(groundQuad(t, vm.mz_min, vm.mz_max, vm.rt_min, m.rt_max));
+    gl.bufferData(gl.ARRAY_BUFFER, built, gl.DYNAMIC_DRAW);
+    gl.uniform4f(gpu.uColor, gfill[0] / 255, gfill[1] / 255, gfill[2] / 255, 1);
+    gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+    const ring = new Float32Array([
+      ...groundQuad(t, vm.mz_min, vm.mz_max, m.rt_max, m.rt_max).slice(0, 6), // built far edge (mz_min, mz_max)
+      ...groundQuad(t, vm.mz_min, vm.mz_max, vm.rt_max, vm.rt_max).slice(0, 6),
+    ]);
+    gl.bufferData(gl.ARRAY_BUFFER, ring, gl.DYNAMIC_DRAW);
+    const light = [
+      (gfill[0] + bgc[0]) / 2,
+      (gfill[1] + bgc[1]) / 2,
+      (gfill[2] + bgc[2]) / 2,
+    ];
+    gl.uniform4f(gpu.uColor, light[0] / 255, light[1] / 255, light[2] / 255, 1);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    const frontier = new Float32Array(groundQuad(t, vm.mz_min, vm.mz_max, m.rt_max, m.rt_max).slice(0, 6));
+    gl.bufferData(gl.ARRAY_BUFFER, frontier, gl.DYNAMIC_DRAW);
+    gl.uniform4f(gpu.uColor, gotl[0] / 255, gotl[1] / 255, gotl[2] / 255, 1);
+    gl.drawArrays(gl.LINE_STRIP, 0, 2);
+    gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
+    gl.drawArrays(gl.LINE_LOOP, 0, 4);
+  } else {
+    gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
+    gl.uniform4f(gpu.uColor, gfill[0] / 255, gfill[1] / 255, gfill[2] / 255, 1);
+    gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+    gl.uniform4f(gpu.uColor, gotl[0] / 255, gotl[1] / 255, gotl[2] / 255, 1);
+    gl.drawArrays(gl.LINE_LOOP, 0, 4);
+  }
+  gl.bindVertexArray(null);
+
+  const layout = layoutAxes({
+    meta: vm,
+    camera: state.camera,
+    transform: t,
+    target: state.target,
+    vp,
+    viewW: canvas.clientWidth,
+    viewH: canvas.clientHeight,
+  });
+  if (settings().showGridLines) {
+    if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
+    const ink = parseHex(inkColor(settings().background));
+    state.gridLines.draw(
+      vp,
+      GridLinesRenderer.buildVertices(layout.mzLines, layout.rtLines, vm, t, state.target),
+      ink,
+    );
+  }
+
+  // streaming pipeline: select -> evict -> load -> draw (S9)
   if (state.cache && state.loader && state.grid) {
     state.frame++;
     state.cache.beginFrame(state.frame);
-    const maxHeight = tOf(state.ui.clampN, state.ui.mode, m.intensity_max) * 0.35 * stretchScale(state.ui.sy);
+    const maxHeight = tOf(state.ui.clampN, state.ui.mode, m.intensity_max) * HEIGHT * stretchScale(state.ui.sy);
     const sel = select({
       tidx: state.file.tidx,
       transform: t,
@@ -254,7 +422,40 @@ function render(): void {
       isResident: (idx) => state.cache!.has(idx),
     });
     for (const idx of sel.draw) state.cache.markDrawn(idx);
-    state.cache.evict(isRoot, freedGpu);
+    let evicted = 0;
+    state.cache.evict(isRoot, (e) => {
+      evicted++;
+      freedGpu(e);
+    });
+    // F10 frame log (ring buffer, 600): near-geometry vs ancestor-redraw clues
+    {
+      const tidx = state.file!.tidx;
+      const eye = state.camera.eye();
+      const el = Math.hypot(eye[0], eye[1], eye[2]) || 1;
+      const f = [-eye[0] / el, -eye[1] / el, -eye[2] / el];
+      const mh = maxHeight;
+      let minDepth = Infinity;
+      const tiles: [number, number, number][] = [];
+      for (const idx of sel.draw) {
+        tiles.push([idx, tidx.kind[idx], tidx.level[idx]]);
+        const x0 = mzToWorld(tidx.mzMin[idx], state.target.mz, t);
+        const x1 = mzToWorld(tidx.mzMax[idx], state.target.mz, t);
+        const z0 = rtToWorld(tidx.rtMin[idx], state.target.rt, t);
+        const z1 = rtToWorld(tidx.rtMax[idx], state.target.rt, t);
+        for (const x of [x0, x1])
+          for (const z of [z0, z1])
+            for (const y of [0, mh]) minDepth = Math.min(minDepth, x * f[0] + y * f[1] + z * f[2] + el);
+      }
+      state.frameLog.push({
+        frame: state.frame,
+        dist: state.camera.distance,
+        tiles,
+        evicted,
+        wanted: sel.want.length,
+        minDepthRatio: sel.draw.length ? minDepth / state.camera.distance : 1,
+      });
+      if (state.frameLog.length > 600) state.frameLog.shift();
+    }
     const wanted = sel.want;
     for (let i = 0; i < state.file.tidx.rootCount; i++) {
       if (!state.cache.has(i)) wanted.push({ idx: i, priority: 1e6 }); // roots always wanted
@@ -262,8 +463,8 @@ function render(): void {
     state.loader.sync(wanted);
     state.lastDraw = sel.draw;
     drawGrid(vp, t);
-    updateStatus();
-  }
+    state.lineDraws = drawWire(vp, t);
+  } else state.lineDraws = 0;
 
   const sig = [
     state.camera.azimuth, state.camera.elevation, state.camera.distance,
@@ -272,42 +473,53 @@ function render(): void {
   ].join(",");
   const viewChanged = sig !== state.camSig;
   state.camSig = sig;
+  if (orientMarker && settings().showOrientation) {
+    orientMarker.draw(state.camera.azimuth, state.camera.elevation, inkColor(settings().background));
+  }
   if (viewChanged) scheduleSave(); // camera moves are persisted per file (S12 step 4)
   if (state.hover && (state.pickDirty || viewChanged)) {
     state.pick = doPick(state.hover.x, state.hover.y);
-    updateReadout();
     state.pickDirty = false;
   }
+  infoRefresh?.(); // F3: information panel tracks file / cursor / view / diagnostics
 
-  const corners = groundCorners();
-  gl.useProgram(gpu.program);
-  gl.uniformMatrix4fv(gpu.uVP, false, vp);
-  gl.bindVertexArray(gpu.vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
-  gl.uniform4f(gpu.uColor, 0.16, 0.17, 0.2, 1);
-  gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
-  gl.uniform4f(gpu.uColor, 0.5, 0.55, 0.6, 1);
-  gl.drawArrays(gl.LINE_LOOP, 0, 4);
-  gl.bindVertexArray(null);
-
-  if (state.pick) {
-    drawMarker(vp, t.kx * t.sx);
-  }
+  updateMarker(vp);
 
   const axesEl = document.querySelector<HTMLDivElement>("#axes");
   if (axesEl) {
-    updateAxes(axesEl, {
-      meta: m,
-      camera: state.camera,
-      transform: t,
-      target: state.target,
-      vp,
-      viewW: canvas.clientWidth,
-      viewH: canvas.clientHeight,
-    });
+    const shown: AxesLayout = settings().showAxisNumbers
+      ? layout
+      : { mzLines: layout.mzLines, rtLines: layout.rtLines, labels: [], titles: [] };
+    renderAxesDom(axesEl, shown);
   }
 
+  if (state.probeOn && canvas && state.gpu) {
+    const w = canvas.width;
+    const h = canvas.height;
+    const buf = new Uint8Array(w * h * 4);
+    state.gpu.gl.readPixels(0, 0, w, h, state.gpu.gl.RGBA, state.gpu.gl.UNSIGNED_BYTE, buf);
+    const bg = parseHex(settings().background);
+    let non = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (Math.abs(buf[i * 4] - bg[0]) > 12 || Math.abs(buf[i * 4 + 1] - bg[1]) > 12 || Math.abs(buf[i * 4 + 2] - bg[2]) > 12) non++;
+    }
+    state.probeCapture = { frac: non / (w * h), w, h, data: buf };
+  }
+  if (state.pixelProbe && canvas && state.gpu) {
+    const scale = canvas.clientWidth > 0 ? canvas.width / canvas.clientWidth : 1;
+    const out = new Uint8Array(state.pixelProbe.samples.length * 4);
+    const sub = new Uint8Array(4);
+    state.pixelProbe.samples.forEach(([x, y], i) => {
+      const dx = Math.round(x * scale);
+      const dy = Math.round(canvas.height - y * scale);
+      if (dx >= 0 && dx < canvas.width && dy >= 0 && dy < canvas.height) {
+        gl.readPixels(dx, dy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, sub);
+        out.set(sub, i * 4);
+      }
+    });
+    state.pixelProbeResult = out;
+    state.pixelProbe = null;
+  }
   state.lastRenderMs = performance.now() - renderT0;
   // keep frames coming while anything is still loading
   if (state.loader && (state.loader.inFlight > 0 || state.loader.pending > 0)) requestRender();
@@ -327,13 +539,8 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
     flatLighting: state.ui.flatLighting,
   };
   const worldPerMz = t.kx * t.sx;
-  const canvasEl = document.querySelector<HTMLCanvasElement>("#gl")!;
-  const pxPerWorldDiv = 2 * Math.tan((45 * Math.PI) / 360); // camera FOV (OrbitCamera)
-  const stickHalfWidthMz =
-    (pxPerWorldDiv * state.camera.distance * (canvasEl.clientWidth / canvasEl.clientWidth)) /
-    canvasEl.clientHeight /
-    worldPerMz;
   const profile = m.spectrum_mode !== "centroid";
+  const pxScale = canvas && canvas.clientHeight > 0 ? (2 * Math.tan((45 * Math.PI) / 360)) / canvas.clientHeight : 0;
   for (const idx of state.lastDraw) {
     const entry = state.cache!.get(idx);
     if (!entry) continue;
@@ -346,10 +553,17 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
         rtToWorld(tidx.rtMin[idx], state.target.rt, t),
         worldPerMz,
         worldPerSec,
-        { profile, gapMz: m.gap_mz, stickHalfWidthMz },
+        {
+          profile,
+          joinGap: profile ? m.gap_mz : 0,
+          shoulder: profile ? m.gap_mz / 5 : CENTROID_SHOULDER_MZ,
+          pxScale,
+          minWidthOff: state.minWidthOff,
+        },
         ui,
         state.grid!.rampTexture,
-        0.35,
+        HEIGHT,
+        state.camera.distance,
       );
       continue;
     }
@@ -371,8 +585,100 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
       mzToWorld(tidx.mzMin[idx], state.target.mz, t),
       rtToWorld(tidx.rtMin[idx], state.target.rt, t),
       ui,
+      state.camera.distance,
     );
   }
+}
+
+/** F9 wireframe: one line pass per tile after all fills, alpha-skipped when dense. */
+function drawWire(vp: Float32Array, t: WorldTransform): number {
+  if (!settings().wireframe || !state.cache || !canvas) return 0;
+  const m = state.file!.meta;
+  const tidx = state.file!.tidx;
+  const worldPerSec = t.kz * t.sz;
+  const worldPerMz = t.kx * t.sx;
+  const pxScale = canvas.clientHeight > 0 ? (2 * Math.tan((45 * Math.PI) / 360)) / canvas.clientHeight : 0;
+  if (pxScale <= 0) return 0;
+  const ui: GridUniforms = {
+    gain: state.ui.gain,
+    clampN: state.ui.clampN,
+    mode: state.ui.mode,
+    intensityMax: m.intensity_max,
+    sy: stretchScale(state.ui.sy),
+    flatLighting: state.ui.flatLighting,
+  };
+  const profile = m.spectrum_mode !== "centroid";
+  const showSmall = settings().showSmallValues;
+  // fade: on-screen width 3 px -> 0, 8 px -> 1
+  const fadeOf = (worldW: number, cx: number, cz: number): number => {
+    const clipW = Math.max(vp[3] * cx + vp[11] * cz + vp[15], 1e-4);
+    const pxW = worldW / (pxScale * clipW);
+    return Math.min(Math.max((pxW - 3) / 5, 0), 1);
+  };
+  let draws = 0;
+  for (const idx of state.lastDraw) {
+    const entry = state.cache.get(idx);
+    if (!entry) continue;
+    const originX = mzToWorld(tidx.mzMin[idx], state.target.mz, t);
+    const originZ = rtToWorld(tidx.rtMin[idx], state.target.rt, t);
+    const spanX = mzToWorld(tidx.mzMax[idx], state.target.mz, t) - originX;
+    const spanZ = (tidx.rtMax[idx] - tidx.rtMin[idx]) * worldPerSec;
+    if (entry.kind === "exact") {
+      if (!state.showExact || !state.exact || !entry.gpuBuf) continue;
+      const scans = entry.cpu?.scanIds.length ?? 0;
+      const pts = tidx.nPoints[idx] ?? 0;
+      const spacingMz = scans > 0 && pts > 0 ? ((tidx.mzMax[idx] - tidx.mzMin[idx]) * scans) / pts : 0;
+      const fade = fadeOf(spacingMz * worldPerMz, originX + spanX / 2, originZ + spanZ / 2);
+      if (fade < 0.02) continue;
+      state.exact.drawLines(
+        entry.gpuBuf,
+        vp,
+        originX,
+        originZ,
+        worldPerMz,
+        worldPerSec,
+        {
+          profile,
+          joinGap: profile ? m.gap_mz : 0,
+          shoulder: profile ? m.gap_mz / 5 : CENTROID_SHOULDER_MZ,
+          pxScale,
+        },
+        ui,
+        state.grid!.rampTexture,
+        HEIGHT,
+        state.camera.distance,
+        showSmall,
+      );
+      draws++;
+      continue;
+    }
+    if (!state.showGrid || entry.gpuLayer === null || !state.grid) continue;
+    const cellX = spanX / tidx.gridW[idx];
+    const fade = fadeOf(cellX, originX + spanX / 2, originZ + spanZ / 2);
+    if (fade < 0.02) continue;
+    state.grid.drawLine(
+      vp,
+      {
+        gridW: tidx.gridW[idx],
+        gridH: tidx.gridH[idx],
+        mzMin: tidx.mzMin[idx],
+        mzMax: tidx.mzMax[idx],
+        rtMin: tidx.rtMin[idx],
+        rtMax: tidx.rtMax[idx],
+      },
+      entry.gpuLayer,
+      cellX,
+      worldPerSec,
+      originX,
+      originZ,
+      ui,
+      fade,
+      showSmall,
+      state.camera.distance,
+    );
+    draws++;
+  }
+  return draws;
 }
 
 function stickHalfMz(worldPerMz: number): number {
@@ -385,9 +691,9 @@ function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
   return {
     tidx: state.file.tidx,
     scans: state.file.scans,
-    meta: state.file.meta,
+    meta: viewMeta(),
     cache: state.cache,
-    transform: makeTransform(state.file.meta, state.ui.sx, state.ui.sz),
+    transform: makeTransform(viewMeta(), state.ui.sx, state.ui.sz),
     target: state.target,
     ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy },
     stickHalfMz: stickHalfMz(worldPerMz),
@@ -400,7 +706,7 @@ function marchHit(ctx: SurfaceCtx, px: number, py: number): MarchHit | null {
   const ray = state.camera.ray(px, py, canvas.clientWidth, canvas.clientHeight);
   if (!ray) return null;
   const t = ctx.transform;
-  const maxY = tOf(state.ui.clampN, state.ui.mode, ctx.meta.intensity_max) * 0.35 * stretchScale(state.ui.sy);
+  const maxY = tOf(state.ui.clampN, state.ui.mode, ctx.meta.intensity_max) * HEIGHT * stretchScale(state.ui.sy);
   const box = [
     mzToWorld(ctx.meta.mz_min, state.target.mz, t),
     mzToWorld(ctx.meta.mz_max, state.target.mz, t),
@@ -415,7 +721,7 @@ function marchHit(ctx: SurfaceCtx, px: number, py: number): MarchHit | null {
 function doPick(px: number, py: number): PickResult | null {
   if (!canvas || !state.file || !state.cache) return null;
   const vp = state.camera.viewProjection(canvas.clientWidth, canvas.clientHeight) as unknown as Float32Array;
-  const t = makeTransform(state.file.meta, state.ui.sx, state.ui.sz);
+  const t = makeTransform(viewMeta(), state.ui.sx, state.ui.sz);
   const ctx = pickSurfaceCtx(t.kx * t.sx);
   if (!ctx) return null;
   const hit = marchHit(ctx, px, py);
@@ -424,7 +730,7 @@ function doPick(px: number, py: number): PickResult | null {
     {
       tidx: state.file.tidx,
       scans: state.file.scans,
-      meta: state.file.meta,
+      meta: viewMeta(),
       cache: state.cache,
       transform: ctx.transform,
       target: state.target,
@@ -432,122 +738,217 @@ function doPick(px: number, py: number): PickResult | null {
       vp,
       viewW: canvas.clientWidth,
       viewH: canvas.clientHeight,
+      cursor: [px, py],
     },
     hit,
     state.lastDraw,
   );
 }
 
-function updateReadout(): void {
-  const el = document.querySelector<HTMLDivElement>("#readout");
-  if (!el) return;
+let markerEl: HTMLDivElement | null = null;
+
+/** D2 marker: one small "+" centred on the exact data point (screen element). */
+function updateMarker(vp: Float32Array): void {
+  if (!markerEl) {
+    markerEl = document.createElement("div");
+    markerEl.id = "pick-marker";
+    markerEl.appendChild(document.createElement("i"));
+    markerEl.appendChild(document.createElement("i"));
+    document.getElementById("stage")!.appendChild(markerEl);
+  }
   const p = state.pick;
-  if (!p) {
-    el.textContent = "";
+  if (!p || !p.exact || !canvas) {
+    markerEl.hidden = true;
     return;
   }
-  const rtMin = (p.rt - state.file!.meta.rt_min) / 60;
-  let lines = `m/z: ${p.mz.toFixed(5)}\nRT: ${rtMin.toFixed(3)} min\nI: ${p.intensity.toExponential(4)}`;
-  if (p.exact) {
-    lines += `\nscan ${p.scanId} (spectrum_index ${p.spectrumIndex})`;
-  } else {
-    lines += "\napproximate - zoom in for real values";
+  const [x, y, z] = p.world;
+  const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+  if (!(w > 0)) {
+    markerEl.hidden = true;
+    return;
   }
-  el.textContent = lines;
+  const cx = ((vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) / w) * 0.5 + 0.5;
+  const cy = ((vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) / w) * 0.5 + 0.5;
+  const px = cx * canvas.clientWidth;
+  const py = (1 - cy) * canvas.clientHeight;
+  if (!(px >= 0 && px < canvas.clientWidth && py >= 0 && py < canvas.clientHeight)) {
+    markerEl.hidden = true;
+    return;
+  }
+  markerEl.hidden = false;
+  markerEl.style.left = `${px - 4.5}px`;
+  markerEl.style.top = `${py - 4.5}px`;
 }
 
-/** Yellow marker box (top edges + verticals) and ground line via the ground program. */
-function drawMarker(vp: Float32Array, worldPerMz: number): void {
-  const p = state.pick;
-  const gpu = state.gpu;
-  if (!p || !gpu || !p.exact || !canvas) return;
-  const [wx, wy, wz] = p.world;
-  const halfX = Math.max(stickHalfMz(worldPerMz) * worldPerMz * 1.5, 0.004);
-  const halfZ = Math.max(halfX * 0.5, 0.004);
-  const top = Math.max(wy, 0.01) * 1.15;
-  const x0 = wx - halfX;
-  const x1 = wx + halfX;
-  const z0 = wz - halfZ;
-  const z1 = wz + halfZ;
-  const pts: number[] = [];
-  const edge = (ax: number, ay: number, az: number, bx: number, by: number, bz: number) =>
-    pts.push(ax, ay, az, bx, by, bz);
-  // top face
-  edge(x0, top, z0, x1, top, z0);
-  edge(x1, top, z0, x1, top, z1);
-  edge(x1, top, z1, x0, top, z1);
-  edge(x0, top, z1, x0, top, z0);
-  // verticals
-  edge(x0, 0, z0, x0, top, z0);
-  edge(x1, 0, z0, x1, top, z0);
-  edge(x1, 0, z1, x1, top, z1);
-  edge(x0, 0, z1, x0, top, z1);
-  // thin vertical line to the ground
-  edge(wx, 0, wz, wx, top, wz);
-  const gl = gpu.gl;
-  gl.useProgram(gpu.program);
-  gl.uniformMatrix4fv(gpu.uVP, false, vp);
-  gl.uniform4f(gpu.uColor, 1.0, 0.9, 0.2, 1);
-  gl.bindVertexArray(gpu.vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.DYNAMIC_DRAW);
-  gl.drawArrays(gl.LINES, 0, pts.length / 3);
-  gl.bindVertexArray(null);
+/**
+ * F12: while a build is in progress the ground, axes and target clamp use the
+ * estimated full extent: the built part is [rt_min, rt_max] and the estimate
+ * extrapolates by bytes consumed (D5 provisional key).
+ */
+function viewMeta(): Meta {
+  const m = state.file!.meta;
+  if (!state.file!.provisional) return m;
+  const consumed = state.file!.provisional.bytes_consumed;
+  const total = state.file!.provisional.source_size_bytes || m.source.size_bytes;
+  if (consumed <= 0) return m;
+  const est = m.rt_min + (m.rt_max - m.rt_min) * (total / consumed);
+  return { ...m, rt_max: Math.max(est, m.rt_max) };
 }
 
-function updateStatus(): void {
-  if (!statusLine || !state.cache || !state.loader) return;
-  const c = state.cache;
-  const l = state.loader;
-  const pick = state.pick;
-  statusLine.textContent =
-    `${state.label} | ` +
-    `tiles resident: ${c.gridResident} grid / ${c.exactResident} exact ` +
-    `(${(c.exactBytes / 2 ** 20).toFixed(1)} MB exact, ${c.gridLayers} layers) | ` +
-    `in flight: ${l.inFlight} queued: ${l.pending} | fetched: ${(l.bytesFetched / 2 ** 20).toFixed(1)} MB` +
-    (pick ? ` | ${pick.mz.toFixed(1)} m/z @ ${(pick.rt / 60).toFixed(2)} min` : "");
+function attachBuildPort(worker: Worker): MessagePort {
+  const ch = new MessageChannel();
+  worker.postMessage({ attach: true, port: ch.port2 }, [ch.port2]);
+  return ch.port1;
 }
 
-async function showFile(source: ByteSource, label: string): Promise<void> {
-  if (!app) return;
-  app.textContent = `opening ${label}...`;
+/** F12: swap the open file for a newer checkpoint without moving the camera. */
+function swapFile(newFile: LcmsFile): void {
+  const old = state.file;
+  if (old && state.cache) state.cache.remap(old.tidx, newFile.tidx, freedGpu);
+  state.file = newFile;
+  state.target = clampTarget(state.target.mz, state.target.rt, viewMeta());
+  if (state.loader) {
+    state.loader.dispose();
+    state.loader = null;
+  }
+  if (state.cache && state.loader === null) {
+    state.loader = makeLoader(newFile);
+    if (state.loader) {
+      state.loader.isResidentLike = (idx) => state.cache!.has(idx);
+      state.loader.onDone = (idx, reply) => {
+        installTile(idx, reply);
+        requestRender();
+      };
+    }
+  }
+  infoRefresh?.();
+  requestRender();
+}
+
+function makeLoader(file: LcmsFile): TileLoader | null {
+  const scanTable = {
+    scanIds: Int32Array.from(file.scans.spectrumIndex),
+    rtStart: file.scans.rt,
+    rtEnd: file.scans.rtEnd,
+  };
+  if (state.build) {
+    return new TileLoader({ portFactory: () => attachBuildPort(state.build!.worker) }, file.tidx, scanTable);
+  }
+  const src = file.source;
+  if (src instanceof HttpRangeSource) return new TileLoader({ url: src.url }, file.tidx, scanTable);
+  if (src instanceof BlobSource) return new TileLoader({ blob: src.blob }, file.tidx, scanTable);
+  if (src instanceof PortSource) return new TileLoader({ portFactory: () => attachBuildPort(state.build!.worker) }, file.tidx, scanTable);
+  return null;
+}
+
+/** F12: a checkpoint landed - open the partial file or swap it in place. */
+async function onBuildCheckpoint(worker: Worker, name: string): Promise<void> {
   try {
-    const file = await openFile(source);
+    if (!state.build || state.build.worker !== worker) {
+      // first checkpoint: the file opens automatically and the view resets
+      const port = attachBuildPort(worker);
+      const portSource = new PortSource(port);
+      state.build = {
+        worker,
+        name,
+        portSource,
+        bytesConsumed: 0,
+        sourceSize: 0,
+      };
+      const file = await openFile(portSource, { allowIncomplete: true });
+      if (!state.build || state.build.worker !== worker) return; // build finished/cancelled meanwhile
+      if (!state.build || state.build.worker !== worker) return; // build finished/cancelled meanwhile
+      state.build.bytesConsumed = file.provisional?.bytes_consumed ?? 0;
+      state.build.sourceSize = file.provisional?.source_size_bytes ?? 0;
+      await installFile(file, `${name} (building)`, null, { allowIncomplete: true });
+    } else {
+      const portSource = state.build.portSource;
+      const file = await openFile(portSource, { allowIncomplete: true });
+      if (!state.build || state.build.worker !== worker) return; // build finished/cancelled meanwhile
+      state.build.bytesConsumed = file.provisional?.bytes_consumed ?? state.build.bytesConsumed;
+      swapFile(file);
+    }
+  } catch (e) {
+    if (!state.build || state.build.worker !== worker) return;
+    showBanner(`checkpoint view failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/** F12: the build finished - swap to the stored file, camera untouched. */
+async function onBuildDone(name: string): Promise<void> {
+  const build = state.build;
+  state.build = null;
+  try {
+    const dir = await navigator.storage.getDirectory();
+    const handle = await dir.getFileHandle(name);
+    const f = await handle.getFile();
+    const source = new BlobSource(f);
+    if (build && state.file) {
+      const file = await openFile(source);
+      swapFile(file);
+      state.storedName = name;
+      state.label = name;
+      updateLanding();
+    } else {
+      await openStored(name);
+    }
+  } catch (e) {
+    showBanner(`opening the finished build failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  build?.worker.postMessage({ close: true });
+}
+
+async function showFile(
+  source: ByteSource,
+  label: string,
+  storedName: string | null = null,
+  opts: OpenOptions & { keepCamera?: boolean } = {},
+): Promise<void> {
+  try {
+    const file = await openFile(source, opts);
+    await installFile(file, label, storedName, opts);
+  } catch (e) {
+    // F3: errors go to the dismissible banner
+    showBanner(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function installFile(
+  file: LcmsFile,
+  label: string,
+  storedName: string | null = null,
+  opts: OpenOptions & { keepCamera?: boolean } = {},
+): Promise<void> {
     if (state.loader) {
       state.loader.dispose();
       state.loader = null;
     }
     state.file = file;
     state.label = label;
-    state.transform = makeTransform(file.meta, 0, 0);
-    state.target = {
-      mz: (file.meta.mz_min + file.meta.mz_max) / 2,
-      rt: (file.meta.rt_min + file.meta.rt_max) / 2,
-    };
-    state.camera = new OrbitCamera();
-    state.camera.azimuth = 0.175; // C++ defaults (Camera.cpp db==3)
-    state.camera.elevation = 0.7;
+    state.storedName = storedName;
+    updateLanding();
+    if (!opts.keepCamera) {
+      const vm = file.provisional ? { ...file.meta, rt_max: file.meta.rt_max } : file.meta;
+      state.target = {
+        mz: (vm.mz_min + vm.mz_max) / 2,
+        rt: (vm.rt_min + vm.rt_max) / 2,
+      };
+      // reset the SAME camera instance: attachCameraInput binds once and its
+      // handlers close over this object; replacing it silently kills input (S15 user report)
+      state.camera.setAzimuth(0.175); // C++ defaults (Camera.cpp db==3)
+      state.camera.setElevation(0.7);
+      state.camera.setDistance(3);
+    }
     if (!state.gpu) state.gpu = initGpu();
     if (state.gpu && !state.grid) state.grid = GridRenderer.create(state.gpu.gl);
     if (state.gpu && !state.exact) state.exact = new ExactRenderer(state.gpu.gl);
     if (state.grid) {
+      state.cache?.clear(freedGpu); // F1/R6: free the old file's layers/buffers before replacing
       state.cache = new TileCache({
         maxGridLayers: state.grid.layers,
         maxExactBytes: 256 * 2 ** 20, // B7: 256 MB of vertex buffers
       });
-      if (source instanceof HttpRangeSource) {
-        state.loader = new TileLoader({ url: source.url }, file.tidx, {
-          scanIds: Int32Array.from(file.scans.spectrumIndex), // real mzML scan ids (worker binary-searches these)
-          rtStart: file.scans.rt,
-          rtEnd: file.scans.rtEnd,
-        });
-      } else if (source instanceof BlobSource) {
-        state.loader = new TileLoader({ blob: source.blob }, file.tidx, {
-          scanIds: Int32Array.from(file.scans.spectrumIndex), // real mzML scan ids (worker binary-searches these)
-          rtStart: file.scans.rt,
-          rtEnd: file.scans.rtEnd,
-        });
-      }
+      state.loader = makeLoader(file);
       if (state.loader) {
         state.loader.isResidentLike = (idx) => state.cache!.has(idx);
         state.loader.onDone = (idx, reply) => {
@@ -587,20 +988,14 @@ async function showFile(source: ByteSource, label: string): Promise<void> {
       state.target = clampTarget(saved.target.mz, saved.target.rt, file.meta);
     }
     panelRefresh?.();
-    app.textContent =
-      `${label}\n${headerText(file.header)}\ntiles ${file.tidx.tileCount} ` +
-      `(roots ${file.tidx.rootCount})  scans ${file.scans.scanCount}\n` +
-      metaText(file.meta);
+    infoRefresh?.();
     requestRender();
-  } catch (e) {
-    app.textContent = `error: ${e instanceof Error ? e.message : String(e)}`;
-  }
 }
 
 function cameraHooks() {
   return {
-    meta: state.file!.meta,
-    getTransform: () => makeTransform(state.file!.meta, state.ui.sx, state.ui.sz),
+    meta: viewMeta(),
+    getTransform: () => makeTransform(viewMeta(), state.ui.sx, state.ui.sz),
     getTarget: () => state.target,
     setTarget: (mz: number, rt: number) => {
       state.target = { mz, rt };
@@ -610,48 +1005,318 @@ function cameraHooks() {
       const r = doPick(px, py);
       return r ? { mz: r.mz, rt: r.rt } : null;
     },
+    adjustStretch: (axis, delta) => {
+      // F6 (D3): exactly as when a slider is dragged (panel refresh + save)
+      const cur = axis === "sx" ? state.ui.sx : axis === "sy" ? state.ui.sy : state.ui.sz;
+      const v = Math.min(10, Math.max(-10, cur + delta));
+      if (axis === "sx") state.ui.sx = v;
+      else if (axis === "sy") state.ui.sy = v;
+      else state.ui.sz = v;
+      panelRefresh?.();
+      scheduleSave();
+    },
   };
 }
 
 function openBlob(blob: Blob, name: string): void {
   if (!name.toLowerCase().endsWith(".lcms")) {
-    if (app) app.textContent = `error: ${name} is not a .lcms file`;
+    showBanner(`${name} is not a .lcms file`);
     return;
   }
-  void showFile(new BlobSource(blob), name);
+  void showFile(new BlobSource(blob), name, null);
 }
 
 async function openStored(name: string): Promise<void> {
   const dir = await navigator.storage.getDirectory();
   const handle = await dir.getFileHandle(name);
   const file = await handle.getFile();
-  await showFile(new BlobSource(file), name);
+  await showFile(new BlobSource(file), name, name);
+}
+
+function closeFile(): void {
+  if (state.loader) {
+    state.loader.dispose();
+    state.loader = null;
+  }
+  state.cache?.clear(freedGpu);
+  state.cache = null;
+  state.file = null;
+  state.storedName = null;
+  state.lastGroundCorners = null;
+  state.lastDraw = [];
+  state.pick = null;
+  state.hover = null;
+  state.camSig = "";
+  infoRefresh?.();
+  updateLanding();
+  requestRender();
+}
+
+function updateLanding(): void {
+  if (landingEl) landingEl.hidden = state.file !== null;
 }
 
 const buildUi = attachBuildUi({
   openStored: async (name) => openStored(name),
   report: (message) => {
-    if (app) app.textContent = message;
+    showBanner(message); // F3: build messages go to the dismissible banner
+  },
+  onCheckpoint: async (worker, name) => {
+    await onBuildCheckpoint(worker, name);
+  },
+  onDone: async (name) => {
+    await onBuildDone(name);
+  },
+  onCancelled: () => {
+    if (state.build) {
+      state.build.worker.postMessage({ close: true });
+      state.build = null;
+      closeFile();
+    }
   },
 });
+
+/* ---------- F2: application menus (PLAN_FINISH D4) ---------- */
+
+function setting(key: "showGridLines" | "showAxisNumbers" | "showInfoPanel" | "showOrientation" | "wireframe" | "showSmallValues" | "showControls") {
+  return (v: boolean): void => {
+    saveSettings({ ...settings(), [key]: v });
+  };
+}
+
+function openUrlDialog(): void {
+  const body = document.createElement("div");
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.placeholder = "https://server/path/file.lcms";
+  body.append(inp);
+  showDialog("Open from URL", body, [
+    { label: "Cancel" },
+    {
+      label: "Open",
+      primary: true,
+      run: () => {
+        const v = inp.value.trim();
+        if (!v) return;
+        const abs = new URL(v, window.location.href).href;
+        void showFile(new HttpRangeSource(abs), abs, null);
+      },
+    },
+  ]);
+}
+
+function openDemo(): void {
+  window.location.href = new URL("?url=demo/small.lcms", window.location.href).href;
+}
+
+function showProperties(): void {
+  const f = state.file;
+  if (!f) return;
+  const pre = document.createElement("pre");
+  pre.textContent =
+    `${state.label}\n${headerText(f.header)}\n` +
+    `tiles ${f.tidx.tileCount} (roots ${f.tidx.rootCount})  scans ${f.scans.scanCount}\n` +
+    metaText(f.meta);
+  showDialog(`Properties - ${state.label}`, pre);
+}
+
+function pickCustomColour(): void {
+  const inp = document.createElement("input");
+  inp.type = "color";
+  inp.value = settings().background;
+  inp.style.position = "fixed";
+  inp.style.left = "-9999px";
+  document.body.append(inp);
+  inp.addEventListener("input", () => {
+    saveSettings({ ...settings(), background: inp.value });
+    inp.remove();
+  });
+  inp.addEventListener("blur", () => inp.remove());
+  inp.click();
+}
+
+function storedItems(): MenuItem[] {
+  return buildUi.storedList().map((f) => ({
+    kind: "submenu" as const,
+    label: `${f.name} (${(f.size / 2 ** 20).toFixed(1)} MB)`,
+    items: (): MenuItem[] => [
+      { kind: "action", label: "Open", run: () => void openStored(f.name) },
+      { kind: "action", label: "Delete", run: () => buildUi.deleteStored(f.name) },
+    ],
+  }));
+}
+
+function fileItems(): MenuItem[] {
+  return [
+    { kind: "action", label: "Open\u2026", shortcut: "Ctrl+O", run: () => fileInput?.click() },
+    { kind: "action", label: "Open from URL\u2026", run: openUrlDialog },
+    { kind: "action", label: "Open demo", run: openDemo },
+    { kind: "submenu", label: "Stored files", items: storedItems },
+    {
+      kind: "action",
+      label: "Save a copy of the .lcms\u2026",
+      run: () => {
+        buildUi.saveCopy();
+      },
+      enabled: () => state.storedName !== null,
+    },
+    { kind: "action", label: "Properties\u2026", run: showProperties, enabled: () => state.file !== null },
+    { kind: "action", label: "Close", run: closeFile, enabled: () => state.file !== null },
+  ];
+}
+
+function transformItems(): MenuItem[] {
+  const names: [string, number][] = [["Linear", 0], ["Square root", 1], ["Log", 2]];
+  return names.map(([label, mode]) => ({
+    kind: "radio" as const,
+    label,
+    group: "transform",
+    get: () => state.ui.mode === mode,
+    choose: () => {
+      state.ui.mode = mode;
+      panelRefresh?.();
+      requestRender();
+      scheduleSave();
+    },
+  }));
+}
+
+function backgroundItems(): MenuItem[] {
+  const presets: MenuItem[] = [
+    { label: "Pale grey (default)", value: "#e6e7e9" },
+    { label: "White", value: "#ffffff" },
+    { label: "Warm paper", value: "#f1ece2" },
+    { label: "Slate", value: "#788390" },
+    { label: "Dark", value: "#14161a" },
+  ].map((p) => ({
+    kind: "radio" as const,
+    label: p.label,
+    group: "background",
+    get: () => settings().background === p.value,
+    choose: () => saveSettings({ ...settings(), background: p.value }),
+  }));
+  return [...presets, { kind: "action", label: "Custom\u2026", run: pickCustomColour }];
+}
+
+function viewItems(): MenuItem[] {
+  return [
+    {
+      kind: "action",
+      label: "Reset view",
+      run: () => {
+        resetView();
+        panelRefresh?.();
+        requestRender();
+        scheduleSave();
+      },
+      enabled: () => state.file !== null,
+    },
+    { kind: "separator" },
+    // features land in later stages: present but disabled (F2 rule)
+    { kind: "check", label: "Show grid lines", get: () => settings().showGridLines, set: setting("showGridLines") },
+    { kind: "check", label: "Show axis numbering", get: () => settings().showAxisNumbers, set: setting("showAxisNumbers") },
+    { kind: "check", label: "Show information panel", get: () => settings().showInfoPanel, set: setting("showInfoPanel") },
+    { kind: "check", label: "Show orientation marker", get: () => settings().showOrientation, set: setting("showOrientation") },
+    { kind: "separator" },
+    { kind: "check", label: "Wireframe", get: () => settings().wireframe, set: setting("wireframe") },
+    { kind: "check", label: "Show small values", get: () => settings().showSmallValues, set: setting("showSmallValues") },
+    {
+      kind: "check",
+      label: "Uniform lighting",
+      get: () => state.ui.flatLighting,
+      set: (v) => {
+        state.ui.flatLighting = v;
+        panelRefresh?.();
+        requestRender();
+        scheduleSave();
+      },
+    },
+    { kind: "submenu", label: "Intensity transform", items: transformItems },
+    { kind: "separator" },
+    { kind: "submenu", label: "Background colour", items: backgroundItems },
+    { kind: "separator" },
+    { kind: "check", label: "View controls", get: () => settings().showControls, set: setting("showControls") },
+  ];
+}
+
+function helpItems(): MenuItem[] {
+  return [
+    {
+      kind: "action",
+      label: "Controls and shortcuts\u2026",
+      run: () => {
+        const pre = document.createElement("pre");
+        pre.textContent =
+          "Left-drag: rotate\nRight-drag: pan\nWheel: zoom toward the target\n" +
+          "Double-click: aim the view at the point under the cursor\n" +
+          "Arrow keys: pan    W / S: zoom in / out\n" +
+          "Ctrl+O: open a file\n\n" +
+          "Stretch shortcuts (D3):\n" +
+          "  Ctrl+Left/Right: m/z stretch down/up\n" +
+          "  Ctrl+Up/Down: intensity stretch up/down\n" +
+          "  Ctrl+Shift+Up/Down: time stretch up/down\n" +
+          "  Ctrl+wheel: m/z stretch    Ctrl+Shift+wheel: time stretch\n";
+        showDialog("Controls and shortcuts", pre);
+      },
+    },
+    {
+      kind: "action",
+      label: "About\u2026",
+      run: () => {
+        const pre = document.createElement("pre");
+        pre.textContent =
+          "lcmsWorld viewer\nA browser viewer for LC-MS data in the .lcms format.\n" +
+          "Drop an mzML file to convert it in the tab, or a .lcms file to open it.\n" +
+          "Files convert in your browser and stay on your machine.";
+        showDialog("About lcmsWorld", pre);
+      },
+    },
+  ];
+}
+
+function wireMenus(): void {
+  const menuRoot = document.querySelector<HTMLElement>("#menubar");
+  if (!menuRoot) return;
+  buildMenuBar(menuRoot, [
+    { label: "File", items: fileItems },
+    { label: "View", items: viewItems },
+    { label: "Help", items: helpItems },
+  ]);
+}
 
 function acceptFile(f: File): void {
   if (!buildUi.handleFile(f)) openBlob(f, f.name);
 }
 
 function wireUi(): void {
-  const input = document.querySelector<HTMLInputElement>("#file");
-  input?.addEventListener("change", () => {
-    const f = input.files?.[0];
+  fileInput?.addEventListener("change", () => {
+    const f = fileInput.files?.[0];
     if (f) acceptFile(f);
+    fileInput.value = ""; // allow re-opening the same file
   });
+  document.querySelector("#landing-open")?.addEventListener("click", () => fileInput?.click());
   document.addEventListener("dragover", (e) => e.preventDefault());
   document.addEventListener("drop", (e) => {
     e.preventDefault();
     const f = e.dataTransfer?.files[0];
     if (f) acceptFile(f);
   });
-  window.addEventListener("resize", () => requestRender());
+  // F2: Ctrl+O opens the file picker (skip while typing in a field)
+  window.addEventListener("keydown", (e) => {
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+      e.preventDefault();
+      fileInput?.click();
+    }
+  });
+  // F2: the canvas fills its stage; a ResizeObserver drives re-renders
+  const stage = document.querySelector("#stage");
+  if (stage && typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => requestRender()).observe(stage);
+  } else {
+    window.addEventListener("resize", () => requestRender());
+  }
   if (canvas) {
     canvas.addEventListener("pointermove", (e) => {
       const rect = canvas.getBoundingClientRect();
@@ -662,7 +1327,6 @@ function wireUi(): void {
     canvas.addEventListener("pointerleave", () => {
       state.hover = null;
       state.pick = null;
-      updateReadout();
       requestRender();
     });
   }
@@ -673,19 +1337,69 @@ function wireUi(): void {
       state.cache?.clear(freedGpu); // array texture contents are gone
       state.grid = null;
       state.exact = null;
+      state.gridLines = null;
     });
     canvas.addEventListener("webglcontextrestored", () => {
       state.gpu = initGpu();
       state.grid = state.gpu ? GridRenderer.create(state.gpu.gl) : null;
       state.exact = state.gpu ? new ExactRenderer(state.gpu.gl) : null;
-      if (state.gpu && state.file) attachCameraInput(canvas, state.camera, cameraHooks());
+      // canvas listeners survive context loss/restore; do not re-attach (double handlers)
       requestRender(); // the selector re-requests everything missing
     });
   }
 }
 
+function applyPanelVisibility(): void {
+  const panelEl = document.querySelector<HTMLElement>("#panel");
+  if (panelEl) panelEl.hidden = !settings().showControls;
+  const infoEl = document.querySelector<HTMLElement>("#infopanel");
+  if (infoEl) infoEl.hidden = !settings().showInfoPanel;
+}
+
 function boot(): void {
+  loadSettings();
+  applyTheme();
+  subscribe(() => {
+    applyTheme();
+    applyPanelVisibility();
+    if (orientMarker) {
+      orientMarker.el.hidden = !settings().showOrientation;
+      orientMarker.draw(state.camera.azimuth, state.camera.elevation, inkColor(settings().background));
+    }
+    requestRender();
+  });
+  const stageEl = document.querySelector<HTMLElement>("#stage");
+  if (stageEl) {
+    orientMarker = createOrientationMarker();
+    orientMarker.el.hidden = !settings().showOrientation;
+    orientMarker.draw(state.camera.azimuth, state.camera.elevation, inkColor(settings().background));
+    stageEl.append(orientMarker.el);
+  }
+  const infoEl = document.querySelector<HTMLElement>("#infopanel");
+  if (infoEl) {
+    infoRefresh = buildInfoPanel(infoEl, {
+      getFile: () => state.file,
+      getLabel: () => state.label,
+      getPick: () => state.pick,
+      getView: () => ({
+        sx: state.ui.sx,
+        sz: state.ui.sz,
+        sy: state.ui.sy,
+        detail: state.detail,
+        mode: state.ui.mode,
+      }),
+      getDiagnostics: diagnosticsLine,
+    });
+  }
+  document.querySelector("#banner-close")?.addEventListener("click", () => {
+    if (bannerEl) bannerEl.hidden = true;
+  });
+  applyPanelVisibility();
+  wireMenus();
   wireUi();
+  updateLanding();
+  infoRefresh?.();
+  requestRender();
   const url = new URL(window.location.href).searchParams.get("url");
   if (url) {
     // resolve against the page, not the (bundled) worker location, so relative
@@ -710,8 +1424,25 @@ declare global {
       queued: number;
       bytes: number;
       draw: number;
+      lineDraws: number;
+      scans: number;
+      tiles: number;
     };
     lcmsPickAt: (mz: number, rt: number, y: number) => PickResult | null;
+    lcmsHoverPick: (mz: number, rt: number, y: number) => PickResult | null;
+    lcmsSurfaceAt: (mz: number, rt: number) => number | null;
+    lcmsProject: (x: number, y: number, z: number) => [number, number] | null;
+    lcmsGroundCorners: () => number[] | null;
+    lcmsFrameLog: typeof state.frameLog;
+    lcmsMinWidthOff: (off: boolean) => void;
+    lcmsZoomProbe: (notches: number) => Promise<{ frame: number; frac: number; prev: number; next: number; png: string | null }[]>;
+    lcmsWireProbe: () => { line: [number, number]; face: [number, number] } | null;
+    lcmsFindWireSample: () => Promise<{ line: [number, number]; face: [number, number] } | null>;
+    lcmsCaptureSamples: (samples: [number, number][]) => Promise<number[]>;
+    lcmsSetWireframe: (on: boolean) => void;
+    lcmsCompareWire: () => Promise<{ changed: number; darkLinePixels: number }>;
+    lcmsGridFreeLayers: () => number;
+    lcmsSaveCopy: () => boolean;
   }
 }
 window.lcmsState = state; // e2e/debug hook
@@ -722,6 +1453,256 @@ window.lcmsUi = new Proxy(state.ui, {
     return true;
   },
 });
+/** F10: wheel zoom in then out, one notch per frame; flags frames whose
+ * non-background fraction differs from BOTH neighbours by more than 0.08. */
+window.lcmsZoomProbe = async (notches: number) => {
+  const el = document.querySelector<HTMLCanvasElement>("#gl")!;
+  const fracs: number[] = [];
+  const caps: ({ w: number; h: number; data: Uint8Array } | null)[] = [];
+  state.probeOn = true;
+  try {
+    for (let i = 0; i < notches; i++) {
+      const r = el.getBoundingClientRect();
+      el.dispatchEvent(new WheelEvent("wheel", {
+        deltaY: i < notches / 2 ? -100 : 100,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+        bubbles: true,
+        cancelable: true,
+      }));
+      await new Promise<void>((res) => requestAnimationFrame(() => requestAnimationFrame(() => res())));
+      const cap = state.probeCapture;
+      fracs.push(cap ? cap.frac : 0);
+      caps.push(cap ? { w: cap.w, h: cap.h, data: cap.data } : null);
+    }
+  } finally {
+    state.probeOn = false;
+  }
+  const flagged: { frame: number; frac: number; prev: number; next: number; png: string | null }[] = [];
+  for (let i = 1; i < fracs.length - 1; i++) {
+    if (Math.abs(fracs[i] - fracs[i - 1]) > 0.08 && Math.abs(fracs[i] - fracs[i + 1]) > 0.08) {
+      let png: string | null = null;
+      const cap = caps[i];
+      if (cap) {
+        const oc = document.createElement("canvas");
+        oc.width = cap.w;
+        oc.height = cap.h;
+        const ctx = oc.getContext("2d")!;
+        // readPixels is bottom-up: flip rows
+        const flipped = new Uint8ClampedArray(cap.data.length);
+        for (let y = 0; y < cap.h; y++) flipped.set(cap.data.subarray((cap.h - 1 - y) * cap.w * 4, (cap.h - y) * cap.w * 4), y * cap.w * 4);
+        ctx.putImageData(new ImageData(flipped, cap.w, cap.h), 0, 0);
+        png = oc.toDataURL("image/png");
+      }
+      flagged.push({ frame: i, frac: fracs[i], prev: fracs[i - 1], next: fracs[i + 1], png });
+    }
+  }
+  return flagged;
+};
+
+window.lcmsMinWidthOff = (off: boolean) => {
+  state.minWidthOff = off;
+  requestRender();
+};
+
+function heightWorld(intensity: number): number {
+  const m = state.file?.meta;
+  if (!m) return 0;
+  const n = Math.min((intensity * state.ui.gain) / m.intensity_max, state.ui.clampN);
+  const t = state.ui.mode === 0
+    ? n
+    : state.ui.mode === 1
+      ? Math.sqrt(n)
+      : Math.log2(1 + n * m.intensity_max) / Math.log2(1 + m.intensity_max);
+  return t * HEIGHT * stretchScale(state.ui.sy);
+}
+
+function probeOffset(line: [number, number], faceCenter: [number, number]): { line: [number, number]; face: [number, number] } | null {
+  if (!canvas) return null;
+  if (line[0] < 3 || line[1] < 3 || line[0] >= canvas.clientWidth - 3 || line[1] >= canvas.clientHeight - 3) return null;
+  const dx = faceCenter[0] - line[0];
+  const dy = faceCenter[1] - line[1];
+  const len = Math.hypot(dx, dy);
+  if (!(len > 1)) return null;
+  const face: [number, number] = [line[0] + (dx / len) * 3, line[1] + (dy / len) * 3];
+  if (face[0] < 3 || face[1] < 3 || face[0] >= canvas.clientWidth - 3 || face[1] >= canvas.clientHeight - 3) return null;
+  // 3 px away from the line keeps the sample on the adjacent face rather than
+  // on the stroke itself.
+  return { line, face };
+}
+
+/** F9 test/debug helper: pick one visible wire segment and a face sample just inside it. */
+window.lcmsWireProbe = (): { line: [number, number]; face: [number, number] } | null => {
+  if (!state.file || !state.cache) return null;
+  const m = state.file.meta;
+  const tidx = state.file.tidx;
+  const profile = m.spectrum_mode !== "centroid";
+  const joinGap = profile ? m.gap_mz : 0;
+  if (joinGap > 0) {
+    for (const idx of state.lastDraw) {
+      const entry = state.cache.get(idx);
+      if (!entry || entry.kind !== "exact" || entry.gpuBuf === null) continue;
+      const cpu = entry.cpu;
+      const mz = cpu?.mz;
+      const instances = cpu?.instances;
+      const scanOff = cpu?.scanOff;
+      const scanCount = cpu?.scanCount;
+      if (!mz || !instances || !scanOff || !scanCount) continue;
+      const rtMinAbs = tidx.rtMin[idx];
+      for (let s = 0; s < scanCount.length; s++) {
+        const count = scanCount[s];
+        if (count < 2) continue;
+        const off = scanOff[s];
+        for (let i = 0; i + 1 < count; i++) {
+          const a = mz[off + i];
+          const b = mz[off + i + 1];
+          if (!(b > a && b - a <= joinGap * 1.5)) continue;
+          const pa = (off + i + 1) * 4;
+          const pb = (off + i + 2) * 4;
+          const t0 = instances[pa + 2] + rtMinAbs;
+          const t1 = instances[pa + 3] + rtMinAbs;
+          if (!(t1 > t0)) continue;
+          const yA = heightWorld(instances[pa + 1]);
+          const yB = heightWorld(instances[pb + 1]);
+          if (Math.max(yA, yB) < HEIGHT * 0.005) continue;
+          const mzMid = (a + b) / 2;
+          const rtMid = (t0 + t1) / 2;
+          const yMid = (yA + yB) / 2;
+          const candidates: [[number, number, number], [number, number, number]][] = [
+            [[a, rtMid, yA], [mzMid, rtMid, yMid]], // the start edge across the scan slice
+            [[mzMid, t0, yMid], [mzMid, rtMid, yMid]], // the front edge along the joined segment
+          ];
+          for (const [lp, fp] of candidates) {
+            const line = window.lcmsProject(lp[0], lp[1], lp[2]);
+            const faceCenter = window.lcmsProject(fp[0], fp[1], fp[2]);
+            if (!line || !faceCenter) continue;
+            const probe = probeOffset(line, faceCenter);
+            if (probe) return probe;
+          }
+        }
+      }
+    }
+  }
+  for (const idx of state.lastDraw) {
+    const entry = state.cache.get(idx);
+    if (!entry || entry.kind !== "grid" || entry.gpuLayer === null) continue;
+    const plane = entry.cpu?.plane;
+    const rowRt = entry.cpu?.rowRt;
+    if (!plane || !rowRt) continue;
+    const w = tidx.gridW[idx];
+    const h = tidx.gridH[idx];
+    const cellMz = (tidx.mzMax[idx] - tidx.mzMin[idx]) / w;
+    for (let r = Math.min(4, Math.max(0, h - 2)); r < Math.min(16, h - 1); r++) {
+      for (let c = Math.min(4, Math.max(0, w - 2)); c < Math.min(24, w - 1); c++) {
+        const mz = tidx.mzMin[idx] + (c + 1) * cellMz;
+        const rt = tidx.rtMin[idx] + rowRt[r];
+        const v0 = plane[r * w + c];
+        const v1 = plane[r * w + c + 1];
+        if (!Number.isFinite(v0) || !Number.isFinite(v1) || heightWorld(Math.max(v0, v1)) < HEIGHT * 0.005) continue;
+        const lineY = (heightWorld(v0) + heightWorld(v1)) / 2;
+        const faceRt = tidx.rtMin[idx] + (rowRt[r] + rowRt[r + 1]) / 2;
+        const facePlane = (plane[r * w + c] + plane[r * w + c + 1] + plane[(r + 1) * w + c] + plane[(r + 1) * w + c + 1]) / 4;
+        const faceY = heightWorld(facePlane);
+        const line = window.lcmsProject(mz, rt, lineY);
+        const faceCenter = window.lcmsProject(mz, faceRt, faceY);
+        if (!line || !faceCenter) continue;
+        const probe = probeOffset(line, faceCenter);
+        if (probe) return probe;
+      }
+    }
+  }
+  return null;
+};
+
+/** F9 test/debug helper: read CSS-pixel canvas samples in the next rendered frame. */
+window.lcmsCaptureSamples = async (samples: [number, number][]) => {
+  state.pixelProbeResult = null;
+  state.pixelProbe = { samples };
+  requestRender();
+  for (let i = 0; i < 60 && state.pixelProbeResult === null; i++) {
+    await new Promise<void>((res) => requestAnimationFrame(() => res()));
+  }
+  const result = state.pixelProbeResult;
+  state.pixelProbeResult = null;
+  if (!result) throw new Error("pixel probe timed out");
+  return Array.from(result);
+};
+
+async function captureFullFrame(): Promise<{ w: number; h: number; data: Uint8Array }> {
+  state.probeCapture = null;
+  state.probeOn = true;
+  requestRender();
+  for (let i = 0; i < 120 && state.probeCapture === null; i++) {
+    await new Promise<void>((res) => requestAnimationFrame(() => res()));
+  }
+  state.probeOn = false;
+  if (!state.probeCapture) throw new Error("frame probe timed out");
+  return state.probeCapture;
+}
+
+window.lcmsSetWireframe = (on: boolean) => {
+  saveSettings({ ...settings(), wireframe: on });
+  requestRender();
+};
+
+window.lcmsCompareWire = async () => {
+  const was = settings().wireframe;
+  window.lcmsSetWireframe(true);
+  const on = await captureFullFrame();
+  window.lcmsSetWireframe(false);
+  const off = await captureFullFrame();
+  window.lcmsSetWireframe(was);
+  const lum = (a: Uint8Array, i: number): number => 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2];
+  let changed = 0;
+  let darkLinePixels = 0;
+  for (let p = 0; p < on.w * on.h; p++) {
+    const i = p * 4;
+    const dr = Math.abs(on.data[i] - off.data[i]);
+    const dg = Math.abs(on.data[i + 1] - off.data[i + 1]);
+    const db = Math.abs(on.data[i + 2] - off.data[i + 2]);
+    if (Math.max(dr, dg, db) > 8) changed++;
+    if (lum(off.data, i) - lum(on.data, i) > 15) darkLinePixels++;
+  }
+  return { changed: changed / (on.w * on.h), darkLinePixels };
+};
+
+/** F9 test/debug helper: compare the wireframe frames and return one visible
+ * line sample plus a nearby unchanged face sample, in CSS canvas coordinates. */
+window.lcmsFindWireSample = async (): Promise<{ line: [number, number]; face: [number, number] } | null> => {
+  if (!canvas) return null;
+  const was = settings().wireframe;
+  window.lcmsSetWireframe(true);
+  const on = await captureFullFrame();
+  window.lcmsSetWireframe(false);
+  const off = await captureFullFrame();
+  window.lcmsSetWireframe(was);
+  const scale = canvas.clientWidth > 0 ? on.w / canvas.clientWidth : 1;
+  const bg = parseHex(settings().background);
+  const lum = (a: Uint8Array, i: number): number => 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2];
+  const dirs: [number, number][] = [[0, 2], [0, -2], [2, 0], [-2, 0], [0, 3], [0, -3], [3, 0], [-3, 0]];
+  for (let y = 2; y < on.h - 2; y++) {
+    for (let x = 2; x < on.w - 2; x++) {
+      const i = (y * on.w + x) * 4;
+      if (lum(off.data, i) - lum(on.data, i) < 15) continue;
+      const isFace = Math.abs(off.data[i] - bg[0]) > 12 || Math.abs(off.data[i + 1] - bg[1]) > 12 || Math.abs(off.data[i + 2] - bg[2]) > 12;
+      if (!isFace) continue;
+      for (const [dx, dy] of dirs) {
+        const fx = x + dx;
+        const fy = y + dy;
+        if (fx < 2 || fy < 2 || fx >= on.w - 2 || fy >= on.h - 2) continue;
+        const j = (fy * on.w + fx) * 4;
+        if (Math.max(Math.abs(on.data[j] - off.data[j]), Math.abs(on.data[j + 1] - off.data[j + 1]), Math.abs(on.data[j + 2] - off.data[j + 2])) > 8) continue;
+        if (lum(off.data, j) - lum(on.data, i) < 15) continue;
+        return {
+          line: [x / scale, (on.h - y) / scale],
+          face: [fx / scale, (on.h - fy) / scale],
+        };
+      }
+    }
+  }
+  return null;
+};
+
 window.lcmsStats = () => ({
   grid: state.cache?.gridResident ?? 0,
   exact: state.cache?.exactResident ?? 0,
@@ -732,12 +1713,50 @@ window.lcmsStats = () => ({
   bytes: state.loader?.bytesFetched ?? 0,
   draw: state.lastDraw.length,
   renderMs: state.lastRenderMs,
+  lineDraws: state.lineDraws,
+  scans: state.file?.scans.scanCount ?? 0,
+  tiles: state.file?.tidx.tileCount ?? 0,
 });
 // Runs the real pick pipeline (tileAt + nearest) on a synthetic surface hit,
 // bypassing GPU ray-march — used by the S15 exactness probe.
+// F1/R1: the per-frame ground quad (world corners the renderer actually uses)
+window.lcmsGroundCorners = () =>
+  state.lastGroundCorners ? Array.from(state.lastGroundCorners) : null;
+// F1/R6: free-layer count of the grid renderer (detects leaked layers)
+window.lcmsGridFreeLayers = () => state.grid?.freeLayers ?? -1;
+// F12 e2e: trigger the File > Save a copy path without the menu UI
+window.lcmsSaveCopy = () => buildUi.saveCopy();
+// F3: CPU surface height the ray-march would report at (mz, rt), for e2e probes
+window.lcmsSurfaceAt = (mz: number, rt: number) => {
+  const t = state.file ? makeTransform(viewMeta(), state.ui.sx, state.ui.sz) : null;
+  const ctx = t ? pickSurfaceCtx(t.kx * t.sx) : null;
+  if (!ctx) return null;
+  return heightAt(ctx, mz, rt)?.y ?? null;
+};
+// F7: project a data position (mz, rt, world height y) to stage pixels (e2e probes)
+window.lcmsProject = (mz: number, rt: number, y: number): [number, number] | null => {
+  if (!canvas || !state.file) return null;
+  const t = makeTransform(viewMeta(), state.ui.sx, state.ui.sz);
+  const x = mzToWorld(mz, state.target.mz, t);
+  const z = rtToWorld(rt, state.target.rt, t);
+  const vp = state.camera.viewProjection(canvas.clientWidth, canvas.clientHeight);
+  const px = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+  const py = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+  const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+  if (!(w > 0)) return null;
+  return [((px / w) * 0.5 + 0.5) * canvas.clientWidth, (1 - ((py / w) * 0.5 + 0.5)) * canvas.clientHeight];
+};
+// F3: push a synthetic pick into state + the information panel (e2e hook)
+window.lcmsHoverPick = (mz: number, rt: number, y: number) => {
+  const yy = Number.isFinite(y) ? y : window.lcmsSurfaceAt(mz, rt) ?? 0;
+  const p = window.lcmsPickAt(mz, rt, yy);
+  state.pick = p;
+  infoRefresh?.();
+  return p;
+};
 window.lcmsPickAt = (mz: number, rt: number, y: number) => {
   if (!canvas || !state.file || !state.cache) return null;
-  const t = makeTransform(state.file.meta, state.ui.sx, state.ui.sz);
+  const t = makeTransform(viewMeta(), state.ui.sx, state.ui.sz);
   const ctx = pickSurfaceCtx(t.kx * t.sx);
   if (!ctx) return null;
   const vp = state.camera.viewProjection(canvas.clientWidth, canvas.clientHeight) as unknown as Float32Array;
@@ -751,7 +1770,7 @@ window.lcmsPickAt = (mz: number, rt: number, y: number) => {
     {
       tidx: state.file.tidx,
       scans: state.file.scans,
-      meta: state.file.meta,
+      meta: viewMeta(),
       cache: state.cache,
       transform: ctx.transform,
       target: state.target,
@@ -759,6 +1778,7 @@ window.lcmsPickAt = (mz: number, rt: number, y: number) => {
       vp,
       viewW: canvas.clientWidth,
       viewH: canvas.clientHeight,
+      cursor: window.lcmsProject(mz, rt, y) ?? [0, 0],
     },
     hit,
     state.lastDraw,

@@ -298,6 +298,13 @@ pub struct MetaOptions {
     pub ms_level: u32,
 }
 
+/// D5: present only in the provisional META of a file still being built.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ProvisionalInfo {
+    pub bytes_consumed: u64,
+    pub source_size_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub format_version: u32,
@@ -317,6 +324,10 @@ pub struct Meta {
     pub grid_h: u32,
     pub leaf_max_points: u32,
     pub gap_mz: f64,
+    /// D5: set on provisional (checkpoint) META; absent (not serialized) in final files.
+    /// Decoders must ignore unknown keys; serde's default handles missing here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisional: Option<ProvisionalInfo>,
 }
 
 impl Meta {
@@ -957,6 +968,7 @@ mod tests {
             grid_h: consts::GRID_H as u32,
             leaf_max_points: consts::LEAF_MAX_POINTS as u32,
             gap_mz: 0.03,
+            provisional: None,
         }
     }
 

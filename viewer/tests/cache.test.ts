@@ -1,0 +1,151 @@
+import { describe, expect, it } from "vitest";
+import { TileCache, type CacheEntry } from "../src/tiles/Cache.ts";
+import type { TileIndex } from "../src/format/tidx.ts";
+
+function gridEntry(idx: number): Omit<CacheEntry, "lastDrawnFrame" | "gpuBytes"> {
+  return {
+    idx,
+    kind: "grid",
+    firstChild: 0,
+    childCount: 0,
+    gpuLayer: idx,
+    gpuBuf: null,
+    cpu: null,
+    bytes: 1000,
+  };
+}
+
+describe("TileCache.evict with `need` (F1/R5)", () => {
+  it("9th tile at budget 8 evicts oldest undrawn tiles down to 90 %", () => {
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 8; i++) cache.insert(gridEntry(i));
+    cache.beginFrame(10);
+    for (let i = 1; i < 8; i++) cache.markDrawn(i); // tile 0 undrawn this frame
+    const freed: number[] = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    // only tile 0 is evictable (drawn this frame pins the rest); the goal
+    // used + 1 <= 7.2 wants two frees but only one is legal
+    expect(freed).toEqual([0]); // oldest undrawn, and the only freeable tile
+    expect(cache.gridLayers).toBe(7);
+    expect(cache.has(0)).toBe(false);
+  });
+
+  it("all 8 drawn this frame -> nothing evicted", () => {
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 8; i++) cache.insert(gridEntry(i));
+    cache.beginFrame(10);
+    for (let i = 0; i < 8; i++) cache.markDrawn(i);
+    const freed: number[] = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([]);
+    expect(cache.gridLayers).toBe(8);
+  });
+
+  it("tiles drawn in the previous frame are also pinned", () => {
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 8; i++) cache.insert(gridEntry(i));
+    cache.beginFrame(10);
+    for (let i = 0; i < 8; i++) cache.markDrawn(i); // drawn in frame 10
+    cache.beginFrame(11); // now frame 10 is "previous"
+    const freed: number[] = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([]);
+  });
+
+  it("without `need`, a kind at or under budget is not touched (old behaviour)", () => {
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 7; i++) cache.insert(gridEntry(i));
+    cache.beginFrame(10);
+    const freed: number[] = [];
+    cache.evict(() => false, (e) => freed.push(e.idx));
+    expect(freed).toEqual([]);
+    expect(cache.gridLayers).toBe(7);
+  });
+
+  it("roots and tiles with resident children are never evicted", () => {
+    const cache = new TileCache({ maxGridLayers: 4, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 4; i++) cache.insert({ ...gridEntry(i), firstChild: 100, childCount: 1 });
+    cache.insert({ ...gridEntry(100), firstChild: 0, childCount: 0 }); // child of all four
+    cache.beginFrame(10);
+    const freed: number[] = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    // the four parents are pinned by their resident child; the child itself is fair game
+    expect(freed).toEqual([100]);
+    for (let i = 0; i < 4; i++) expect(cache.has(i)).toBe(true);
+    const cache2 = new TileCache({ maxGridLayers: 4, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 4; i++) cache2.insert(gridEntry(i));
+    cache2.beginFrame(10);
+    const freed2: number[] = [];
+    cache2.evict((idx) => idx < 4, (e) => freed2.push(e.idx), { gridLayers: 1 });
+    expect(freed2).toEqual([]); // all roots
+  });
+});
+
+function fakeTidx(records: { offset: number; firstChild: number; childCount: number }[]): TileIndex {
+  const n = records.length;
+  return {
+    tileCount: n,
+    rootCount: 0,
+    offset: Float64Array.from(records.map((r) => r.offset)),
+    length: new Uint32Array(n),
+    rawLength: new Uint32Array(n),
+    kind: new Uint8Array(n),
+    encoding: new Uint8Array(n),
+    level: new Uint16Array(n),
+    firstChild: Uint32Array.from(records.map((r) => r.firstChild)),
+    childCount: Uint16Array.from(records.map((r) => r.childCount)),
+    gridW: new Uint16Array(n),
+    gridH: new Uint16Array(n),
+    mzMin: new Float64Array(n),
+    mzMax: new Float64Array(n),
+    rtMin: new Float64Array(n),
+    rtMax: new Float64Array(n),
+    maxIntensity: new Float32Array(n),
+    nPoints: new Uint32Array(n),
+  };
+}
+
+describe("TileCache.remap (F12/D5)", () => {
+  it("keeps entries whose payload offset survives, frees the rest, refreshes children", () => {
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
+    for (let i = 0; i < 3; i++) cache.insert(gridEntry(i));
+    const oldTidx = fakeTidx([
+      { offset: 100, firstChild: 0, childCount: 0 },
+      { offset: 200, firstChild: 0, childCount: 0 },
+      { offset: 300, firstChild: 0, childCount: 0 },
+    ]);
+    const newTidx = fakeTidx([
+      { offset: 300, firstChild: 7, childCount: 2 }, // survives, new BFS index 0
+      { offset: 999, firstChild: 0, childCount: 0 },
+    ]);
+    const freed: number[] = [];
+    cache.remap(oldTidx, newTidx, (e) => freed.push(e.idx));
+    expect(freed.sort()).toEqual([0, 1]); // offsets 100 and 200 left the index
+    expect(cache.gridLayers).toBe(1); // the survivor still holds a grid layer
+    const moved = cache.get(0);
+    expect(moved).toBeDefined();
+    expect(moved!.firstChild).toBe(7);
+    expect(moved!.childCount).toBe(2);
+    expect(cache.has(1)).toBe(false);
+    expect(cache.has(2)).toBe(false);
+  });
+
+  it("exact byte accounting survives the remap", () => {
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
+    cache.insert({
+      idx: 0,
+      kind: "exact",
+      firstChild: 0,
+      childCount: 0,
+      gpuLayer: null,
+      gpuBuf: null,
+      cpu: { id: 0, ok: true, kind: "exact", bytes: 0, instances: new Float32Array(100) } as never,
+      bytes: 0,
+    });
+    const oldTidx = fakeTidx([{ offset: 40, firstChild: 0, childCount: 0 }]);
+    const newTidx = fakeTidx([{ offset: 40, firstChild: 3, childCount: 1 }]);
+    cache.remap(oldTidx, newTidx, () => expect.unreachable());
+    expect(cache.exactBytes).toBe(400);
+    expect(cache.get(0)!.childCount).toBe(1);
+  });
+});

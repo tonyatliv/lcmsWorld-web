@@ -3,6 +3,7 @@
 // posted back with the request id.
 import { unzlibSync } from "fflate";
 import { decodeExactTile, decodeGridTile } from "../format/payloads.ts";
+import { PortSource } from "../io/ByteSource.ts";
 
 export interface FetchRequest {
   id: number;
@@ -11,7 +12,7 @@ export interface FetchRequest {
   offset: number;
   length: number;
   rawLength: number;
-  source: { url: string } | { blob: Blob };
+  source: { url: string } | { blob: Blob } | { port: true };
   mzMin: number;
   rtMin: number;
 }
@@ -41,6 +42,7 @@ export type FetchReply = FetchOk | FetchErr;
 
 let rtStart: Float64Array = new Float64Array(0);
 let rtEnd: Float64Array = new Float64Array(0);
+let portSource: PortSource | null = null; // F12: reads served by the build worker
 const aborted = new Set<number>();
 
 // scan records in exact tiles carry the ingestion ordinal: position within the
@@ -57,15 +59,19 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
     const ctrl = new AbortController();
     abortedAbort.set(req.id, ctrl);
     let raw: Uint8Array;
-    if ("url" in req.source) {
+    if (portSource) {
+      raw = new Uint8Array(await portSource.read(req.offset, req.length));
+    } else if ("url" in req.source) {
       const resp = await fetch(req.source.url, {
         headers: { Range: `bytes=${req.offset}-${req.offset + req.length - 1}` },
         signal: ctrl.signal,
       });
       if (resp.status !== 206) throw new Error(`HTTP ${resp.status}: server does not support range requests`);
       raw = new Uint8Array(await resp.arrayBuffer());
-    } else {
+    } else if ("blob" in req.source) {
       raw = new Uint8Array(await req.source.blob.slice(req.offset, req.offset + req.length).arrayBuffer());
+    } else {
+      throw new Error("tile worker: no byte source configured");
     }
     abortedAbort.delete(req.id);
     if (aborted.has(req.id)) return { id: req.id, ok: false, err: "aborted" };
@@ -80,23 +86,25 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
     }
     const e = decodeExactTile(payload);
     const n = e.mz.length;
-    const inst = new Float32Array((n + 1) * 4);
+    // D1/F7: [dummy, p0 ... pn-1, dummy]; attributes aP/aA/aB read record
+    // i-1/i/i+1 (offsets 0/16/32, stride 16). Dummy records have rt0 = -1.
+    const inst = new Float32Array((n + 2) * 4);
+    inst[2] = -1;
+    inst[3] = -1;
     for (const sc of e.scans) {
       const k = scanSlot(sc.scanId);
       if (k < 0) throw new Error(`exact tile: scan ${sc.scanId} not in SCAN section`);
       const t0 = rtStart[k] - req.rtMin;
       const t1 = rtEnd[k] - req.rtMin;
       for (let p = sc.pointOffset; p < sc.pointOffset + sc.pointCount; p++) {
-        inst[p * 4 + 0] = e.mz[p] - req.mzMin;
-        inst[p * 4 + 1] = e.intensity[p];
-        inst[p * 4 + 2] = t0;
-        inst[p * 4 + 3] = t1;
+        inst[(p + 1) * 4 + 0] = e.mz[p] - req.mzMin;
+        inst[(p + 1) * 4 + 1] = e.intensity[p];
+        inst[(p + 1) * 4 + 2] = t0;
+        inst[(p + 1) * 4 + 3] = t1;
       }
     }
-    inst[n * 4 + 0] = 0;
-    inst[n * 4 + 1] = 0;
-    inst[n * 4 + 2] = -1;
-    inst[n * 4 + 3] = -1;
+    inst[(n + 1) * 4 + 2] = -1;
+    inst[(n + 1) * 4 + 3] = -1;
     const scanIdsOut = new Int32Array(e.scans.length);
     const scanOff = new Int32Array(e.scans.length);
     const scanCount = new Int32Array(e.scans.length);
@@ -133,10 +141,17 @@ const pending = new Map<number, Promise<void>>();
 
 self.onmessage = (ev: MessageEvent) => {
   const msg = ev.data as
-    | { kind: "init"; scanIds: Int32Array; rtStart: Float64Array; rtEnd: Float64Array }
+    | { kind: "init"; scanIds: Int32Array; rtStart: Float64Array; rtEnd: Float64Array; port?: MessagePort }
     | { kind: "fetch"; req: FetchRequest }
-    | { kind: "cancel"; id: number };
+    | { kind: "cancel"; id: number }
+    | { kind: "scans"; rtStart: Float64Array; rtEnd: Float64Array };
   if (msg.kind === "init") {
+    rtStart = msg.rtStart;
+    rtEnd = msg.rtEnd;
+    if (msg.port) portSource = new PortSource(msg.port);
+    return;
+  }
+  if (msg.kind === "scans") {
     rtStart = msg.rtStart;
     rtEnd = msg.rtEnd;
     return;

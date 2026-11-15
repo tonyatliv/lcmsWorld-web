@@ -25,11 +25,18 @@ export interface LcmsFile {
   section(tag: string): Promise<ArrayBuffer>;
   /** Fetch, inflate and decode the payload of one tile index. */
   tilePayload(index: number): Promise<Uint8Array>;
+  /** D5: the META `provisional` key when this file is a checkpoint build. */
+  provisional?: { bytes_consumed: number; source_size_bytes: number };
 }
 
-export async function openFile(source: ByteSource): Promise<LcmsFile> {
+export interface OpenOptions {
+  /** F12/D5: accept a checkpoint file (build flag clear, provisional META). */
+  allowIncomplete?: boolean;
+}
+
+export async function openFile(source: ByteSource, opts: OpenOptions = {}): Promise<LcmsFile> {
   const header = decodeHeader(await source.read(0, HEADER_SIZE));
-  if ((header.flags & FLAG_BUILD_COMPLETE) === 0) {
+  if ((header.flags & FLAG_BUILD_COMPLETE) === 0 && !opts.allowIncomplete) {
     throw new FormatError("file is not marked build-complete");
   }
   const dirBuf = await source.read(header.directoryOffset, header.directoryLength);
@@ -60,6 +67,7 @@ export async function openFile(source: ByteSource): Promise<LcmsFile> {
     header,
     dir,
     meta,
+    provisional: meta.provisional,
     tidx,
     scans,
     source,

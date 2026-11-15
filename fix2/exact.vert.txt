@@ -1,0 +1,96 @@
+#version 300 es
+precision highp float;
+in vec4 aCorner;   // (u, v, w, sub); v is the height axis; sub 0 = right piece, 1 = left piece
+in vec4 aP;        // dmz, intensity, rt0, rt1 - the record before this one
+in vec4 aA;        // this record
+in vec4 aB;        // the record after this one
+uniform mat4 uVP;
+uniform vec2 uOrigin;       // tile mz_min/rt_min in camera-relative world (x,z)
+uniform float uWorldPerMz;
+uniform float uWorldPerSec;
+uniform float uZeroGap;     // Z: pairs further apart than this are not joined; <= 0 joins every pair
+uniform float uHasGhosts;   // 1 when this tile carries ghost points
+uniform float uPxScale;     // 2*tan(fov/2) / stage height in CSS px
+uniform float uLine;        // 1 = wireframe pass
+uniform float uShowSmall;   // draw lines whose top is below 0.2% of the height scale
+uniform float uMinWidthOff; // debug: 1 disables the per-depth minimum width
+${HEIGHT_FN}
+out vec3 vWorld;
+out float vColorCoord;
+out float vFade;
+
+const float SHOULDER_MAX = 0.05; // m/z; must equal SHOULDER_MAX_MZ in exactShape.ts
+
+void hide() {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  vWorld = vec3(0.0);
+  vColorCoord = 0.0;
+}
+
+// Mirrors render/exactShape.ts pieces(). Keep the two in step.
+void main() {
+  vFade = 0.0;
+  // dummy records have rt0 < 0; ghost records have intensity < 0. Neither is drawn as a point.
+  if (aA.z < 0.0 || aA.y < 0.0) { hide(); return; }
+  // B: next record of the same scan (a real point or the scan's ghost)
+  bool hasB = aB.z >= 0.0 && aB.z == aA.z && aB.w == aA.w;
+  // P: previous real point of the same scan
+  bool hasP = aP.z >= 0.0 && aP.y >= 0.0 && aP.z == aA.z && aP.w == aA.w;
+  float gapB = aB.x - aA.x;
+  float gapP = aA.x - aP.x;
+  bool joinB = hasB && (uZeroGap <= 0.0 || gapB <= uZeroGap);
+  bool joinP = hasP && (uZeroGap <= 0.0 || gapP <= uZeroGap);
+  float tA = heightT(aA.y);
+
+  float mz0;
+  float mz1;
+  float h0;
+  float h1;
+  bool shoulder = false;
+  bool rightPiece = aCorner.w < 0.5;
+  if (rightPiece) {
+    if (joinB) {
+      float iB = aB.y < 0.0 ? -aB.y - 1.0 : aB.y; // a ghost stores -(intensity + 1)
+      mz0 = aA.x; mz1 = aB.x; h0 = tA; h1 = heightT(iB);
+    } else {
+      float s = hasB ? min(gapB * 0.5, SHOULDER_MAX) : SHOULDER_MAX;
+      mz0 = aA.x; mz1 = aA.x + s; h0 = tA; h1 = 0.0; shoulder = true;
+    }
+  } else {
+    // joined to P: P's right piece covers this side. First point of a scan in a tile
+    // that has ghosts: the neighbouring tile's ghost block covers this side.
+    if (joinP || (!hasP && uHasGhosts > 0.5)) { hide(); return; }
+    float s = hasP ? min(gapP * 0.5, SHOULDER_MAX) : SHOULDER_MAX;
+    mz0 = aA.x - s; mz1 = aA.x; h0 = 0.0; h1 = tA; shoulder = true;
+  }
+
+  // a shoulder is never narrower than half a pixel at its own depth; it grows away from A
+  if (shoulder && uMinWidthOff < 0.5) {
+    vec3 gc = vec3(uOrigin.x + (mz0 + mz1) * 0.5 * uWorldPerMz, 0.0,
+                   uOrigin.y + (aA.z + aA.w) * 0.5 * uWorldPerSec);
+    float clipW = (uVP * vec4(gc, 1.0)).w;
+    float minHalf = max(clipW, 0.0) * uPxScale * 0.5 / uWorldPerMz;
+    if (mz1 - mz0 < minHalf) {
+      if (rightPiece) mz1 = mz0 + minHalf;
+      else mz0 = mz1 - minHalf;
+    }
+  }
+
+  // wireframe fade on the on-screen width of the piece: 3 px -> 0, 8 px -> 1
+  vec3 fc = vec3(uOrigin.x + (mz0 + mz1) * 0.5 * uWorldPerMz, 0.0,
+                 uOrigin.y + (aA.z + aA.w) * 0.5 * uWorldPerSec);
+  float fW = max((uVP * vec4(fc, 1.0)).w, 1e-4);
+  float pxW = (mz1 - mz0) * uWorldPerMz / (uPxScale * fW);
+  vFade = clamp((pxW - 3.0) / 5.0, 0.0, 1.0);
+  if (uLine > 0.5 && uShowSmall < 0.5 && max(h0, h1) < 0.002) { hide(); return; }
+
+  float mzPos = mix(mz0, mz1, aCorner.x);
+  float t = mix(h0, h1, aCorner.x);
+  float y = aCorner.y * t * uHEIGHT * uSy;
+  float x = uOrigin.x + mzPos * uWorldPerMz;
+  float z = uOrigin.y + mix(aA.z, aA.w, aCorner.z) * uWorldPerSec;
+  vec3 world = vec3(x, y, z);
+  gl_Position = uVP * vec4(world, 1.0);
+  vWorld = world;
+  vColorCoord = t / uTClampN;
+}

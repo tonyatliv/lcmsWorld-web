@@ -12,13 +12,16 @@ test("dropping an mzML builds it in the tab, opens it, and matches the native bu
   await page.goto("/");
   await page.setInputFiles("#file", mzml.pathname);
   await expect(page.locator("#stored")).toContainText("small.lcms", { timeout: 300_000 });
-  await expect(page.locator("#app")).toContainText("tiles");
-  await expect(page.locator("#app")).toContainText("4538354 bytes");
+  // F3: the #app header dump is gone; open marker is the panel name row, and the
+  // 4538354-byte identity is asserted against the stored file below anyway.
+  await expect(page.locator("#ip-file")).toContainText("small.lcms");
   await page.waitForFunction(() => window.lcmsStats().draw > 0, undefined, { timeout: 120_000 });
 
   // Save .lcms -> verify with the native CLI (browser output faithful, S13 done-when)
+  // F2 moved saving into the File menu; the old #savelcms button is gone.
   const dl = page.waitForEvent("download");
-  await page.click("#savelcms");
+  await page.click('.menu-top:has-text("File")');
+  await page.click('.menu-row:has-text("Save a copy of the .lcms…")');
   const d = await dl;
   const out = "/tmp/opencode/browser_small.lcms";
   await d.saveAs(out);
@@ -41,7 +44,7 @@ test("cancel mid-build leaves nothing stored", async ({ page }) => {
   await page.goto("/");
   await page.setInputFiles("#file", mzml.pathname);
   await page.evaluate(() => document.querySelector<HTMLButtonElement>("#buildcancel")?.click());
-  await expect(page.locator("#app")).toContainText("Build cancelled.", { timeout: 30_000 });
+  await expect(page.locator("#banner")).toContainText("Build cancelled.", { timeout: 30_000 });
   await page.waitForSelector("#buildbar", { state: "hidden" });
   expect((await page.locator("#stored").textContent())?.trim()).toBe("");
 });
@@ -54,6 +57,6 @@ test("stored files list reopens instantly after reload", async ({ page }) => {
   await page.reload();
   await expect(page.locator("#stored")).toContainText("small.lcms", { timeout: 30_000 });
   await page.click("#stored button:text-is('open')");
-  await expect(page.locator("#app")).toContainText("tiles", { timeout: 120_000 });
+  await expect(page.locator("#ip-file")).toContainText("small.lcms", { timeout: 120_000 });
   await page.waitForFunction(() => window.lcmsStats().draw > 0, undefined, { timeout: 120_000 });
 });

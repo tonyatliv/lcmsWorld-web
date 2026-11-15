@@ -313,8 +313,8 @@ mod tests {
         let mzml = synth::generate(&synth::presets::tiny());
         let mut buf = Vec::new();
         synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
-        let mut reader = R::new(&buf[..]).unwrap();
-        let mut sink = VecSink::default();
+        let reader = R::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
         let opts = BuilderOptions {
             source_name: "t.mzml".into(),
             source_size_bytes: buf.len() as u64,
@@ -322,7 +322,7 @@ mod tests {
             leaf_max_points: 400,
             ..Default::default()
         };
-        builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
+        let (_summary, sink) = builder::build(reader, sink, &opts, &mut |_b, _s| {}).unwrap();
         (buf, sink.bytes)
     }
 
@@ -360,15 +360,15 @@ mod tests {
         let mzml_scans = synth::generate(&synth::presets::tiny());
         let mut mzml = Vec::new();
         synth::write_mzml(&mzml_scans, &mut mzml, &synth::WriteOptions::default()).unwrap();
-        let mut reader = R::new(&mzml[..]).unwrap();
-        let mut sink = VecSink::default();
+        let reader = R::new(&mzml[..]).unwrap();
+        let sink = VecSink::default();
         let opts = BuilderOptions {
             source_name: "t.mzml".into(),
             source_size_bytes: mzml.len() as u64,
             min_intensity: Some(100.0),
             ..Default::default()
         };
-        builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
+        let (_summary, sink) = builder::build(reader, sink, &opts, &mut |_b, _s| {}).unwrap();
         let mut f = LcmsFile::open(MemSource::new(sink.bytes)).unwrap();
         assert_eq!(verify_structure(&mut f), Vec::<String>::new());
         assert_eq!(
@@ -382,7 +382,7 @@ mod tests {
         let (mzml, file) = build_pair();
         let mut bad = file.clone();
         // find the SCAN section via the directory and flip an rt byte
-        let mut f0 = LcmsFile::open(MemSource::new(file)).unwrap();
+        let f0 = LcmsFile::open(MemSource::new(file)).unwrap();
         let e = f0.dir.iter().find(|e| e.tag == *b"SCAN").unwrap();
         bad[e.offset as usize + 8] ^= 0x40; // second record's rt mantissa
         let mut f = match LcmsFile::open(MemSource::new(bad)) {
@@ -434,15 +434,22 @@ mod fixture_tests {
             },
         )
         .unwrap();
-        let mut reader = R::new(&mzml[..]).unwrap();
-        let mut sink = VecSink::default();
+        let reader = R::new(&mzml[..]).unwrap();
+        let sink = VecSink::default();
         let opts = BuilderOptions {
             source_name: "dup.mzml".into(),
             source_size_bytes: mzml.len() as u64,
             ..Default::default()
         };
-        let summary = builder::build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap();
-        assert_eq!(reader.warnings, 0); // duplicates do not trigger the sort
+        let mut session = builder::BuildSession::new(reader, sink, opts);
+        loop {
+            if let builder::StepStatus::InputEnded = session.step(usize::MAX).unwrap() {
+                break;
+            }
+        }
+        let warnings = session.source().warnings;
+        let (summary, sink) = session.finish_with_sink().unwrap();
+        assert_eq!(warnings, 0); // duplicates do not trigger the sort
         let ms1_points: u64 = scans
             .iter()
             .filter(|s| s.ms_level == 1)

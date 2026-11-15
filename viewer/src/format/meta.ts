@@ -20,6 +20,8 @@ export interface Meta {
   grid_h: number;
   leaf_max_points: number;
   gap_mz: number;
+  /** D5: present on a checkpoint (provisional) file. */
+  provisional?: { bytes_consumed: number; source_size_bytes: number };
 }
 
 export function decodeMeta(buf: ArrayBuffer): Meta {

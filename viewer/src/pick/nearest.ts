@@ -32,6 +32,7 @@ export interface NearestCtx {
   vp: ArrayLike<number>;
   viewW: number;
   viewH: number;
+  cursor: [number, number]; // cursor position in canvas px (D2 distance)
 }
 
 function projectPx(ctx: NearestCtx, mz: number, rt: number, y: number): [number, number] | null {
@@ -59,8 +60,6 @@ export function nearest(
   if (tile < 0) return null;
   const entry = ctx.cache.get(tile)!;
   const imax = ctx.meta.intensity_max;
-  const hitPx = projectPx(ctx, hit.mz, hit.rt, hit.world[1]);
-  if (!hitPx) return null;
 
   if (entry.kind === "exact") {
     const scanIds = entry.cpu?.scanIds;
@@ -69,25 +68,45 @@ export function nearest(
     const mzs = entry.cpu?.mz;
     const intens = entry.cpu?.inten;
     if (!scanIds || !offs || !counts || !mzs || !intens) return null;
-    // scan containing the hit, plus its two neighbours in this tile
-    let slot = -1;
-    for (let s = 0; s < scanIds.length; s++) {
-      const o = scanIds[s];
-      if (ctx.scans.rt[o] <= hit.rt && hit.rt <= ctx.scans.rtEnd[o]) {
-        slot = s;
-        break;
-      }
+    // D2: the scan whose [rt, rt_end) contains the hit time (tile scan list is
+    // rt-sorted; binary search), else the scan with the nearest boundary,
+    // plus two scans each side
+    let a = 0, b = scanIds.length;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (ctx.scans.rtEnd[scanIds[mid]] <= hit.rt) a = mid + 1;
+      else b = mid;
+    }
+    let slot: number;
+    if (a < scanIds.length && ctx.scans.rt[scanIds[a]] <= hit.rt) slot = a;
+    else if (a <= 0) slot = 0;
+    else if (a >= scanIds.length) slot = scanIds.length - 1;
+    else {
+      const dPrev = ctx.scans.rt[scanIds[a - 1]] >= hit.rt ? ctx.scans.rt[scanIds[a - 1]] - hit.rt : 0;
+      const dNext = ctx.scans.rt[scanIds[a]] - hit.rt;
+      slot = dPrev <= dNext ? a - 1 : a;
     }
     let best: PickResult | null = null;
     let bestD = Infinity;
-    for (let s = Math.max(0, slot - 1); s <= Math.min(scanIds.length - 1, slot + 1); s++) {
+    for (let s = Math.max(0, slot - 2); s <= Math.min(scanIds.length - 1, slot + 2); s++) {
       const ord = scanIds[s];
-      const rt0 = ctx.scans.rt[ord];
-      for (let p = offs[s]; p < offs[s] + counts[s]; p++) {
+      const off = offs[s], cnt = counts[s];
+      if (!cnt) continue;
+      const rt0 = ctx.scans.rt[ord], rt1 = ctx.scans.rtEnd[ord];
+      // binary search m/z, up to 32 points each side of the hit
+      let c0 = off, c1 = off + cnt;
+      while (c0 < c1) {
+        const mid = (c0 + c1) >> 1;
+        if (mzs[mid] < hit.mz) c0 = mid + 1;
+        else c1 = mid;
+      }
+      for (let p = Math.max(off, c0 - 32); p < Math.min(off + cnt, c0 + 32); p++) {
         const y = surfaceY(intens[p], ctx.ui, imax);
-        const px = projectPx(ctx, mzs[p], hit.rt, y); // sticks run to rt1; use hit rt
+        // cursor anywhere along the block counts as on it: clamp for distance only
+        const rtC = Math.min(Math.max(hit.rt, rt0), rt1);
+        const px = projectPx(ctx, mzs[p], rtC, y);
         if (!px) continue;
-        const d = (px[0] - hitPx[0]) ** 2 + (px[1] - hitPx[1]) ** 2;
+        const d = (px[0] - ctx.cursor[0]) ** 2 + (px[1] - ctx.cursor[1]) ** 2;
         if (d < bestD) {
           bestD = d;
           best = {
@@ -98,7 +117,11 @@ export function nearest(
             scanId: ord,
             spectrumIndex: ctx.scans.spectrumIndex[ord],
             tileIdx: tile,
-            world: [hit.world[0], y, hit.world[2]],
+            world: [
+              (mzs[p] - ctx.target.mz) * ctx.transform.kx * ctx.transform.sx,
+              y,
+              (rt0 - ctx.target.rt) * ctx.transform.kz * ctx.transform.sz,
+            ],
           };
         }
       }

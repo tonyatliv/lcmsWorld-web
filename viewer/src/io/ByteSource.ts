@@ -39,3 +39,33 @@ export class BlobSource implements ByteSource {
     return this.blob.slice(offset, offset + length).arrayBuffer();
   }
 }
+
+/**
+ * F12/D5: random access over a MessagePort ("attach" on the build worker).
+ * Requests {id, offset, length} are answered with {id, bytes}.
+ */
+export class PortSource implements ByteSource {
+  readonly port: MessagePort;
+  private nextId = 1;
+  private pending = new Map<number, (bytes: ArrayBuffer) => void>();
+
+  constructor(port: MessagePort) {
+    this.port = port;
+    this.port.onmessage = (ev: MessageEvent) => {
+      const { id, bytes } = ev.data as { id: number; bytes: ArrayBuffer };
+      const res = this.pending.get(id);
+      if (res !== undefined) {
+        this.pending.delete(id);
+        res(bytes);
+      }
+    };
+  }
+
+  read(offset: number, length: number): Promise<ArrayBuffer> {
+    return new Promise((resolve) => {
+      const id = this.nextId++;
+      this.pending.set(id, resolve);
+      this.port.postMessage({ id, offset, length });
+    });
+  }
+}

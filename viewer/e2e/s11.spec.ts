@@ -31,12 +31,13 @@ test.describe("S11 picking + read-out", () => {
     const box = await canvas.boundingBox();
     expect(box).not.toBeNull();
     await page.mouse.move(box!.x + box!.width * 0.5, box!.y + box!.height * 0.55);
-    const readout = page.locator("#readout");
-    await expect(readout).toContainText("m/z:", { timeout: 10_000 });
+    const readout = page.locator("#ip-cursor"); // F3: read-out moved into the information panel
+    await expect(readout).toContainText("m/z", { timeout: 10_000 });
     const text = await readout.textContent();
-    expect(text).toContain("RT:");
-    expect(text).toContain("I:");
-    const mz = Number(text!.match(/m\/z: ([\d.]+)/)?.[1]);
+    expect(text).toContain("time");
+    // F3: a grid (non-exact) pick must not show intensity as a real value
+    expect(text).not.toContain("intensity");
+    const mz = Number(text!.match(/m\/z\s*([\d.]+)/)?.[1]);
     const meta = await page.evaluate(() => {
       const f = (window as { lcmsState?: { file?: { meta: { mz_min: number; mz_max: number } } } }).lcmsState?.file?.meta;
       return f;
@@ -56,10 +57,10 @@ test.describe("S11 picking + read-out", () => {
     const cx = box!.x + box!.width * 0.5;
     const cy = box!.y + box!.height * 0.55;
     await page.mouse.move(cx, cy);
-    const readout = page.locator("#readout");
-    await expect(readout).toContainText("m/z:", { timeout: 10_000 });
+    const readout = page.locator("#ip-cursor"); // F3: read-out moved into the information panel
+    await expect(readout).toContainText("m/z", { timeout: 10_000 });
     const text = await readout.textContent();
-    const mz = Number(text!.match(/m\/z: ([\d.]+)/)?.[1]);
+    const mz = Number(text!.match(/m\/z\s*([\d.]+)/)?.[1]);
 
     const before = await page.evaluate(() => (window as { lcmsState?: { target: { mz: number } } }).lcmsState!.target.mz);
     await page.mouse.dblclick(cx, cy);
@@ -73,7 +74,8 @@ test.describe("S11 picking + read-out", () => {
   });
 });
 
-  test("deep zoom reads out a real data point (scan number, exact)", async ({ page }) => {
+  test("deep zoom reads out a real data point (scan number, exact)", { tag: "@slow" }, async ({ page }) => {
+    test.setTimeout(900_000); // F3: window-filling canvas -> deep-zoom settle takes minutes (see s10 note)
     await page.goto("/?url=/fixtures/small.lcms");
     await waitStreamed(page);
     await page.evaluate(() => {
@@ -88,10 +90,10 @@ test.describe("S11 picking + read-out", () => {
     const canvas = page.locator("#gl");
     const box = await canvas.boundingBox();
     await page.mouse.move(box!.x + box!.width * 0.5, box!.y + box!.height * 0.55);
-    const readout = page.locator("#readout");
-    await expect(readout).toContainText("scan ", { timeout: 10_000 });
+    const readout = page.locator("#ip-cursor");
+    await expect(readout).toContainText("spectrum_index", { timeout: 10_000 });
     const text = await readout.textContent();
     expect(text).not.toContain("approximate");
-    expect(text).toMatch(/m\/z: \d+\.\d{5}/);
+    expect(text).toMatch(/m\/z\s*\d+\.\d{5}/);
     expect(text).toMatch(/spectrum_index \d+/);
   });

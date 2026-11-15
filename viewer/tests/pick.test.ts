@@ -28,7 +28,9 @@ describe("surfaceY (height function twin)", () => {
   });
   it("clamp limits heights; sy scales", () => {
     expect(surfaceY(9e9, { gain: 1, clampN: 0.5, mode: 0, sy: 0 }, 1000)).toBeCloseTo(0.5 * 0.35);
-    expect(surfaceY(500, { gain: 1, clampN: 1, mode: 0, sy: 2 }, 1000)).toBeCloseTo(0.5 * 0.35 * 3); // sy=1+2
+    expect(surfaceY(500, { gain: 1, clampN: 1, mode: 0, sy: 2 }, 1000)).toBeCloseTo(0.5 * 0.35 * 3); // sy=2 -> x3
+    // F8: negative sy must match the GPU uniform (stretchScale), not 1+sy
+    expect(surfaceY(500, { gain: 1, clampN: 1, mode: 0, sy: -1 }, 1000)).toBeCloseTo(0.5 * 0.35 * 0.5);
   });
 });
 
@@ -115,7 +117,74 @@ describe("march against the single peak", () => {
   });
 });
 
-describe("nearest on a hand-built exact tile", () => {
+
+function fakeExactCtx(mz: number[], inten: number[]): SurfaceCtx {
+  const n = 1;
+  const tidx = {
+    tileCount: n, rootCount: n,
+    offset: new Float64Array(n), length: new Uint32Array(n), rawLength: new Uint32Array(n),
+    kind: new Uint8Array(n).fill(1), encoding: new Uint8Array(n), level: new Uint16Array(n),
+    firstChild: new Uint32Array(n), childCount: new Uint16Array(n),
+    gridW: new Uint16Array(n), gridH: new Uint16Array(n),
+    mzMin: new Float64Array(n), mzMax: new Float64Array(n),
+    rtMin: new Float64Array(n), rtMax: new Float64Array(n),
+    maxIntensity: new Float32Array(n).fill(1000), nPoints: new Uint32Array(n).fill(mz.length),
+  };
+  tidx.mzMin[0] = 0; tidx.mzMax[0] = 1000; tidx.rtMin[0] = 0; tidx.rtMax[0] = 600;
+  const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1e9 });
+  cache.insert({
+    idx: 0, kind: "exact", firstChild: 0, childCount: 0, gpuLayer: null, gpuBuf: null,
+    bytes: 0,
+    cpu: {
+      id: 0, ok: true, kind: "exact", bytes: 0,
+      mz: Float64Array.from(mz), inten: Float32Array.from(inten),
+      scanIds: Int32Array.from([0]), scanOff: Int32Array.from([0]), scanCount: Int32Array.from([mz.length]),
+      instances: new Float32Array(0),
+    },
+  });
+  const scans: ScanTable = {
+    scanCount: 1, rt: Float64Array.from([300]), rtEnd: Float64Array.from([304]),
+    spectrumIndex: Uint32Array.from([0]), nPoints: Uint32Array.from([mz.length]), tic: new Float32Array(1),
+  };
+  return {
+    tidx, scans, meta, cache,
+    transform: makeTransform(meta, 0, 0), target: { mz: 500, rt: 300 },
+    ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 0.01, drawList: [0],
+  };
+}
+
+describe("heightAt on an exact tile follows D1 shapes", () => {
+  it("gap larger than G: zero between the shoulders, halfway down the falling one", () => {
+    const ctx = fakeExactCtx([100, 105], [500, 500]);
+    expect(heightAt(ctx, 100, 302)?.raw).toBe(500);
+    expect(heightAt(ctx, 101, 302)?.raw).toBe(0); // G=1: gap 5, zero between
+    expect(heightAt(ctx, 104.5, 302)?.raw).toBe(0);
+    expect(heightAt(ctx, 100.1, 302)?.raw).toBeCloseTo(250); // S0=0.2, halfway down
+    expect(heightAt(ctx, 104.9, 302)?.raw).toBeCloseTo(250); // rising shoulder
+  });
+
+  it("joined run: linear in world height between the points", () => {
+    const ctx = fakeExactCtx([100, 100.5], [500, 250]);
+    const hit = heightAt(ctx, 100.25, 302);
+    expect(hit?.raw).toBeCloseTo(375);
+    expect(hit?.y).toBeCloseTo(surfaceY(375, ctx.ui, 1000));
+  });
+
+  it("single profile point: flat caps either side", () => {
+    const ctx = fakeExactCtx([100], [500]);
+    expect(heightAt(ctx, 99.9, 302)?.raw).toBe(500);
+    expect(heightAt(ctx, 100.1, 302)?.raw).toBe(500);
+    expect(heightAt(ctx, 100.2, 302)?.raw).toBe(0);
+  });
+});
+
+function projectTest(vp: Float32Array, x: number, y: number, z: number, W: number, H: number): [number, number] | null {
+  const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+  if (!(w > 0)) return null;
+  return [((vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) / w) * 0.5 * W + 0.5 * W, (1 - (((vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) / w) * 0.5 + 0.5)) * H];
+}
+
+describe("nearest on a hand-built exact tile (D2)", () => {
   it("picks the closest point by screen distance", () => {
     const n = 1;
     const tidx = {
@@ -150,10 +219,13 @@ describe("nearest on a hand-built exact tile", () => {
     cam.distance = 2;
     const vp = cam.viewProjection(1000, 700) as unknown as Float32Array;
     const t = makeTransform(meta, 0, 0);
+    const y200 = surfaceY(900, { gain: 1, clampN: 1, mode: 0, sy: 0 }, 1000);
+    const pp = projectTest(vp, (200 - 500) * t.kx, y200, (302 - 300) * t.kz, 1000, 700)!;
     const res = nearest(
       {
         tidx, scans, meta, cache, transform: t, target: { mz: 500, rt: 300 },
         ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, vp, viewW: 1000, viewH: 700,
+        cursor: [pp[0] + 4, pp[1]],
       },
       { mz: 210, rt: 302, world: [0, 0.3, 0] },
       [0],
@@ -163,6 +235,89 @@ describe("nearest on a hand-built exact tile", () => {
     expect(res?.intensity).toBe(900);
     expect(res?.scanId).toBe(0);
     expect(res?.spectrumIndex).toBe(7);
+  });
+
+  function d2Ctx() {
+    const n = 1;
+    const tidx = {
+      tileCount: n, rootCount: n,
+      offset: new Float64Array(n), length: new Uint32Array(n), rawLength: new Uint32Array(n),
+      kind: new Uint8Array(n).fill(1), encoding: new Uint8Array(n), level: new Uint16Array(n),
+      firstChild: new Uint32Array(n), childCount: new Uint16Array(n),
+      gridW: new Uint16Array(n), gridH: new Uint16Array(n),
+      mzMin: new Float64Array(n), mzMax: new Float64Array(n),
+      rtMin: new Float64Array(n), rtMax: new Float64Array(n),
+      maxIntensity: new Float32Array(n).fill(1000), nPoints: new Uint32Array(n).fill(3),
+    };
+    tidx.mzMin[0] = 0; tidx.mzMax[0] = 1000; tidx.rtMin[0] = 0; tidx.rtMax[0] = 600;
+    const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1e9 });
+    cache.insert({
+      idx: 0, kind: "exact", firstChild: 0, childCount: 0, gpuLayer: null, gpuBuf: null,
+      bytes: 0,
+      cpu: {
+        id: 0, ok: true, kind: "exact", bytes: 0,
+        mz: Float64Array.from([100, 200, 300]),
+        inten: Float32Array.from([100, 900, 50]),
+        scanIds: Int32Array.from([0]), scanOff: Int32Array.from([0]), scanCount: Int32Array.from([3]),
+        instances: new Float32Array(4 * 4),
+      },
+    });
+    const scans: ScanTable = {
+      scanCount: 1, rt: Float64Array.from([300]), rtEnd: Float64Array.from([304]),
+      spectrumIndex: Uint32Array.from([7]), nPoints: Uint32Array.from([3]), tic: new Float32Array(1),
+    };
+    const cam = new OrbitCamera();
+    cam.elevation = 1.0;
+    cam.distance = 2;
+    const vp = cam.viewProjection(1000, 700) as unknown as Float32Array;
+    const t = makeTransform(meta, 0, 0);
+    return { tidx, scans, cache, vp, t };
+  }
+
+  it("a cursor 3 px from a point's projection returns that point", () => {
+    const { tidx, scans, cache, vp, t } = d2Ctx();
+    const y = surfaceY(50, { gain: 1, clampN: 1, mode: 0, sy: 0 }, 1000); // point 300
+    const p300 = projectTest(vp, (300 - 500) * t.kx, y, (300 - 300) * t.kz, 1000, 700)!;
+    const res = nearest(
+      { tidx, scans, meta, cache, transform: t, target: { mz: 500, rt: 300 },
+        ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, vp, viewW: 1000, viewH: 700,
+        cursor: [p300[0] + 3, p300[1]] },
+      { mz: 300, rt: 302, world: [0, 0.3, 0] },
+      [0],
+    );
+    expect(res?.mz).toBe(300);
+  });
+
+  it("a cursor anywhere along a long block (mid scan time) returns that block's point", () => {
+    const { tidx, scans, cache, vp, t } = d2Ctx();
+    const y = surfaceY(900, { gain: 1, clampN: 1, mode: 0, sy: 0 }, 1000); // point 200
+    // hit at rt 303.5: far from the scan start (300); distance must clamp rt to the block
+    const onBlock = projectTest(vp, (200 - 500) * t.kx, y, (303.5 - 300) * t.kz, 1000, 700)!;
+    const res = nearest(
+      { tidx, scans, meta, cache, transform: t, target: { mz: 500, rt: 300 },
+        ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, vp, viewW: 1000, viewH: 700,
+        cursor: [onBlock[0] + 1, onBlock[1] + 1] },
+      { mz: 201, rt: 303.5, world: [0, 0.3, 0] },
+      [0],
+    );
+    expect(res?.mz).toBe(200);
+    expect(res?.rt).toBe(300);
+  });
+
+  it("world is the point's own coordinates, not the hit's", () => {
+    const { tidx, scans, cache, vp, t } = d2Ctx();
+    const y = surfaceY(900, { gain: 1, clampN: 1, mode: 0, sy: 0 }, 1000);
+    const pp = projectTest(vp, (200 - 500) * t.kx * t.sx, y, 0, 1000, 700)!;
+    const res = nearest(
+      { tidx, scans, meta, cache, transform: t, target: { mz: 500, rt: 300 },
+        ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, vp, viewW: 1000, viewH: 700,
+        cursor: [pp[0] + 2, pp[1] + 2] },
+      { mz: 210, rt: 302, world: [9, 9, 9] }, // hit world deliberately bogus
+      [0],
+    );
+    expect(res?.world[0]).toBeCloseTo((200 - 500) * t.kx * t.sx, 10);
+    expect(res?.world[1]).toBeCloseTo(y, 10);
+    expect(res?.world[2]).toBeCloseTo((300 - 300) * t.kz * t.sz, 10);
   });
 });
 
@@ -211,7 +366,7 @@ describe("row_rt is tile-relative (B5)", () => {
     const res = nearest(
       {
         tidx, scans, meta: metaOff, cache, transform: ctx.transform, target: ctx.target,
-        ui: ctx.ui, vp, viewW: 1000, viewH: 700,
+        ui: ctx.ui, vp, viewW: 1000, viewH: 700, cursor: [500, 350],
       },
       { mz, rt, world: [0, 0.3, 0] },
       [0],

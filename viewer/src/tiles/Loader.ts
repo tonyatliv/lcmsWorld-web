@@ -1,7 +1,10 @@
 import type { TileIndex } from "../format/tidx.ts";
 import type { FetchReply, FetchRequest } from "../workers/tileWorker.ts";
 
-export type LoaderSource = { url: string } | { blob: Blob };
+export type LoaderSource =
+  | { url: string }
+  | { blob: Blob }
+  | { portFactory: () => MessagePort };
 
 interface QueueItem {
   idx: number;
@@ -50,20 +53,45 @@ export class TileLoader {
     this.source = source;
     this.tidx = tidx;
     this.maxInFlight = maxInFlight;
+    const portFactory = "portFactory" in source ? source.portFactory : null;
     for (let i = 0; i < nWorkers; i++) {
       const w = new Worker(new URL("../workers/tileWorker.ts", import.meta.url), {
         type: "module",
       });
-      w.postMessage({
+      const init: {
+        kind: "init";
+        scanIds: Int32Array;
+        rtStart: Float64Array;
+        rtEnd: Float64Array;
+        port?: MessagePort;
+      } = {
         kind: "init",
         scanIds: scanTable.scanIds.slice(),
         rtStart: scanTable.rtStart.slice(),
         rtEnd: scanTable.rtEnd.slice(),
-      });
+      };
+      const transfer: Transferable[] = [];
+      if (portFactory) {
+        init.port = portFactory();
+        transfer.push(init.port);
+      }
+      w.postMessage(init, transfer);
       w.onmessage = (ev: MessageEvent) => this.handleReply(ev.data as FetchReply);
       w.onerror = () => {};
       this.workers.push(w);
       this.idle.push(i);
+    }
+  }
+
+  /** D5/F12: point the pool at the new tile index and scan table after a checkpoint. */
+  updateIndex(tidx: TileIndex): void {
+    this.tidx = tidx;
+    this.failedUntil.clear();
+  }
+
+  updateScans(scanTable: { rtStart: Float64Array; rtEnd: Float64Array }): void {
+    for (const w of this.workers) {
+      w.postMessage({ kind: "scans", rtStart: scanTable.rtStart, rtEnd: scanTable.rtEnd });
     }
   }
 
@@ -75,6 +103,14 @@ export class TileLoader {
       return false;
     }
     return true;
+  }
+
+  /**
+   * Back off from a tile that is fetched fine but cannot be installed (cache
+   * full, F1/R5): failed for `ms` so there is no fetch loop.
+   */
+  markFailed(idx: number, ms = 2000): void {
+    this.failedUntil.set(idx, Date.now() + ms);
   }
 
   get inFlight(): number {
@@ -137,7 +173,7 @@ export class TileLoader {
         offset: rec.offset[item.idx],
         length: rec.length[item.idx],
         rawLength: rec.rawLength[item.idx],
-        source: this.source,
+        source: "portFactory" in this.source ? { port: true } : this.source,
         mzMin: rec.mzMin[item.idx],
         rtMin: rec.rtMin[item.idx],
       };

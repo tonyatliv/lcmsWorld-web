@@ -48,14 +48,17 @@ async function streamed(page: import("@playwright/test").Page) {
 
 test.skip(!existsSync(small), "small fixtures missing");
 
-test("deep zoom on profile file draws exact blocks (no GL errors)", async ({ page }) => {
+test("deep zoom on profile file draws exact blocks (no GL errors)", { tag: "@slow" }, async ({ page }) => {
+  // F3: window-filling canvas (was 70vh) -> deep zoom streams ~3x the tiles;
+  // this VM decodes ~0.7 tiles/s, so settle needs minutes, not ~100 s.
+  test.setTimeout(900_000);
   let glerr = 0;
   page.on("console", (m) => {
     if (m.text().includes("GL_INVALID")) glerr++;
   });
   page.on("pageerror", (e) => console.error(e.message));
   await page.goto("/?url=/fixtures/small.lcms");
-  await expect(page.locator("#app")).toContainText("tiles 273");
+  await expect(page.locator("#ip-file")).toContainText("small.lcms");
   await page.evaluate(() => {
     const s = window.lcmsState;
     s.camera.distance = 1.2; // deep zoom: exact tiles take over
@@ -69,14 +72,15 @@ test("deep zoom on profile file draws exact blocks (no GL errors)", async ({ pag
   expect(px.colored).toBeGreaterThan(0.05);
 });
 
-test("centroid file draws as exact tiles", async ({ page }) => {
+test("centroid file draws as exact tiles", { tag: "@slow" }, async ({ page }) => {
+  test.setTimeout(900_000); // see note above
   test.skip(!existsSync(smallC), "small_c.lcms missing");
   let glerr = 0;
   page.on("console", (m) => {
     if (m.text().includes("GL_INVALID")) glerr++;
   });
   await page.goto("/?url=/fixtures/small_c.lcms");
-  await expect(page.locator("#app")).toContainText("tiles");
+  await expect(page.locator("#ip-file")).toContainText("small_c.lcms");
   await page.evaluate(() => {
     const s = window.lcmsState;
     s.camera.distance = 1.4;
@@ -89,9 +93,10 @@ test("centroid file draws as exact tiles", async ({ page }) => {
   expect((await pixelFractions(page)).nb).toBeGreaterThan(0.05);
 });
 
-test("exact layer changes the picture and can be toggled off (grid parents return)", async ({ page }) => {
+test("exact layer changes the picture and can be toggled off (grid parents return)", { tag: "@slow" }, async ({ page }) => {
+  test.setTimeout(900_000); // see note above
   await page.goto("/?url=/fixtures/small.lcms");
-  await expect(page.locator("#app")).toContainText("tiles 273");
+  await expect(page.locator("#ip-file")).toContainText("small.lcms");
   await page.evaluate(() => {
     const s = window.lcmsState;
     s.camera.distance = 1.2;

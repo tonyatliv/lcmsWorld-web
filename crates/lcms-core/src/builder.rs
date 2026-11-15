@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::consts;
 use crate::format::{
     self, DirEntry, ExactScan, ExactTile, GridTile, Header, Meta, MetaOptions, MetaSource,
-    ScanRecord, SpectrumMode as MetaMode, TileRecord, ENCODING_RAW, ENCODING_ZLIB,
+    ProvisionalInfo, ScanRecord, SpectrumMode as MetaMode, TileRecord, ENCODING_RAW, ENCODING_ZLIB,
     FLAG_BUILD_COMPLETE, TAG_META, TAG_SCAN, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
 };
 use crate::mzml::{MzmlReader, Scan, SpectrumMode};
@@ -53,6 +53,7 @@ impl<R: Read> ScanSource for MzmlReader<R> {
 /// Output side: neither the builder nor the format assumes a filesystem.
 pub trait Sink {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), BuildError>;
+    fn truncate(&mut self, len: u64) -> Result<(), BuildError>;
 }
 
 /// In-memory sink for tests.
@@ -69,6 +70,11 @@ impl Sink for VecSink {
             self.bytes.resize(end, 0);
         }
         self.bytes[start..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn truncate(&mut self, len: u64) -> Result<(), BuildError> {
+        self.bytes.truncate(len as usize);
         Ok(())
     }
 }
@@ -96,6 +102,17 @@ impl Sink for FileSink {
             .map_err(|e| BuildError::Io(e.to_string()))?;
         self.file
             .write_all(data)
+            .map_err(|e| BuildError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn truncate(&mut self, len: u64) -> Result<(), BuildError> {
+        use std::io::Write;
+        self.file
+            .flush()
+            .map_err(|e| BuildError::Io(e.to_string()))?;
+        self.file
+            .set_len(len)
             .map_err(|e| BuildError::Io(e.to_string()))?;
         Ok(())
     }
@@ -200,15 +217,38 @@ struct RootRep {
     rows: Vec<GridRow>,
 }
 
-struct Builder<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
-    source: &'a mut S,
-    sink: &'a mut K,
-    options: &'a BuilderOptions,
-    progress: &'a mut P,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StepStatus {
+    /// More input may be pulled.
+    Working,
+    /// A strip was built during this step (checkpoint point).
+    StripBuilt,
+    /// The input ended; the final partial strip was built.
+    InputEnded,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct CheckpointInfo {
+    pub tail_offset: u64,
+    pub file_length: u64,
+    pub scan_count: u64,
+    pub tile_count: u64,
+}
+
+struct Builder<S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
+    source: S,
+    sink: K,
+    options: BuilderOptions,
+    progress: P,
     payload_pos: u64,
     nodes: Vec<NodeDraft>,
     scans: Vec<ScanRecord>,
     roots: Vec<RootRep>,
+    // current strip (D5: owned so `step` can be incremental)
+    strip: Vec<StripScan>,
+    strip_points: usize,
+    strip_mz_min: f64,
+    strip_mz_max: f64,
     // global stats
     mz_min: f64,
     mz_max: f64,
@@ -216,6 +256,7 @@ struct Builder<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
     last_rt_end: f64,
     intensity_max: f32,
     point_count: u64,
+    written_point_count: u64,
     any_profile: bool,
     any_centroid: bool,
     gap_samples: Vec<f32>,
@@ -225,113 +266,184 @@ struct Builder<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
     scans_seen: usize,
 }
 
-pub fn build<S: ScanSource, K: Sink, P: FnMut(u64, u64)>(
-    source: &mut S,
-    sink: &mut K,
-    options: &BuilderOptions,
-    progress: &mut P,
-) -> Result<BuildSummary, BuildError> {
-    let mut b = Builder {
-        source,
-        sink,
-        options,
-        progress,
-        payload_pos: consts::HEADER_SIZE as u64,
-        nodes: Vec::new(),
-        scans: Vec::new(),
-        roots: Vec::new(),
-        mz_min: f64::MAX,
-        mz_max: f64::MIN,
-        rt_min: 0.0,
-        last_rt_end: 0.0,
-        intensity_max: 0.0f32,
-        point_count: 0,
-        any_profile: false,
-        any_centroid: false,
-        gap_samples: Vec::new(),
-        dropped_points: false,
-        last_scan_rt: None,
-        prev_strip_last_rt: None,
-        scans_seen: 0,
-    };
-    b.run()
+type BoxedProgress = Box<dyn FnMut(u64, u64)>;
+
+/// Resumable, checkpointable build (D5). `build()` is this on rails.
+pub struct BuildSession<S: ScanSource, K: Sink> {
+    b: Builder<S, K, BoxedProgress>,
 }
 
-impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
-    fn run(&mut self) -> Result<BuildSummary, BuildError> {
-        let mut strip: Vec<StripScan> = Vec::new();
-        let mut strip_points: usize = 0;
-        let mut strip_mz_min = f64::MAX;
-        let mut strip_mz_max = f64::MIN;
+impl<S: ScanSource, K: Sink> BuildSession<S, K> {
+    pub fn new(source: S, sink: K, options: BuilderOptions) -> Self {
+        BuildSession {
+            b: Builder::new(source, sink, options, Box::new(|_, _| {})),
+        }
+    }
 
-        loop {
+    pub fn with_progress(
+        source: S,
+        sink: K,
+        options: BuilderOptions,
+        progress: impl FnMut(u64, u64) + 'static,
+    ) -> Self {
+        BuildSession {
+            b: Builder::new(source, sink, options, Box::new(progress)),
+        }
+    }
+
+    /// Pull at most `max_scans` scans, returning early at a strip boundary.
+    pub fn step(&mut self, max_scans: usize) -> Result<StepStatus, BuildError> {
+        self.b.step(max_scans)
+    }
+
+    /// Write a provisional tail and header (D5). Does not change builder state.
+    pub fn checkpoint(&mut self) -> Result<CheckpointInfo, BuildError> {
+        self.b.checkpoint()
+    }
+
+    pub fn finish(mut self) -> Result<BuildSummary, BuildError> {
+        self.b.finish()
+    }
+
+    /// Take the sink back (use instead of `finish` when the sink is needed after).
+    pub fn finish_with_sink(self) -> Result<(BuildSummary, K), BuildError> {
+        let mut b = self.b;
+        let summary = b.finish()?;
+        Ok((summary, b.sink))
+    }
+
+    /// The scan source (borrowed): used by tests that inspect reader warnings.
+    pub fn source(&self) -> &S {
+        &self.b.source
+    }
+
+    pub fn bytes_consumed(&self) -> u64 {
+        self.b.source.bytes_consumed()
+    }
+
+    pub fn scans_done(&self) -> u64 {
+        self.b.scans.len() as u64
+    }
+}
+
+pub fn build<S: ScanSource, K: Sink, P: FnMut(u64, u64)>(
+    source: S,
+    sink: K,
+    options: &BuilderOptions,
+    progress: &mut P,
+) -> Result<(BuildSummary, K), BuildError> {
+    let mut b = Builder::new(source, sink, options.clone(), progress);
+    loop {
+        if let StepStatus::InputEnded = b.step(usize::MAX)? {
+            break;
+        }
+    }
+    let summary = b.finish()?;
+    Ok((summary, b.sink))
+}
+
+impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
+    fn new(source: S, sink: K, options: BuilderOptions, progress: P) -> Self {
+        Builder {
+            source,
+            sink,
+            options,
+            progress,
+            payload_pos: consts::HEADER_SIZE as u64,
+            nodes: Vec::new(),
+            scans: Vec::new(),
+            roots: Vec::new(),
+            strip: Vec::new(),
+            strip_points: 0,
+            strip_mz_min: f64::MAX,
+            strip_mz_max: f64::MIN,
+            mz_min: f64::MAX,
+            mz_max: f64::MIN,
+            rt_min: 0.0,
+            last_rt_end: 0.0,
+            intensity_max: 0.0f32,
+            point_count: 0,
+            written_point_count: 0,
+            any_profile: false,
+            any_centroid: false,
+            gap_samples: Vec::new(),
+            dropped_points: false,
+            last_scan_rt: None,
+            prev_strip_last_rt: None,
+            scans_seen: 0,
+        }
+    }
+
+    /// Pull at most `max_scans` scans. Returns early when a strip has been built
+    /// or the input has ended (the final partial strip is built before
+    /// InputEnded) (D5).
+    fn step(&mut self, max_scans: usize) -> Result<StepStatus, BuildError> {
+        for _ in 0..max_scans {
             let next = self
                 .source
                 .next_scan()
                 .map_err(|e| BuildError::Source(e.0.to_string()))?;
-            let finished = next.is_none();
-            if let Some(scan) = &next {
-                if let Some(l) = self.last_scan_rt {
-                    if scan.rt_seconds <= l {
-                        return Err(BuildError::NotSequential {
-                            spectrum_index: scan.spectrum_index,
-                            rt: scan.rt_seconds,
-                        });
+            let scan = match next {
+                None => {
+                    if !self.strip.is_empty() {
+                        self.build_strip(None)?;
                     }
+                    return Ok(StepStatus::InputEnded);
                 }
-                if self.last_scan_rt.is_none() {
-                    self.rt_min = scan.rt_seconds;
+                Some(scan) => scan,
+            };
+            if let Some(l) = self.last_scan_rt {
+                if scan.rt_seconds <= l {
+                    return Err(BuildError::NotSequential {
+                        spectrum_index: scan.spectrum_index,
+                        rt: scan.rt_seconds,
+                    });
                 }
-                self.last_scan_rt = Some(scan.rt_seconds);
-                self.scans_seen += 1;
-                if scan.mode == SpectrumMode::Profile {
-                    self.any_profile = true;
-                }
-                if scan.mode == SpectrumMode::Centroid {
-                    self.any_centroid = true;
-                }
-                self.collect_gap_samples(scan);
+            }
+            if self.last_scan_rt.is_none() {
+                self.rt_min = scan.rt_seconds;
+            }
+            self.last_scan_rt = Some(scan.rt_seconds);
+            self.scans_seen += 1;
+            if scan.mode == SpectrumMode::Profile {
+                self.any_profile = true;
+            }
+            if scan.mode == SpectrumMode::Centroid {
+                self.any_centroid = true;
+            }
+            self.collect_gap_samples(&scan);
 
-                let n = self.filter_and_count(scan);
-                let would_exceed = !strip.is_empty()
-                    && (strip_points + n > self.options.strip_max_points
-                        || strip.len() + 1 > self.options.strip_max_scans);
-                if would_exceed {
-                    // finish the current strip; `scan` supplies its last rt_end
-                    self.build_strip(
-                        &mut strip,
-                        Some(scan.rt_seconds),
-                        strip_mz_min,
-                        strip_mz_max,
-                    )?;
-                    strip.clear();
-                    strip_points = 0;
-                    strip_mz_min = f64::MAX;
-                    strip_mz_max = f64::MIN;
-                }
-                let ss = self.take_strip_scan(scan);
+            let n = self.filter_and_count(&scan);
+            let would_exceed = !self.strip.is_empty()
+                && (self.strip_points + n > self.options.strip_max_points
+                    || self.strip.len() + 1 > self.options.strip_max_scans);
+            if would_exceed {
+                // finish the current strip; `scan` supplies its last rt_end
+                self.build_strip(Some(scan.rt_seconds))?;
+                let ss = self.take_strip_scan(&scan);
                 if !ss.mz.is_empty() {
-                    let lo = ss.mz[0];
-                    let hi = ss.mz[ss.mz.len() - 1];
-                    strip_mz_min = strip_mz_min.min(lo);
-                    strip_mz_max = strip_mz_max.max(hi);
-                    strip_points += ss.mz.len();
+                    self.strip_mz_min = self.strip_mz_min.min(ss.mz[0]);
+                    self.strip_mz_max = self.strip_mz_max.max(ss.mz[ss.mz.len() - 1]);
+                    self.strip_points += ss.mz.len();
                 }
-                strip.push(ss);
+                self.strip.push(ss);
+                return Ok(StepStatus::StripBuilt);
             }
-            if finished {
-                break;
+            let ss = self.take_strip_scan(&scan);
+            if !ss.mz.is_empty() {
+                let lo = ss.mz[0];
+                let hi = ss.mz[ss.mz.len() - 1];
+                self.strip_mz_min = self.strip_mz_min.min(lo);
+                self.strip_mz_max = self.strip_mz_max.max(hi);
+                self.strip_points += ss.mz.len();
             }
+            self.strip.push(ss);
         }
-        if !strip.is_empty() {
-            self.build_strip(&mut strip, None, strip_mz_min, strip_mz_max)?;
-        }
-        if self.scans.is_empty() || self.point_count == 0 {
-            return Err(BuildError::NoMs1Data);
-        }
-        self.finish()
+        Ok(StepStatus::Working)
     }
+}
 
+impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     fn filter_and_count(&mut self, scan: &Scan) -> usize {
         match self.options.min_intensity {
             None => scan.mz.len(),
@@ -386,16 +498,13 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
         }
     }
 
-    fn build_strip(
-        &mut self,
-        strip: &mut [StripScan],
-        next_rt: Option<f64>,
-        strip_mz_min: f64,
-        strip_mz_max: f64,
-    ) -> Result<(), BuildError> {
+    fn build_strip(&mut self, next_rt: Option<f64>) -> Result<(), BuildError> {
+        let mut strip = std::mem::take(&mut self.strip);
         if strip.is_empty() {
+            self.strip = strip;
             return Ok(());
         }
+        let (strip_mz_min, strip_mz_max) = (self.strip_mz_min, self.strip_mz_max);
         // rt_end: every scan ends where the next begins (B4).
         for i in 0..strip.len() - 1 {
             strip[i].rt_end = strip[i + 1].rt;
@@ -405,18 +514,20 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
         } else {
             self.prev_strip_last_rt
         };
-        let last = &mut strip[strip.len() - 1];
-        last.rt_end = match next_rt {
+        let li = strip.len() - 1;
+        let last_rt = strip[li].rt;
+        strip[li].rt_end = match next_rt {
             Some(rt) => rt,
             None => match prev_rt {
-                Some(p) if last.rt > p => last.rt + (last.rt - p),
-                _ => last.rt + 1.0,
+                Some(p) if last_rt > p => last_rt + (last_rt - p),
+                _ => last_rt + 1.0,
             },
         };
-        self.last_rt_end = last.rt_end;
-        self.prev_strip_last_rt = Some(last.rt);
+        self.last_rt_end = strip[li].rt_end;
+        self.prev_strip_last_rt = Some(last_rt);
 
         // SCAN table (B4): one record per MS1 scan, in file order.
+        self.written_point_count += strip.iter().map(|s| s.mz.len() as u64).sum::<u64>();
         for s in strip.iter() {
             let tic: f64 = s.intensity.iter().map(|&i| i as f64).sum();
             self.scans.push(ScanRecord {
@@ -435,7 +546,7 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
         let hi = root_hi(strip_mz_min, strip_mz_max);
         let base = (self.scans.len() - strip.len()) as u32;
         if let Some(id) = self.build_node(
-            strip,
+            &strip,
             NodeRange {
                 s0: 0,
                 s1: strip.len(),
@@ -445,7 +556,7 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
             0,
             base,
         )? {
-            let rows = self.grid_rows(strip, id);
+            let rows = self.grid_rows(&strip, id);
             let n = &self.nodes[id];
             self.roots.push(RootRep {
                 mz_min: n.mz_min,
@@ -458,7 +569,14 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
                 rows,
             });
         }
-        Ok(())
+        {
+            strip.clear();
+            self.strip = strip;
+            self.strip_points = 0;
+            self.strip_mz_min = f64::MAX;
+            self.strip_mz_max = f64::MIN;
+            Ok(())
+        }
     }
 
     /// Node recursion (B5 step 3). `base` is the scan-table index of strip scan 0.
@@ -784,13 +902,18 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
         Ok(())
     }
 
-    /// Write the tail (META, TIDX, SCAN, Directory) and rewrite the header (B5 step 6).
-    fn finish(&mut self) -> Result<BuildSummary, BuildError> {
-        self.merge_roots()?;
-
-        // assign BFS order and levels from the final roots
+    /// Write the tail (META, TIDX, SCAN, Directory) and rewrite the header
+    /// (B5 step 6, D5). `roots` are the current root node ids; levels are
+    /// computed into a local vector so a checkpoint must not mutate the
+    /// builder. Returns (tail_offset, file_length, tile_count).
+    fn write_tail(
+        &mut self,
+        roots: &[usize],
+        complete: bool,
+    ) -> Result<(u64, u64, u64), BuildError> {
+        // BFS order and levels (local; the checkpoint must not change the builder)
         let mut order: Vec<usize> = Vec::with_capacity(self.nodes.len());
-        let mut queue: VecDeque<(usize, u16)> = self.roots.iter().map(|r| (r.node, 0u16)).collect();
+        let mut queue: VecDeque<(usize, u16)> = roots.iter().map(|&r| (r, 0u16)).collect();
         while let Some((id, level)) = queue.pop_front() {
             self.nodes[id].level = level;
             order.push(id);
@@ -800,41 +923,34 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
         }
         debug_assert_eq!(order.len(), self.nodes.len());
         let pos_of: Vec<u32> = {
-            let mut v = vec![u32::MAX; self.nodes.len()];
+            let mut p = vec![u32::MAX; self.nodes.len()];
             for (i, id) in order.iter().enumerate() {
-                v[*id] = i as u32;
+                p[*id] = i as u32;
             }
-            v
+            p
         };
-
         let mut records: Vec<TileRecord> = Vec::with_capacity(self.nodes.len());
-        let mut grid_tiles = 0u64;
-        let mut exact_tiles = 0u64;
         let mut max_level = 0u16;
         for &id in &order {
             let n = &self.nodes[id];
             let first_child = if n.children.is_empty() {
                 format::NO_CHILD
             } else {
-                // children are contiguous in BFS order
                 let f = pos_of[n.children[0]];
                 for (a, b) in n.children.iter().zip(n.children.iter().skip(1)) {
                     debug_assert_eq!(pos_of[*b], pos_of[*a] + 1, "children not contiguous");
                 }
                 f
             };
-            match n.kind {
-                TILE_KIND_GRID => grid_tiles += 1,
-                _ => exact_tiles += 1,
-            }
-            max_level = max_level.max(n.level);
+            let level = n.level;
+            max_level = max_level.max(level);
             records.push(TileRecord {
                 offset: n.offset,
                 length: n.length,
                 raw_length: n.raw_length,
                 kind: n.kind,
                 encoding: 1,
-                level: n.level,
+                level,
                 first_child,
                 child_count: n.children.len() as u16,
                 grid_w: n.grid_w,
@@ -874,16 +990,29 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
             rt_max: self.last_rt_end,
             intensity_max: self.intensity_max,
             scan_count: self.scans.len() as u64,
-            point_count: self.point_count,
+            // D5: a provisional tail only counts scans/tiles that are on disk
+            point_count: if complete {
+                self.point_count
+            } else {
+                self.written_point_count
+            },
             grid_w: self.options.grid_w as u32,
             grid_h: self.options.grid_h as u32,
             leaf_max_points: self.options.leaf_max_points as u32,
             gap_mz,
+            provisional: if complete {
+                None
+            } else {
+                Some(ProvisionalInfo {
+                    bytes_consumed: self.source.bytes_consumed(),
+                    source_size_bytes: self.options.source_size_bytes,
+                })
+            },
         };
 
         // tail sections
         let meta_bytes = meta.encode()?;
-        let tidx_raw = format::encode_tidx(self.roots.len() as u32, &records);
+        let tidx_raw = format::encode_tidx(roots.len() as u32, &records);
         let tidx_z = format::compress(&tidx_raw);
         let scan_raw = format::encode_scans(&self.scans);
         let scan_z = format::compress(&scan_raw);
@@ -931,19 +1060,53 @@ impl<'a, S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<'a, S, K, P> {
             directory_length: dir_bytes.len() as u32,
             section_count: dir.len() as u32,
             file_length,
-            flags: FLAG_BUILD_COMPLETE,
+            flags: if complete { FLAG_BUILD_COMPLETE } else { 0 },
             tail_offset,
         };
         self.sink.write_at(0, &header.encode())?;
 
+        Ok((tail_offset, file_length, records.len() as u64))
+    }
+
+    /// D5: write a provisional tail and header at the current end of the payload.
+    /// The next strip's payloads overwrite this provisional tail (D5), so tile
+    /// payload offsets never move and the final file stays byte-identical to an
+    /// uncheckpointed build. `tail_offset`/`file_length` in the header always
+    /// describe the newest tail a reader should use.
+    fn checkpoint(&mut self) -> Result<CheckpointInfo, BuildError> {
+        let root_ids: Vec<usize> = self.roots.iter().map(|r| r.node).collect();
+        let (tail_offset, file_length, tile_count) = self.write_tail(&root_ids, false)?;
+        Ok(CheckpointInfo {
+            tail_offset,
+            file_length,
+            scan_count: self.scans.len() as u64,
+            tile_count,
+        })
+    }
+
+    fn finish(&mut self) -> Result<BuildSummary, BuildError> {
+        if self.scans.is_empty() || self.point_count == 0 {
+            return Err(BuildError::NoMs1Data);
+        }
+        self.merge_roots()?;
+        let root_ids: Vec<usize> = self.roots.iter().map(|r| r.node).collect();
+        let grid_tiles = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind == TILE_KIND_GRID)
+            .count() as u64;
+        let exact_tiles = self.nodes.len() as u64 - grid_tiles;
+        let (_tail_offset, file_length, tile_count) = self.write_tail(&root_ids, true)?;
+        self.sink.truncate(file_length)?;
+
         Ok(BuildSummary {
             scan_count: self.scans.len() as u64,
             point_count: self.point_count,
-            tile_count: records.len() as u64,
+            tile_count,
             root_count: self.roots.len() as u64,
             grid_tiles,
             exact_tiles,
-            max_level,
+            max_level: self.nodes.iter().map(|n| n.level).max().unwrap_or(0),
             file_length,
             faithful: !self.dropped_points,
         })
@@ -983,9 +1146,9 @@ mod tests {
         synth::write_mzml(&mzml, &mut buf, write_opts).unwrap();
         options.source_name = "test.mzml".to_string();
         options.source_size_bytes = buf.len() as u64;
-        let mut reader = MzmlReader::new(&buf[..]).unwrap();
-        let mut sink = VecSink::default();
-        let summary = build(&mut reader, &mut sink, &options, &mut |_b, _s| {}).unwrap();
+        let reader = MzmlReader::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
+        let (summary, sink) = build(reader, sink, &options, &mut |_b, _s| {}).unwrap();
         (sink.bytes, summary)
     }
 
@@ -1322,9 +1485,9 @@ mod tests {
         let mzml = synth::generate(&params);
         let mut buf = Vec::new();
         synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
-        let mut reader = MzmlReader::new(&buf[..]).unwrap();
-        let mut sink = VecSink::default();
-        let err = build(&mut reader, &mut sink, &opts, &mut |_b, _s| {}).unwrap_err();
+        let reader = MzmlReader::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
+        let err = build(reader, sink, &opts, &mut |_b, _s| {}).unwrap_err();
         assert!(matches!(err, BuildError::NoMs1Data), "{err}");
     }
 
@@ -1334,19 +1497,263 @@ mod tests {
         mzml.iter_mut().for_each(|s| s.rt_seconds = 0.0);
         let mut buf = Vec::new();
         synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
-        let mut reader = MzmlReader::new(&buf[..]).unwrap();
-        let mut sink = VecSink::default();
-        let err = build(
-            &mut reader,
-            &mut sink,
-            &BuilderOptions::default(),
-            &mut |_b, _s| {},
-        )
-        .unwrap_err();
+        let reader = MzmlReader::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
+        let err = build(reader, sink, &BuilderOptions::default(), &mut |_b, _s| {}).unwrap_err();
         assert!(
             matches!(err, BuildError::NotSequential { spectrum_index, .. } if spectrum_index >= 1),
             "{err}"
         );
+    }
+
+    // ---- F11 / D5: checkpointed builds -----------------------------------
+
+    fn synth_buf(params: &SynthParams) -> Vec<u8> {
+        let mzml = synth::generate(params);
+        let mut buf = Vec::new();
+        synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
+        buf
+    }
+
+    fn opts_with_strips(buf_len: usize, strip_max_scans: usize) -> BuilderOptions {
+        BuilderOptions {
+            source_name: "test.mzml".into(),
+            source_size_bytes: buf_len as u64,
+            strip_max_scans,
+            ..Default::default()
+        }
+    }
+
+    fn checkpoint_tiles(
+        bytes: &[u8],
+    ) -> (
+        crate::reader::LcmsFile<crate::reader::MemSource>,
+        Vec<(u64, u32, u32)>,
+    ) {
+        let f =
+            crate::reader::LcmsFile::open_with(crate::reader::MemSource::new(bytes.to_vec()), true)
+                .unwrap();
+        let set = f
+            .tiles
+            .iter()
+            .map(|t| (t.offset, t.length, t.raw_length))
+            .collect();
+        (f, set)
+    }
+
+    #[test]
+    fn checkpoint_tail_is_readable_while_the_build_is_incomplete() {
+        let buf = synth_buf(&synth::presets::small());
+        let opts = opts_with_strips(buf.len(), 10);
+        let mut session = BuildSession::new(
+            MzmlReader::new(&buf[..]).unwrap(),
+            VecSink::default(),
+            opts.clone(),
+        );
+        let st = session.step(usize::MAX).unwrap();
+        assert_eq!(st, StepStatus::StripBuilt);
+        let ck = session.checkpoint().unwrap();
+        assert!(ck.tail_offset > consts::HEADER_SIZE as u64);
+        assert_eq!(ck.file_length, session.b.sink.bytes.len() as u64);
+        assert!(ck.tile_count > 0 && ck.scan_count > 0);
+
+        let snap0 = session.b.sink.bytes.clone();
+        let (mut f, _) = checkpoint_tiles(&snap0);
+        assert_eq!(f.header.flags & FLAG_BUILD_COMPLETE, 0);
+        assert_eq!(f.header.file_length, snap0.len() as u64);
+
+        // structure: children contiguous/in range, counts agree with META
+        let probs = crate::verify::verify_structure(&mut f);
+        assert!(probs.is_empty(), "{probs:?}");
+        assert_eq!(f.scans.len() as u64, ck.scan_count);
+
+        // every tile payload in the provisional index inflates and decodes
+        for i in 0..f.tiles.len() {
+            let t = f.read_tile(i).unwrap();
+            match t {
+                crate::reader::Tile::Grid { tile, .. } => assert!(tile.w > 0 && tile.h > 0),
+                crate::reader::Tile::Exact { tile, .. } => assert!(!tile.scans.is_empty()),
+            }
+        }
+
+        // D5: the provisional META key records how far the build has read
+        let p = f.meta.provisional.expect("provisional META key");
+        assert_eq!(p.bytes_consumed, session.bytes_consumed());
+        assert_eq!(p.source_size_bytes, opts.source_size_bytes);
+        assert!(f.provisional.is_some());
+
+        // the strict open still rejects a checkpoint file (S5 behaviour)
+        assert!(
+            crate::reader::LcmsFile::open(crate::reader::MemSource::new(snap0.clone())).is_err()
+        );
+
+        // checkpoint twice in a row: byte-identical writes
+        let before = session.b.sink.bytes[..ck.file_length as usize].to_vec();
+        let ck2 = session.checkpoint().unwrap();
+        let after = &session.b.sink.bytes[..ck2.file_length as usize];
+        assert_eq!(
+            before, after,
+            "a second checkpoint without a strip rewrote bytes"
+        );
+        assert_eq!(ck2.tail_offset, ck.tail_offset);
+        assert_eq!(ck2.file_length, ck.file_length);
+
+        // keep building: the snapshot taken at a checkpoint stays openable
+        session.step(usize::MAX).unwrap();
+        let (mut f0, _) = checkpoint_tiles(&snap0);
+        assert!(crate::verify::verify_structure(&mut f0).is_empty());
+        let scan_points: u64 = f0.scans.iter().map(|s| u64::from(s.n_points)).sum();
+        assert_eq!(f0.meta.point_count, scan_points);
+
+        // the next checkpoint overwrites the provisional tail (D5): tile offsets
+        // and payload lengths keep the same contents (except index/first_child/level)
+        let ck3 = session.checkpoint().unwrap();
+        assert!(ck3.tail_offset > ck.tail_offset);
+        let snap3 = session.b.sink.bytes.clone();
+        let (_f3, t3) = checkpoint_tiles(&snap3);
+        let mut old_tiles = f0.tiles.clone();
+        for (i, rec) in old_tiles.iter_mut().enumerate() {
+            rec.first_child = 0;
+            rec.level = 0;
+            // match by payload identity, since BFS index changes between checkpoints
+            let matching: Vec<_> = t3
+                .iter()
+                .filter(|(_, l, rl)| {
+                    let _ = i;
+                    *l == rec.length && *rl == rec.raw_length
+                })
+                .collect();
+            assert!(
+                matching.iter().any(|(o, _, _)| *o == rec.offset),
+                "tile {i} payload {}..{} missing at the next checkpoint",
+                rec.offset,
+                rec.offset + u64::from(rec.length)
+            );
+        }
+    }
+
+    #[test]
+    fn checkpointed_builds_are_byte_identical_for_every_preset() {
+        let presets = [
+            synth::presets::tiny(),
+            synth::presets::small(),
+            synth::presets::big(3),
+        ];
+        for params in &presets {
+            let buf = synth_buf(params);
+            let opts = opts_with_strips(buf.len(), 7);
+
+            let (plain_summary, plain_sink) = build(
+                MzmlReader::new(&buf[..]).unwrap(),
+                VecSink::default(),
+                &opts,
+                &mut |_b, _s| {},
+            )
+            .unwrap();
+
+            let mut session = BuildSession::new(
+                MzmlReader::new(&buf[..]).unwrap(),
+                VecSink::default(),
+                opts.clone(),
+            );
+            let mut prev_tiles: Option<Vec<TileRecord>> = None;
+            loop {
+                let st = session.step(7).unwrap();
+                match st {
+                    StepStatus::InputEnded => break,
+                    StepStatus::Working => continue,
+                    StepStatus::StripBuilt => {}
+                }
+                let ck = session.checkpoint().unwrap();
+                let (mut f, _) = checkpoint_tiles(&session.b.sink.bytes);
+                assert_eq!(f.header.flags & FLAG_BUILD_COMPLETE, 0);
+                assert!(crate::verify::verify_structure(&mut f).is_empty());
+                assert_eq!(f.scans.len() as u64, ck.scan_count);
+                let mut recs = f.tiles.clone();
+                for i in 0..f.tiles.len() {
+                    f.read_tile(i).unwrap();
+                }
+                if let Some(prev) = &prev_tiles {
+                    // payload identity (offset, length, raw_length) is stable
+                    let stable: Vec<(u64, u32, u32)> = recs
+                        .iter()
+                        .map(|r| (r.offset, r.length, r.raw_length))
+                        .collect();
+                    for p in prev {
+                        assert!(
+                            stable.contains(&(p.offset, p.length, p.raw_length)),
+                            "preset n_scans={}: tile payload {} moved between checkpoints",
+                            params.n_scans,
+                            p.offset
+                        );
+                    }
+                    // record contents identical except index/first_child/level
+                    for p in prev {
+                        let mut q = *p;
+                        q.first_child = 0;
+                        q.level = 0;
+                        let mut q_found = None;
+                        for r in &mut recs {
+                            let mut c = *r;
+                            c.first_child = 0;
+                            c.level = 0;
+                            if c.offset == q.offset {
+                                q_found = Some(c);
+                                break;
+                            }
+                        }
+                        let q_found = q_found.expect("checkpoint tile record disappeared entirely");
+                        assert_eq!(
+                            format!("{q_found:?}"),
+                            format!("{q:?}"),
+                            "preset: checkpoint tile record contents changed"
+                        );
+                    }
+                }
+                prev_tiles = Some(recs);
+            }
+            let (ck_summary, ck_sink) = session.finish_with_sink().unwrap();
+            assert_eq!(
+                plain_sink.bytes, ck_sink.bytes,
+                "checkpoints changed the final file"
+            );
+            assert_eq!(plain_summary.scan_count, ck_summary.scan_count);
+            assert_eq!(plain_summary.point_count, ck_summary.point_count);
+            assert_eq!(plain_summary.tile_count, ck_summary.tile_count);
+            assert_eq!(plain_summary.file_length, ck_summary.file_length);
+        }
+    }
+
+    #[test]
+    fn final_file_is_byte_identical_with_and_without_checkpoints() {
+        let buf = synth_buf(&synth::presets::small());
+        let opts = opts_with_strips(buf.len(), 10);
+
+        let (plain_summary, plain_sink) = build(
+            MzmlReader::new(&buf[..]).unwrap(),
+            VecSink::default(),
+            &opts,
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+
+        let mut session =
+            BuildSession::new(MzmlReader::new(&buf[..]).unwrap(), VecSink::default(), opts);
+        loop {
+            let st = session.step(usize::MAX).unwrap();
+            if st == StepStatus::InputEnded {
+                break;
+            }
+            session.checkpoint().unwrap();
+        }
+        let (ck_summary, ck_sink) = session.finish_with_sink().unwrap();
+        assert_eq!(
+            plain_sink.bytes, ck_sink.bytes,
+            "checkpoints changed the file"
+        );
+        assert_eq!(plain_summary.scan_count, ck_summary.scan_count);
+        assert_eq!(plain_summary.tile_count, ck_summary.tile_count);
+        assert_eq!(plain_summary.file_length, ck_summary.file_length);
     }
 
     #[test]
@@ -1384,17 +1791,14 @@ mod tests {
         let mzml = synth::generate(&params);
         let mut buf = Vec::new();
         synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
-        let mut reader = MzmlReader::new(&buf[..]).unwrap();
-        let mut sink = VecSink::default();
+        let reader = MzmlReader::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
         let opts = BuilderOptions {
             strip_max_scans: 10,
             ..Default::default()
         };
         let mut calls: Vec<(u64, u64)> = Vec::new();
-        build(&mut reader, &mut sink, &opts, &mut |b, s| {
-            calls.push((b, s))
-        })
-        .unwrap();
+        build(reader, sink, &opts, &mut |b, s| calls.push((b, s))).unwrap();
         // 300 scans in strips of <= 10 scans -> >= 30 strips, scans_done non-decreasing
         assert!(calls.len() >= 30, "strips {}", calls.len());
         for w in calls.windows(2) {

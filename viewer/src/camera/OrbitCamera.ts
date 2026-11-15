@@ -8,7 +8,7 @@ import { mat4, vec3 } from "gl-matrix";
 
 export const MIN_ELEVATION = (2 * Math.PI) / 180;
 export const MAX_ELEVATION = (89 * Math.PI) / 180;
-export const MIN_DISTANCE = 0.2;
+export const MIN_DISTANCE = 0.001; // deep enough to frame single data points (C++ parity)
 export const MAX_DISTANCE = 100;
 
 export class OrbitCamera {
