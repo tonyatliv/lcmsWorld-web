@@ -203,6 +203,7 @@ fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOption
         grid_h: opts.grid_h.unwrap_or(defaults.grid_h),
         root_fanout: opts.root_fanout.unwrap_or(defaults.root_fanout),
         root_max: opts.root_max.unwrap_or(defaults.root_max),
+        strip_mz_slices: defaults.strip_mz_slices,
     })
 }
 

@@ -2,10 +2,40 @@ import type { TileIndex } from "../format/tidx.ts";
 import type { WorldTransform } from "../coords.ts";
 
 /**
- * Per-frame LOD selection (B7 visit algorithm), pure functions.
- * World boxes use camera-relative coords (B7), max height uses the height
- * ceiling t(clampN) * HEIGHT * sy so the frustum box covers any gain.
+ * Per-frame level-of-detail selection (PLAN_FIX2 E1; size measure revised by PLAN_FIX4 H2). Pure functions, no module state.
+ *
+ * - Size measure: on-screen size of one grid cell of the tile along its coarser axis.
+ * - Best first: the blockiest tiles (largest on-screen cells) are decided first.
+ * - Per-child fallback: a child that is not loaded is requested, and its area is drawn
+ *   from the nearest loaded ancestor, clipped to the child's box. Loaded children are
+ *   drawn straight away. There is no "all children must be loaded" rule.
+ * - Budget: the selector never asks for more than 70 % of the cache budgets.
  */
+
+export interface Wanted {
+  idx: number;
+  priority: number;
+}
+
+/** World rectangle on the ground: x0, x1 (m/z axis), z0, z1 (time axis). */
+export type Clip = [number, number, number, number];
+
+export interface DrawItem {
+  idx: number;
+  clip: Clip | null; // null = draw the whole tile
+}
+
+export interface Selection {
+  draw: DrawItem[];
+  want: Wanted[];
+  refined: Set<number>; // tiles replaced by their children this frame (pass back next frame)
+  used: number[]; // every loaded tile this frame's picture depends on (never evict these)
+}
+
+export interface SelectBudgets {
+  gridLayers: number; // cache limit: number of grid tiles
+  exactBytes: number; // cache limit: bytes of exact-tile vertex data
+}
 
 export interface SelectInput {
   tidx: TileIndex;
@@ -14,22 +44,20 @@ export interface SelectInput {
   vp: Float32Array | ArrayLike<number>; // column-major 4x4
   viewW: number;
   viewH: number;
-  detail: number; // [1,10], C++ Settings::detail
-  maxHeight: number; // world y ceiling for tiles
+  detail: number; // [1,10]
+  maxHeight: number; // world y ceiling for tile boxes
   isResident: (idx: number) => boolean;
+  prevRefined: Set<number>;
+  budgets: SelectBudgets;
 }
 
-export interface Wanted {
-  idx: number;
-  priority: number;
-}
+export const CELL_PX_AT_DETAIL_1 = 15; // refine when a cell is larger than this / detail (3 px at detail 5)
+export const HYSTERESIS = 0.8;
+export const BUDGET_FRACTION = 0.7;
+export const EXACT_BYTES_PER_POINT = 16;
+const TILE_KIND_GRID = 0;
 
-export interface Selection {
-  draw: number[];
-  want: Wanted[];
-}
-
-/** Six frustum planes (a·p >= 0 inside) from a column-major VP matrix. */
+/** Six frustum planes (dot(plane, point) >= 0 inside) from a column-major VP matrix. */
 export function frustumPlanes(vp: ArrayLike<number>): number[][] {
   const m = vp;
   const row = (r: number) => [m[r], m[4 + r], m[8 + r], m[12 + r]];
@@ -57,7 +85,6 @@ export function boxOutsideFrustum(
 ): boolean {
   for (const raw of planes) {
     const p = norm(raw);
-    // positive vertex: the corner furthest along the plane normal
     const px = p[0] >= 0 ? x1 : x0;
     const py = p[1] >= 0 ? y1 : y0;
     const pz = p[2] >= 0 ? z1 : z0;
@@ -78,8 +105,11 @@ export function tileBox(
   return [s(tidx.mzMin[idx]), s(tidx.mzMax[idx]), 0, maxHeight, r(tidx.rtMin[idx]), r(tidx.rtMax[idx])];
 }
 
-/** On-screen size (px) of the tile's ground rectangle; Infinity if any corner is behind. */
-export function groundPx(
+/**
+ * On-screen length (CSS px) of the tile's two mid-lines: [along m/z, along time].
+ * Infinity when an end point is behind the camera.
+ */
+export function tileScreenSize(
   tidx: TileIndex,
   idx: number,
   t: WorldTransform,
@@ -87,78 +117,168 @@ export function groundPx(
   vp: ArrayLike<number>,
   viewW: number,
   viewH: number,
-): number {
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  const mx = tidx.mzMin[idx];
-  const Mx = tidx.mzMax[idx];
-  const mr = tidx.rtMin[idx];
-  const Mr = tidx.rtMax[idx];
-  for (const [dMz, dRt] of [
-    [mx, mr],
-    [Mx, mr],
-    [Mx, Mr],
-    [mx, Mr],
-  ] as [number, number][]) {
-    const x = (dMz - target.mz) * t.kx * t.sx;
-    const z = (dRt - target.rt) * t.kz * t.sz;
-    const clipX = vp[0] * x + vp[4] * 0 + vp[8] * z + vp[12];
-    const clipY = vp[1] * x + vp[5] * 0 + vp[9] * z + vp[13];
-    const w = vp[3] * x + vp[7] * 0 + vp[11] * z + vp[15];
-    if (w <= 0) return Infinity; // corner behind the camera: treat as very large
-    minX = Math.min(minX, clipX / w);
-    maxX = Math.max(maxX, clipX / w);
-    minY = Math.min(minY, clipY / w);
-    maxY = Math.max(maxY, clipY / w);
-  }
-  return Math.max(((maxX - minX) * viewW) / 2, ((maxY - minY) * viewH) / 2);
+): [number, number] {
+  const project = (mz: number, rt: number): [number, number] | null => {
+    const x = (mz - target.mz) * t.kx * t.sx;
+    const z = (rt - target.rt) * t.kz * t.sz;
+    const w = vp[3] * x + vp[11] * z + vp[15];
+    if (w <= 0) return null;
+    return [(((vp[0] * x + vp[8] * z + vp[12]) / w) * viewW) / 2, (((vp[1] * x + vp[9] * z + vp[13]) / w) * viewH) / 2];
+  };
+  const mzMid = (tidx.mzMin[idx] + tidx.mzMax[idx]) / 2;
+  const rtMid = (tidx.rtMin[idx] + tidx.rtMax[idx]) / 2;
+  const a = project(tidx.mzMin[idx], rtMid);
+  const b = project(tidx.mzMax[idx], rtMid);
+  const c = project(mzMid, tidx.rtMin[idx]);
+  const d = project(mzMid, tidx.rtMax[idx]);
+  if (!a || !b || !c || !d) return [Infinity, Infinity];
+  return [Math.hypot(b[0] - a[0], b[1] - a[1]), Math.hypot(d[0] - c[0], d[1] - c[1])];
 }
 
-/** B7 visit(): depth-first, draw coarse until all children are resident. */
-export function select(input: SelectInput): Selection {
-  const { tidx, transform, target, vp, viewW, viewH, detail, maxHeight, isResident } = input;
-  const planes = frustumPlanes(vp).map(norm);
-  const draw: number[] = [];
-  const want: Wanted[] = [];
-  const stack: number[] = [];
-  for (let i = tidx.rootCount - 1; i >= 0; i--) stack.push(i);
-  while (stack.length > 0) {
-    const idx = stack.pop()!;
-    const [x0, x1, y0, y1, z0, z1] = tileBox(tidx, idx, transform, target, maxHeight);
-    if (boxOutsideFrustum(planes, x0, x1, y0, y1, z0, z1)) continue;
-    const childCount = tidx.childCount[idx];
-    if (childCount > 0) {
-      const px = groundPx(tidx, idx, transform, target, vp, viewW, viewH);
-      if (px > 1500 / detail) {
-        const start = tidx.firstChild[idx];
-        let allResident = true;
-        let missingPx = 0;
-        for (let c = start; c < start + childCount; c++) {
-          if (!isResident(c)) {
-            allResident = false;
-            // children inherit the parent's screen size as a lower bound
-            missingPx = px;
-          }
-        }
-        if (!allResident) {
-          if (!isResident(idx)) {
-            want.push({ idx, priority: px });
-            continue;
-          }
-          for (let c = start; c < start + childCount; c++) {
-            if (!isResident(c)) want.push({ idx: c, priority: missingPx });
-          }
-          draw.push(idx);
-          continue;
-        }
-        for (let c = start + childCount - 1; c >= start; c--) stack.push(c);
-        continue;
+/**
+ * On-screen size (px) of one grid cell of a grid tile, along its coarser axis:
+ * the larger of (width / columns) and (height / rows).
+ */
+export function cellPx(tidx: TileIndex, idx: number, size: [number, number]): number {
+  // exact tiles have no grid: rate them as if they had the standard 128 x 64 one
+  const w = tidx.gridW[idx] > 0 ? tidx.gridW[idx] : 128;
+  const h = tidx.gridH[idx] > 0 ? tidx.gridH[idx] : 64;
+  return Math.max(size[0] / w, size[1] / h);
+}
+
+/** Cache cost of holding one tile. */
+export function tileCost(tidx: TileIndex, idx: number): { grid: number; exact: number } {
+  if (tidx.kind[idx] === TILE_KIND_GRID) return { grid: 1, exact: 0 };
+  return { grid: 0, exact: (tidx.nPoints[idx] + 2) * EXACT_BYTES_PER_POINT };
+}
+
+interface Node {
+  idx: number;
+  fallback: number; // nearest loaded ancestor, or -1
+  priority: number; // on-screen cell size, px (see cellPx)
+  size: [number, number];
+}
+
+/** Binary max-heap on priority. */
+class Heap {
+  private a: Node[] = [];
+  get length(): number {
+    return this.a.length;
+  }
+  push(n: Node): void {
+    const a = this.a;
+    a.push(n);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (a[p].priority >= a[i].priority) break;
+      [a[p], a[i]] = [a[i], a[p]];
+      i = p;
+    }
+  }
+  pop(): Node {
+    const a = this.a;
+    const top = a[0];
+    const last = a.pop()!;
+    if (a.length > 0) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < a.length && a[l].priority > a[m].priority) m = l;
+        if (r < a.length && a[r].priority > a[m].priority) m = r;
+        if (m === i) break;
+        [a[m], a[i]] = [a[i], a[m]];
+        i = m;
       }
     }
-    if (isResident(idx)) draw.push(idx);
-    else want.push({ idx, priority: groundPx(tidx, idx, transform, target, vp, viewW, viewH) });
+    return top;
   }
-  return { draw, want };
+}
+
+export function select(input: SelectInput): Selection {
+  const { tidx, transform, target, vp, viewW, viewH, detail, maxHeight, isResident, prevRefined, budgets } = input;
+  const planes = frustumPlanes(vp).map(norm);
+  const draw: DrawItem[] = [];
+  const want: Wanted[] = [];
+  const refined = new Set<number>();
+  const used: number[] = [];
+  const maxGrid = budgets.gridLayers * BUDGET_FRACTION;
+  const maxExact = budgets.exactBytes * BUDGET_FRACTION;
+  let costGrid = 0;
+  let costExact = 0;
+  const heap = new Heap();
+
+  const visible = (idx: number): boolean => {
+    const b = tileBox(tidx, idx, transform, target, maxHeight);
+    return !boxOutsideFrustum(planes, b[0], b[1], b[2], b[3], b[4], b[5]);
+  };
+  const makeNode = (idx: number, fallback: number): Node => {
+    const size = tileScreenSize(tidx, idx, transform, target, vp, viewW, viewH);
+    // the blockiest tile is decided first, so if the budget runs out it is the
+    // least blocky tiles that stay coarse
+    return { idx, fallback, size, priority: cellPx(tidx, idx, size) };
+  };
+  const add = (idx: number, fallback: number): void => {
+    const c = tileCost(tidx, idx);
+    costGrid += c.grid;
+    costExact += c.exact;
+    heap.push(makeNode(idx, fallback));
+  };
+
+  for (let i = 0; i < tidx.rootCount; i++) if (visible(i)) add(i, -1);
+
+  while (heap.length > 0) {
+    const n = heap.pop();
+    const idx = n.idx;
+    if (!isResident(idx)) {
+      // not loaded: ask for it, and show its area from the nearest loaded ancestor
+      want.push({ idx, priority: Number.isFinite(n.priority) ? n.priority : 1e9 });
+      if (n.fallback >= 0) {
+        const fb = n.fallback;
+        const padX = ((tidx.mzMax[fb] - tidx.mzMin[fb]) / Math.max(1, tidx.gridW[fb])) * 0.5;
+        const padZ = ((tidx.rtMax[fb] - tidx.rtMin[fb]) / Math.max(1, tidx.gridH[fb])) * 0.5;
+        const sx = transform.kx * transform.sx;
+        const sz = transform.kz * transform.sz;
+        draw.push({
+          idx: fb,
+          clip: [
+            (tidx.mzMin[idx] - padX - target.mz) * sx,
+            (tidx.mzMax[idx] + padX - target.mz) * sx,
+            (tidx.rtMin[idx] - padZ - target.rt) * sz,
+            (tidx.rtMax[idx] + padZ - target.rt) * sz,
+          ],
+        });
+      }
+      continue;
+    }
+    used.push(idx);
+    const childCount = tidx.childCount[idx];
+    if (childCount > 0) {
+      let threshold = CELL_PX_AT_DETAIL_1 / detail;
+      if (prevRefined.has(idx)) threshold *= HYSTERESIS;
+      if (cellPx(tidx, idx, n.size) > threshold) {
+        const first = tidx.firstChild[idx];
+        const kids: number[] = [];
+        let g = 0;
+        let e = 0;
+        for (let c = first; c < first + childCount; c++) {
+          if (!visible(c)) continue; // off-screen children are never requested
+          kids.push(c);
+          const cc = tileCost(tidx, c);
+          g += cc.grid;
+          e += cc.exact;
+        }
+        if (costGrid + g <= maxGrid && costExact + e <= maxExact) {
+          refined.add(idx);
+          for (const c of kids) add(c, idx);
+          continue;
+        }
+      }
+    }
+    draw.push({ idx, clip: null });
+  }
+  return { draw, want, refined, used };
 }

@@ -322,3 +322,29 @@ dist-hosted runs share one entry per dataset.
   element-array binding and produced a GL buffer-size error storm. Decision:
   unbind the VAO before allocating/binding the shared line IBO, then bind the
   line IBO only inside the line VAO.
+
+## Fix plan 3 (H-rounds, viewer render/control fixes)
+
+- Grid line step choice follows the C++ `get2d` rule (Landscape.cpp:1041-1057):
+  project the camera target and one candidate step away along the axis with the
+  real view-projection matrix; the smallest 1/2/5*10^k step whose projected
+  distance is >= 30 px wins (`get2d` is the full perspective transform, so this
+  is the same metric the C++ uses). Sampling two lines at shared span positions
+  (what the web code did before) collapses to ~0 px when looking straight down
+  an axis, because those samples lie on the sight line - that caused the
+  "0 or 1 m/z grid lines" report. The step is re-picked at most every 250 ms
+  (the C++ caches its range between frames for the same anti-flicker reason).
+- Axis numbers form ONE chain per axis instead of each number taking whichever
+  end is nearer the camera: every line's camera-near end is classified by end
+  IDENTITY (which floor/data end, or which stage border the clipped end sits
+  on), and only the edge with the most numbers gets labels - no 90-degree bend
+  through a corner (user requirement). With equidistant ends (view straight
+  down an axis) the tie prefers the rightward, then lower end; the previously
+  dominant edge keeps the chain while within one line of the leader.
+  Axis titles follow the chain's first/last number as before.
+- Right-side labels are anchored `translateX(-100%)` (flipX set when
+  x > viewW-60) so they are not cut off by the stage border.
+- Wheel zoom is animated, not per-notch: `OrbitCamera.zoomToward(factor)` sets
+  `distanceTarget`; `stepZoom()` (lerp 0.2, called from `render()`; the frame
+  keeps requesting renders while animating) approaches it. `setDistance` stays
+  instant for tests/hooks.

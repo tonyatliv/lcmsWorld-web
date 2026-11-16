@@ -22,26 +22,38 @@ async function waitStreamed(page: import("@playwright/test").Page): Promise<void
 }
 
 test("side panel exists and m/z stretch pulls in finer tiles (no reloads)", async ({ page }) => {
-  // F2: the canvas now fills the window (was 70vh). A window-sized canvas makes
-  // the LOD selector legitimately want ~3x more tiles at the same slider value
-  // (~240 vs ~78 on small.lcms); at this VM's swiftshader streaming rate that
-  // alone exceeds the old timeout. Pin a viewport close to the old canvas so
-  // the test asserts what it always asserted (draw grows, no reloads).
+  // F2 pinned the viewport to 800x500 because a window-filling canvas made the
+  // old lopsided tree demand ~240 tiles. J2 removed the pin: with the sliced
+  // tree (square cells at the top) the default 1280x720 window settles on
+  // ~12 tiles before the stretch, and the stretch still pulls finer tiles
+  // (measured J2: grid 12 -> 20, drawn-level sum 4 -> 9).
   test.setTimeout(600_000);
   await page.goto("/?url=/fixtures/small.lcms");
-  await page.setViewportSize({ width: 800, height: 500 });
   await waitStreamed(page);
-  await expect(page.locator("#panel summary")).toHaveText("View controls");
-  const before = await page.evaluate(() => window.lcmsStats().draw);
+  await page.click('.menu-top:has-text("View")');
+  await page.click('.menu-row:has-text("View controls")');
+  await expect(page.locator(".menu-slider").first()).toContainText("m/z stretch");
+  // FIX4/H1-H2 deviation: with two-way splits the DRAW COUNT stops being the
+  // finer-LOD signal (measured: 10 drawn tiles before and after the stretch,
+  // but they are 10 deeper-level ones). The finer selection shows up as more
+  // resident grid tiles and deeper levels drawn - same meaning, new numbers.
+  const before = await page.evaluate(() => ({
+    grid: window.lcmsStats().grid,
+    levels: window.lcmsState.lastDraw.reduce((a, i) => a + window.lcmsState.file!.tidx.level[i], 0),
+  }));
 
-  const slider = page.locator("#panel input[type=range]").first(); // m/z stretch
+  const slider = page.locator(".menu-slider input[type=range]").first(); // m/z stretch
   await slider.evaluate((el) => {
     (el as HTMLInputElement).value = "2";
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await waitStreamed(page);
-  const after = await page.evaluate(() => window.lcmsStats().draw);
-  expect(after).toBeGreaterThan(before); // LOD responds to stretch (x3 m/z)
+  const after = await page.evaluate(() => ({
+    grid: window.lcmsStats().grid,
+    levels: window.lcmsState.lastDraw.reduce((a, i) => a + window.lcmsState.file!.tidx.level[i], 0),
+  }));
+  expect(after.grid).toBeGreaterThan(before.grid); // finer tiles stream in (x3 m/z)
+  expect(after.levels).toBeGreaterThan(before.levels); // and they are deeper levels
 });
 
 test("axis labels appear with in-range values and titles", async ({ page }) => {
@@ -65,6 +77,10 @@ test("axis labels appear with in-range values and titles", async ({ page }) => {
 });
 
 test("settings and camera persist across reload", async ({ page }) => {
+  // G1: sx=2 at detail 8 wants ~240 tiles; the debounced save is re-armed by
+  // every viewChanged frame, so it lands only after streaming drains (~1-3
+  // tiles/s on this VM). Allowance only; assertions unchanged.
+  test.setTimeout(600_000);
   await page.goto("/?url=/fixtures/small.lcms");
   await waitStreamed(page);
   await page.evaluate(() => {
@@ -74,7 +90,18 @@ test("settings and camera persist across reload", async ({ page }) => {
     window.lcmsState.camera.setDistance(2.2);
     window.lcmsState.camera.setAzimuth(1.0);
   });
-  await page.waitForTimeout(1200); // debounce window
+  await page.waitForFunction(
+    () => {
+      // wait until the saved view actually contains the new gain: the debounced
+      // save is re-armed by every viewChanged frame, so with G1's longer
+      // streaming it can land well after 1200 ms (an autosave of the *initial*
+      // view may already be in localStorage). No assertion changed.
+      const k = Object.keys(localStorage).find((x) => x.startsWith("lcmsworld.view."));
+      return k !== undefined && JSON.parse(localStorage.getItem(k)!).ui.gain === 7.5;
+    },
+    undefined,
+    { timeout: 420_000 },
+  );
   await page.reload();
   // the saved view is applied synchronously in showFile, before streaming settles
   await page.waitForFunction(

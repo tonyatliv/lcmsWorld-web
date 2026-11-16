@@ -29,7 +29,11 @@ export interface FetchOk {
   scanIds?: Int32Array;
   scanOff?: Int32Array;
   scanCount?: Int32Array;
-  instances?: Float32Array; // exact: (nPoints+1)*4, dummy rt0=-1 last
+  instances?: Float32Array; // exact: [dummy, per-scan points + ghost?, dummy]
+  ghostMz?: Float64Array; // exact: per scan slot, NaN = none
+  ghostInten?: Float32Array; // exact: per scan slot
+  instOff?: Int32Array; // exact: record index in `instances` of each scan's first point
+  hasGhosts?: boolean; // exact: the tile payload carried ghost arrays
 }
 
 interface FetchErr {
@@ -86,25 +90,50 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
     }
     const e = decodeExactTile(payload);
     const n = e.mz.length;
-    // D1/F7: [dummy, p0 ... pn-1, dummy]; attributes aP/aA/aB read record
-    // i-1/i/i+1 (offsets 0/16/32, stride 16). Dummy records have rt0 = -1.
-    const inst = new Float32Array((n + 2) * 4);
+    const nScans = e.scans.length;
+    const hasGhosts = e.ghostMz !== null;
+    const ghostMz = new Float64Array(nScans).fill(NaN);
+    const ghostInten = new Float32Array(nScans);
+    let nGhost = 0;
+    for (let s = 0; s < nScans; s++) {
+      if (e.ghostMz && !Number.isNaN(e.ghostMz[s])) {
+        ghostMz[s] = e.ghostMz[s];
+        ghostInten[s] = e.ghostIntensity![s];
+        nGhost++;
+      }
+    }
+    // Records: [dummy, scan 0 points, scan 0 ghost?, scan 1 points, scan 1 ghost?, ..., dummy].
+    // Each record is (dmz, intensity, rt0, rt1). Dummy: rt0 = rt1 = -1.
+    // Ghost: same rt0/rt1 as its scan, intensity stored as -(I + 1) so the shader can tell.
+    const inst = new Float32Array((n + nGhost + 2) * 4);
     inst[2] = -1;
     inst[3] = -1;
-    for (const sc of e.scans) {
+    const instOff = new Int32Array(nScans);
+    let r = 1; // next record index
+    for (let s = 0; s < nScans; s++) {
+      const sc = e.scans[s];
       const k = scanSlot(sc.scanId);
       if (k < 0) throw new Error(`exact tile: scan ${sc.scanId} not in SCAN section`);
       const t0 = rtStart[k] - req.rtMin;
       const t1 = rtEnd[k] - req.rtMin;
+      instOff[s] = r;
       for (let p = sc.pointOffset; p < sc.pointOffset + sc.pointCount; p++) {
-        inst[(p + 1) * 4 + 0] = e.mz[p] - req.mzMin;
-        inst[(p + 1) * 4 + 1] = e.intensity[p];
-        inst[(p + 1) * 4 + 2] = t0;
-        inst[(p + 1) * 4 + 3] = t1;
+        inst[r * 4 + 0] = e.mz[p] - req.mzMin;
+        inst[r * 4 + 1] = e.intensity[p];
+        inst[r * 4 + 2] = t0;
+        inst[r * 4 + 3] = t1;
+        r++;
+      }
+      if (!Number.isNaN(ghostMz[s])) {
+        inst[r * 4 + 0] = ghostMz[s] - req.mzMin;
+        inst[r * 4 + 1] = -(ghostInten[s] + 1);
+        inst[r * 4 + 2] = t0;
+        inst[r * 4 + 3] = t1;
+        r++;
       }
     }
-    inst[(n + 1) * 4 + 2] = -1;
-    inst[(n + 1) * 4 + 3] = -1;
+    inst[r * 4 + 2] = -1;
+    inst[r * 4 + 3] = -1;
     const scanIdsOut = new Int32Array(e.scans.length);
     const scanOff = new Int32Array(e.scans.length);
     const scanCount = new Int32Array(e.scans.length);
@@ -124,6 +153,10 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
       scanOff,
       scanCount,
       instances: inst,
+      ghostMz,
+      ghostInten,
+      instOff,
+      hasGhosts,
     };
   } catch (err) {
     return { id: req.id, ok: false, err: err instanceof Error ? err.message : String(err) };
@@ -171,7 +204,7 @@ self.onmessage = (ev: MessageEvent) => {
     pending.delete(req.id);
     if (reply.ok) {
       const transfer: Transferable[] = [];
-      for (const key of ["plane", "rowRt", "mz", "inten", "scanIds", "scanOff", "scanCount", "instances"] as const) {
+      for (const key of ["plane", "rowRt", "mz", "inten", "scanIds", "scanOff", "scanCount", "instances", "ghostMz", "ghostInten", "instOff"] as const) {
         const v = reply[key];
         if (v) transfer.push(v.buffer as ArrayBuffer);
       }

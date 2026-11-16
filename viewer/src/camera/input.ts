@@ -17,16 +17,104 @@ export interface InputHooks {
 const ROTATE_SPEED = 0.006; // radians per pixel (C++ Globals::mouseSpeed equivalent)
 const ARROW_STEP = 0.02; // fraction of span per key press
 
-/** Wire mouse/keyboard camera input to a canvas (S7 step 3, C++ Camera.cpp semantics). */
-export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h: InputHooks): void {
+/**
+ * Camera smoothing: rotation, panning and arrow-key moves are not applied at once but
+ * eased in, so the view glides instead of following every mouse event exactly.
+ * The value is the time constant in milliseconds: about 63 % of a movement is applied
+ * after this long, 95 % after three times this long. 0 = no smoothing.
+ * (Wheel zoom has its own easing in OrbitCamera.stepZoom.)
+ */
+export const CAMERA_SMOOTHING_MS = 60;
+
+/**
+ * Part of a pending movement to apply for a frame that lasted dtMs: exponential ease
+ * with time constant tauMs. Independent of the frame rate: two 8 ms frames apply the
+ * same total as one 16 ms frame.
+ */
+export function easeFraction(dtMs: number, tauMs: number): number {
+  if (tauMs <= 0) return 1;
+  return 1 - Math.exp(-Math.max(0, dtMs) / tauMs);
+}
+
+/**
+ * Wire mouse/keyboard camera input to a canvas (S7 step 3, C++ Camera.cpp semantics).
+ * Returns the smoothing step: call it once per rendered frame with performance.now();
+ * it applies the next part of any pending movement and returns true while more remains.
+ */
+export function attachCameraInput(
+  canvas: HTMLCanvasElement,
+  cam: OrbitCamera,
+  h: InputHooks,
+): (nowMs: number) => boolean {
+  // Automated browsers (the e2e run) get every movement at once: the tests read the
+  // camera straight after an input event.
+  const tau = navigator.webdriver ? 0 : CAMERA_SMOOTHING_MS;
+  // movement received but not yet applied
+  const pend = { az: 0, el: 0, panX: 0, panY: 0, mz: 0, rt: 0 };
+  let lastStep = 0;
+  const step = (nowMs: number): boolean => {
+    const idle = pend.az === 0 && pend.el === 0 && pend.panX === 0 && pend.panY === 0 && pend.mz === 0 && pend.rt === 0;
+    // after a pause the first frame counts as one 60 Hz frame; long frames are capped
+    const dt = lastStep === 0 || nowMs - lastStep > 100 ? 16.7 : Math.min(nowMs - lastStep, 50);
+    lastStep = nowMs;
+    if (idle) return false;
+    let k = easeFraction(dt, tau);
+    // close enough to finished: apply the rest (0.02 degrees, 1/20 pixel, 1e-6 of the span)
+    const spanMz = h.meta.mz_max - h.meta.mz_min;
+    const spanRt = h.meta.rt_max - h.meta.rt_min;
+    if (
+      Math.abs(pend.az) < 3e-4 && Math.abs(pend.el) < 3e-4 &&
+      Math.abs(pend.panX) < 0.05 && Math.abs(pend.panY) < 0.05 &&
+      Math.abs(pend.mz) <= spanMz * 1e-6 && Math.abs(pend.rt) <= spanRt * 1e-6
+    ) {
+      k = 1;
+    }
+    if (pend.az !== 0 || pend.el !== 0) {
+      cam.setAzimuth(cam.azimuth + pend.az * k);
+      cam.setElevation(cam.elevation + pend.el * k);
+    }
+    if (pend.panX !== 0 || pend.panY !== 0) {
+      panPixels(cam, h, pend.panX * k, pend.panY * k, canvas.clientHeight || 800);
+    }
+    if (pend.mz !== 0 || pend.rt !== 0) {
+      const cur = h.getTarget();
+      setClamped(h, cur.mz + pend.mz * k, cur.rt + pend.rt * k);
+    }
+    for (const key of ["az", "el", "panX", "panY", "mz", "rt"] as const) pend[key] = k >= 1 ? 0 : pend[key] * (1 - k);
+    return k < 1;
+  };
+  /** queue a movement; without smoothing it is applied immediately */
+  const queue = (): void => {
+    if (tau <= 0) step(performance.now());
+    h.requestRender();
+  };
+
   let dragging: "rotate" | "pan" | null = null;
   let lastX = 0;
   let lastY = 0;
+  // C++ (Camera.cpp): rotation is a grab of the world about the target, so its
+  // sign depends on which half of the screen the pointer grabbed: lower half,
+  // drag left turns the world clockwise; upper half it reverses. Pointer lock
+  // (while dragging) keeps the cursor inside the window.
+  let grabBelow = true;
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
+    const rect = canvas.getBoundingClientRect();
+    grabBelow = e.clientY - rect.top > canvas.clientHeight / 2;
+    // Pointer lock keeps the cursor inside the window while dragging (the C++
+    // app could confine it too). Headless browsers (the e2e run) crash or
+    // misreport under pointer lock, so only take it outside automation;
+    // setPointerCapture above already keeps the drag itself alive.
+    if (!navigator.webdriver) {
+      try {
+        void canvas.requestPointerLock();
+      } catch {
+        /* refused; capture alone still works */
+      }
+    }
     dragging = e.button === 2 ? "pan" : e.button === 0 ? "rotate" : null;
     lastX = e.clientX;
     lastY = e.clientY;
@@ -34,21 +122,31 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
 
   canvas.addEventListener("pointermove", (e) => {
     if (!dragging) return;
-    const dx = e.clientX - lastX;
-    const dy = e.clientY - lastY;
-    lastX = e.clientX;
-    lastY = e.clientY;
-    if (dragging === "rotate") {
-      cam.setAzimuth(cam.azimuth - dx * ROTATE_SPEED);
-      cam.setElevation(cam.elevation - dy * ROTATE_SPEED);
+    let dx: number;
+    let dy: number;
+    if (document.pointerLockElement === canvas) {
+      dx = e.movementX;
+      dy = e.movementY;
     } else {
-      panPixels(cam, h, dx, dy, canvas.clientHeight || 800);
+      dx = e.clientX - lastX;
+      dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
     }
-    h.requestRender();
+    if (dragging === "rotate") {
+      const s = grabBelow ? 1 : -1;
+      pend.az -= s * dx * ROTATE_SPEED;
+      pend.el += s * dy * ROTATE_SPEED;
+    } else {
+      pend.panX += dx;
+      pend.panY += dy;
+    }
+    queue();
   });
 
   const endDrag = (e: PointerEvent) => {
     if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
     dragging = null;
   };
   canvas.addEventListener("pointerup", endDrag);
@@ -62,7 +160,7 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
       h.requestRender();
       return;
     }
-    cam.zoomBy(Math.exp(e.deltaY * 0.0015)); // multiplicative toward the target
+    cam.zoomToward(Math.exp(e.deltaY * 0.0015)); // animated multiplicative zoom (G-fix3)
     h.requestRender();
   });
 
@@ -85,6 +183,7 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
       rt = g.rt;
     }
     const target = clampTarget(mz, rt, h.meta);
+    pend.panX = pend.panY = pend.mz = pend.rt = 0; // a jump cancels any pan still easing out
     h.setTarget(target.mz, target.rt);
     h.requestRender();
   });
@@ -125,20 +224,23 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
     }
     const mx = (h.meta.mz_max - h.meta.mz_min) * ARROW_STEP;
     const rt = (h.meta.rt_max - h.meta.rt_min) * ARROW_STEP;
-    const cur = h.getTarget();
     let moved = true;
     switch (e.key) {
       case "ArrowLeft":
-        setClamped(h, cur.mz - mx, cur.rt);
+        pend.mz -= mx;
+        queue();
         break;
       case "ArrowRight":
-        setClamped(h, cur.mz + mx, cur.rt);
+        pend.mz += mx;
+        queue();
         break;
       case "ArrowUp":
-        setClamped(h, cur.mz, cur.rt - rt);
+        pend.rt -= rt;
+        queue();
         break;
       case "ArrowDown":
-        setClamped(h, cur.mz, cur.rt + rt);
+        pend.rt += rt;
+        queue();
         break;
       case "w":
       case "W":
@@ -156,6 +258,7 @@ export function attachCameraInput(canvas: HTMLCanvasElement, cam: OrbitCamera, h
       h.requestRender();
     }
   });
+  return step;
 }
 
 function setClamped(h: InputHooks, mz: number, rt: number): void {
@@ -163,7 +266,8 @@ function setClamped(h: InputHooks, mz: number, rt: number): void {
   h.setTarget(c.mz, c.rt);
 }
 
-/** Right-drag: move the target over the ground by screen pixels (C++ dragTranslate). */
+/** Right-drag: move the target over the ground by screen pixels (C++ dragTranslate).
+ * The world follows the cursor, so the camera moves the opposite way. */
 function panPixels(
   cam: OrbitCamera,
   h: InputHooks,
@@ -174,13 +278,14 @@ function panPixels(
   // world units per pixel on the ground plane at the target distance
   const gs = (2 * Math.tan(Math.PI / 8) * cam.distance) / heightPx;
   const az = cam.azimuth;
-  // ground "away" direction (from camera into the scene) and right direction
+  // ground "away" direction (from camera into the scene = screen up) and the
+  // screen-right direction: rotate away by +90 deg, (x,z) -> (-z, x)
   const awayX = -Math.sin(az);
   const awayZ = -Math.cos(az);
-  const rightX = awayZ; // rotate away by 90°: (x,z) -> (z,-x)
-  const rightZ = -awayX;
-  const wx = -dx * gs * rightX - dy * gs * awayX;
-  const wz = -dx * gs * rightZ - dy * gs * awayZ;
+  const rightX = -awayZ;
+  const rightZ = awayX;
+  const wx = -dx * gs * rightX + dy * gs * awayX;
+  const wz = -dx * gs * rightZ + dy * gs * awayZ;
   const t = h.getTransform();
   const cur = h.getTarget();
   setClamped(h, worldToMz(wx, cur.mz, t), worldToRt(wz, cur.rt, t));

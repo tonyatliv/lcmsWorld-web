@@ -1,6 +1,5 @@
 import { OrbitCamera } from "./camera/OrbitCamera.ts";
 import { attachCameraInput } from "./camera/input.ts";
-import { buildPanel } from "./ui/controls.ts";
 import { layoutAxes, renderAxesDom, type AxesLayout } from "./ui/axes.ts";
 import { loadView, saveView } from "./ui/store.ts";
 import { attachBuildUi } from "./ui/build.ts";
@@ -9,7 +8,6 @@ import { buildMenuBar, type MenuItem } from "./ui/menu.ts";
 import { showDialog } from "./ui/dialog.ts";
 import {
   applyTheme,
-  groundFillColor,
   groundOutlineColor,
   inkColor,
   parseHex,
@@ -31,8 +29,9 @@ import { openFile, type LcmsFile, type OpenOptions } from "./format/open.ts";
 import type { Meta } from "./format/meta.ts";
 import { BlobSource, HttpRangeSource, PortSource, type ByteSource } from "./io/ByteSource.ts";
 import { ExactRenderer, type TileBuffers } from "./render/ExactRenderer.ts";
-import { CENTROID_SHOULDER_MZ } from "./render/exactShape.ts";
 import { GridRenderer, tOf, type GridUniforms } from "./render/GridRenderer.ts";
+import { rampBase } from "./render/rampData.ts";
+import { FRAG_COMMON, lighting, LIGHT_HEIGHT, LIGHTING_CONFIG, THIN_PEAK_CONFIG, WIREFRAME_CONFIG } from "./render/shaders.ts";
 import { GridLinesRenderer } from "./render/gridlines.ts";
 import { createOrientationMarker } from "./ui/orientation.ts";
 import { createWebGL2, linkProgram, ShaderError } from "./render/gl.ts";
@@ -42,7 +41,7 @@ import { march, type MarchHit } from "./pick/march.ts";
 import { nearest, type PickResult } from "./pick/nearest.ts";
 import type { SurfaceCtx } from "./pick/surface.ts";
 import { heightAt } from "./pick/surface.ts";
-import { select } from "./tiles/Selector.ts";
+import { select, type DrawItem } from "./tiles/Selector.ts";
 import type { FetchReply } from "./workers/tileWorker.ts";
 
 const bannerEl = document.querySelector<HTMLDivElement>("#banner");
@@ -52,7 +51,7 @@ const fileInput = document.querySelector<HTMLInputElement>("#file");
 const landingEl = document.querySelector<HTMLDivElement>("#landing");
 
 const VS = `#version 300 es
-in vec3 aPos;
+   layout(location = 0) in vec3 aPos;
 uniform mat4 uVP;
 void main() { gl_Position = uVP * vec4(aPos, 1.0); }
 `;
@@ -62,10 +61,25 @@ uniform vec4 uColor;
 out vec4 outColor;
 void main() { outColor = uColor; }
 `;
+const GROUND_LIT_VS = `#version 300 es
+   layout(location = 0) in vec3 aPos;
+   uniform mat4 uVP;
+   out vec3 vWorld;
+   void main() { vWorld = aPos; gl_Position = uVP * vec4(aPos, 1.0); }
+   `;
+const GROUND_LIT_FS = `#version 300 es
+   precision highp float;
+   in vec3 vWorld;
+   out vec4 outColor;
+   ${FRAG_COMMON}
+   void main() { outColor = shaded(vWorld, 0.0); }
+   `;
 
 interface GpuResources {
   gl: WebGL2RenderingContext;
   program: WebGLProgram;
+  litProgram: WebGLProgram;
+  litU: Record<"uVP" | "uRamp" | "uLightPos" | "uEyePos" | "uLightGain" | "uFlatLighting", WebGLUniformLocation | null>;
   vao: WebGLVertexArrayObject;
   vbo: WebGLBuffer;
   uVP: WebGLUniformLocation;
@@ -101,6 +115,10 @@ const state = {
   minWidthOff: false, // F10 debug flag: disables the per-depth minimum width
   frame: 0,
   lastDraw: [] as number[],
+  prevRefined: new Set<number>(),
+  drawItems: [] as DrawItem[],
+  evictions: 0,
+  installs: 0,
   ui: {
     sx: 0,
     sz: 0,
@@ -108,7 +126,8 @@ const state = {
     gain: 1,
     clampN: 1,
     mode: 1, // 0 linear, 1 sqrt, 2 log
-    flatLighting: true,
+    flatLighting: LIGHTING_CONFIG.uniformByDefault,
+    zeroGap: 0.5,
   },
   inputAttached: false,
   label: "",
@@ -130,7 +149,8 @@ const state = {
   },
 };
 
-let panelRefresh: (() => void) | null = null;
+/** advances the eased camera movement (camera/input.ts); true while still moving */
+let cameraStep: ((nowMs: number) => boolean) | null = null;
 let infoRefresh: (() => void) | null = null;
 let orientMarker: ReturnType<typeof createOrientationMarker> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -189,8 +209,9 @@ function resetView(): void {
   state.ui.sy = 0;
   state.ui.gain = 1;
   state.ui.clampN = 1;
+  state.ui.zeroGap = 0.5;
   state.ui.mode = 1;
-  state.ui.flatLighting = true;
+  state.ui.flatLighting = LIGHTING_CONFIG.uniformByDefault;
   state.detail = 5;
 }
 
@@ -199,6 +220,8 @@ function requestRender(): void {
   state.needRender = true;
   requestAnimationFrame(render);
 }
+
+let lastAxesLayout: AxesLayout | null = null;
 
 function initGpu(): GpuResources | null {
   if (!canvas) return null;
@@ -214,6 +237,15 @@ function initGpu(): GpuResources | null {
     if (e instanceof ShaderError) showBanner(`shader error: ${e.message}`);
     throw e;
   }
+  const litProgram = linkProgram(gl, GROUND_LIT_VS, GROUND_LIT_FS, "ground-lit");
+  const litU = {
+    uVP: gl.getUniformLocation(litProgram, "uVP"),
+    uRamp: gl.getUniformLocation(litProgram, "uRamp"),
+    uLightPos: gl.getUniformLocation(litProgram, "uLightPos"),
+    uEyePos: gl.getUniformLocation(litProgram, "uEyePos"),
+    uLightGain: gl.getUniformLocation(litProgram, "uLightGain"),
+    uFlatLighting: gl.getUniformLocation(litProgram, "uFlatLighting"),
+  };
   const vao = gl.createVertexArray()!;
   const vbo = gl.createBuffer()!;
   gl.bindVertexArray(vao);
@@ -225,6 +257,8 @@ function initGpu(): GpuResources | null {
   return {
     gl,
     program,
+    litProgram,
+    litU,
     vao,
     vbo,
     uVP: gl.getUniformLocation(program, "uVP")!,
@@ -258,7 +292,10 @@ function installTile(idx: number, reply: FetchReply): void {
     if (layer === null) {
       // F1/R5: make room for exactly this one layer; if that still fails,
       // drop the tile and make the loader back off for 2 s (no fetch loop).
-      state.cache.evict(isRoot, freedGpu, { gridLayers: 1 });
+      state.cache.evict(isRoot, (e) => {
+        state.evictions++;
+        freedGpu(e);
+      }, { gridLayers: 1 });
       layer = state.grid.allocLayer();
       if (layer === null) {
         state.loader?.markFailed(idx);
@@ -267,9 +304,19 @@ function installTile(idx: number, reply: FetchReply): void {
     }
     state.grid.uploadPlane(layer, reply.plane!, reply.rowRt!);
     state.cache.insert({ ...base, kind: "grid", gpuLayer: layer });
+    state.installs++;
   } else {
+    const bytes = reply.instances!.byteLength;
+    if (state.cache.exactBytes + bytes > state.cache.budgets.maxExactBytes) {
+      state.cache.evict(isRoot, (e) => { state.evictions++; freedGpu(e); }, { exactBytes: bytes });
+      if (state.cache.exactBytes + bytes > state.cache.budgets.maxExactBytes) {
+        state.loader?.markFailed(idx);
+        return;
+      }
+    }
     const buffers = state.exact ? state.exact.createTileBuffers(reply.instances!) : null;
     state.cache.insert({ ...base, kind: "exact", gpuLayer: null, gpuBuf: buffers });
+    state.installs++;
   }
 }
 
@@ -296,6 +343,8 @@ function groundCorners(t: WorldTransform): Float32Array {
 
 function render(): void {
   state.needRender = false;
+  if (state.camera.stepZoom()) requestRender(); // keep frames coming while wheel-zoom settles
+  if (cameraStep?.(performance.now())) requestRender(); // ... and while a drag eases out
   const renderT0 = performance.now();
   const gpu = state.gpu;
   if (!gpu || !canvas) return;
@@ -340,6 +389,20 @@ function render(): void {
   const m = state.file.meta;
   const vm = viewMeta();
   const t = makeTransform(vm, state.ui.sx, state.ui.sz);
+  // One point light above the plane, placed and sized by LIGHTING_CONFIG (render/shaders.ts).
+  // With followStretch it is raised with the horizontal stretch so the fall-off stays
+  // even, and the gain keeps the brightness under the light constant.
+  {
+    const eye = state.camera.eye();
+    const stretch = LIGHTING_CONFIG.followStretch ? Math.max(1, t.sx, t.sz) : 1;
+    lighting.eyePos = [eye[0], eye[1], eye[2]];
+    lighting.lightPos = [
+      mzToWorld(vm.mz_min + (vm.mz_max - vm.mz_min) * LIGHTING_CONFIG.mzPosition, state.target.mz, t),
+      LIGHT_HEIGHT * stretch,
+      rtToWorld(vm.rt_min + (vm.rt_max - vm.rt_min) * LIGHTING_CONFIG.timePosition, state.target.rt, t),
+    ];
+    lighting.gain = stretch * stretch;
+  }
 
   // F4 order: ground, then grid lines, then tiles (depth test hides lines under peaks)
   const corners = groundCorners(t);
@@ -349,7 +412,29 @@ function render(): void {
   gl.uniformMatrix4fv(gpu.uVP, false, vp);
   gl.bindVertexArray(gpu.vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbo);
-  const gfill = groundFillColor(settings().background);
+  // E4 / H4: the plane is the ramp's base colour, shaded by the same code as the tiles
+  const base = rampBase();
+  const gfill = [base[0] * 255, base[1] * 255, base[2] * 255]; // unlit; used only for the not-yet-built part
+  // Draws the 4 vertices currently in the buffer as a lit quad, then restores the flat program.
+  const litFill = (): void => {
+    if (!state.grid) {
+      gl.uniform4f(gpu.uColor, gfill[0] / 255, gfill[1] / 255, gfill[2] / 255, 1);
+      gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+      return;
+    }
+    gl.useProgram(gpu.litProgram);
+    gl.uniformMatrix4fv(gpu.litU.uVP, false, vp);
+    gl.uniform3f(gpu.litU.uLightPos, lighting.lightPos[0], lighting.lightPos[1], lighting.lightPos[2]);
+    gl.uniform3f(gpu.litU.uEyePos, lighting.eyePos[0], lighting.eyePos[1], lighting.eyePos[2]);
+    gl.uniform1f(gpu.litU.uLightGain, lighting.gain);
+    gl.uniform1f(gpu.litU.uFlatLighting, state.ui.flatLighting ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, state.grid.rampTexture);
+    gl.uniform1i(gpu.litU.uRamp, 2);
+    gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+    gl.useProgram(gpu.program);
+    gl.uniformMatrix4fv(gpu.uVP, false, vp);
+  };
   const gotl = groundOutlineColor(settings().background);
   const bgc = parseHex(settings().background);
   if (vm.rt_max > m.rt_max) {
@@ -357,8 +442,7 @@ function render(): void {
     // a line marks the build frontier
     const built = new Float32Array(groundQuad(t, vm.mz_min, vm.mz_max, vm.rt_min, m.rt_max));
     gl.bufferData(gl.ARRAY_BUFFER, built, gl.DYNAMIC_DRAW);
-    gl.uniform4f(gpu.uColor, gfill[0] / 255, gfill[1] / 255, gfill[2] / 255, 1);
-    gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+    litFill();
     const ring = new Float32Array([
       ...groundQuad(t, vm.mz_min, vm.mz_max, m.rt_max, m.rt_max).slice(0, 6), // built far edge (mz_min, mz_max)
       ...groundQuad(t, vm.mz_min, vm.mz_max, vm.rt_max, vm.rt_max).slice(0, 6),
@@ -379,8 +463,7 @@ function render(): void {
     gl.drawArrays(gl.LINE_LOOP, 0, 4);
   } else {
     gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
-    gl.uniform4f(gpu.uColor, gfill[0] / 255, gfill[1] / 255, gfill[2] / 255, 1);
-    gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+    litFill();
     gl.uniform4f(gpu.uColor, gotl[0] / 255, gotl[1] / 255, gotl[2] / 255, 1);
     gl.drawArrays(gl.LINE_LOOP, 0, 4);
   }
@@ -395,6 +478,7 @@ function render(): void {
     viewW: canvas.clientWidth,
     viewH: canvas.clientHeight,
   });
+  lastAxesLayout = layout;
   if (settings().showGridLines) {
     if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
     const ink = parseHex(inkColor(settings().background));
@@ -420,11 +504,18 @@ function render(): void {
       detail: state.detail,
       maxHeight,
       isResident: (idx) => state.cache!.has(idx),
+      prevRefined: state.prevRefined,
+      budgets: {
+        gridLayers: state.cache.budgets.maxGridLayers,
+        exactBytes: state.cache.budgets.maxExactBytes,
+      },
     });
-    for (const idx of sel.draw) state.cache.markDrawn(idx);
+    state.prevRefined = sel.refined;
+    for (const idx of sel.used) state.cache.markUsed(idx);
     let evicted = 0;
     state.cache.evict(isRoot, (e) => {
       evicted++;
+      state.evictions++;
       freedGpu(e);
     });
     // F10 frame log (ring buffer, 600): near-geometry vs ancestor-redraw clues
@@ -436,7 +527,7 @@ function render(): void {
       const mh = maxHeight;
       let minDepth = Infinity;
       const tiles: [number, number, number][] = [];
-      for (const idx of sel.draw) {
+      for (const { idx } of sel.draw) {
         tiles.push([idx, tidx.kind[idx], tidx.level[idx]]);
         const x0 = mzToWorld(tidx.mzMin[idx], state.target.mz, t);
         const x1 = mzToWorld(tidx.mzMax[idx], state.target.mz, t);
@@ -461,7 +552,8 @@ function render(): void {
       if (!state.cache.has(i)) wanted.push({ idx: i, priority: 1e6 }); // roots always wanted
     }
     state.loader.sync(wanted);
-    state.lastDraw = sel.draw;
+    state.drawItems = sel.draw;
+    state.lastDraw = [...new Set(sel.draw.map((d) => d.idx))]; // unique tile indices, used by picking
     drawGrid(vp, t);
     state.lineDraws = drawWire(vp, t);
   } else state.lineDraws = 0;
@@ -470,6 +562,7 @@ function render(): void {
     state.camera.azimuth, state.camera.elevation, state.camera.distance,
     state.target.mz, state.target.rt, state.lastDraw.length,
     state.ui.gain, state.ui.clampN, state.ui.mode, state.ui.sy, state.ui.sx, state.ui.sz,
+    state.ui.zeroGap,
   ].join(",");
   const viewChanged = sig !== state.camSig;
   state.camSig = sig;
@@ -539,9 +632,8 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
     flatLighting: state.ui.flatLighting,
   };
   const worldPerMz = t.kx * t.sx;
-  const profile = m.spectrum_mode !== "centroid";
   const pxScale = canvas && canvas.clientHeight > 0 ? (2 * Math.tan((45 * Math.PI) / 360)) / canvas.clientHeight : 0;
-  for (const idx of state.lastDraw) {
+  for (const { idx, clip } of state.drawItems) {
     const entry = state.cache!.get(idx);
     if (!entry) continue;
     if (entry.kind === "exact") {
@@ -554,16 +646,14 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
         worldPerMz,
         worldPerSec,
         {
-          profile,
-          joinGap: profile ? m.gap_mz : 0,
-          shoulder: profile ? m.gap_mz / 5 : CENTROID_SHOULDER_MZ,
+          zeroGap: state.ui.zeroGap,
+          hasGhosts: entry.cpu?.hasGhosts ?? false,
           pxScale,
           minWidthOff: state.minWidthOff,
         },
         ui,
         state.grid!.rampTexture,
         HEIGHT,
-        state.camera.distance,
       );
       continue;
     }
@@ -585,7 +675,7 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
       mzToWorld(tidx.mzMin[idx], state.target.mz, t),
       rtToWorld(tidx.rtMin[idx], state.target.rt, t),
       ui,
-      state.camera.distance,
+      clip,
     );
   }
 }
@@ -607,16 +697,16 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
     sy: stretchScale(state.ui.sy),
     flatLighting: state.ui.flatLighting,
   };
-  const profile = m.spectrum_mode !== "centroid";
   const showSmall = settings().showSmallValues;
-  // fade: on-screen width 3 px -> 0, 8 px -> 1
+  // fade on the on-screen width (WIREFRAME_CONFIG.gridFadeStartPx -> 0, gridFadeFullPx -> 1)
   const fadeOf = (worldW: number, cx: number, cz: number): number => {
     const clipW = Math.max(vp[3] * cx + vp[11] * cz + vp[15], 1e-4);
     const pxW = worldW / (pxScale * clipW);
-    return Math.min(Math.max((pxW - 3) / 5, 0), 1);
+    const span = Math.max(1e-3, WIREFRAME_CONFIG.gridFadeFullPx - WIREFRAME_CONFIG.gridFadeStartPx);
+    return Math.min(Math.max((pxW - WIREFRAME_CONFIG.gridFadeStartPx) / span, 0), 1);
   };
   let draws = 0;
-  for (const idx of state.lastDraw) {
+  for (const { idx, clip } of state.drawItems) {
     const entry = state.cache.get(idx);
     if (!entry) continue;
     const originX = mzToWorld(tidx.mzMin[idx], state.target.mz, t);
@@ -625,11 +715,7 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
     const spanZ = (tidx.rtMax[idx] - tidx.rtMin[idx]) * worldPerSec;
     if (entry.kind === "exact") {
       if (!state.showExact || !state.exact || !entry.gpuBuf) continue;
-      const scans = entry.cpu?.scanIds.length ?? 0;
-      const pts = tidx.nPoints[idx] ?? 0;
-      const spacingMz = scans > 0 && pts > 0 ? ((tidx.mzMax[idx] - tidx.mzMin[idx]) * scans) / pts : 0;
-      const fade = fadeOf(spacingMz * worldPerMz, originX + spanX / 2, originZ + spanZ / 2);
-      if (fade < 0.02) continue;
+      // no per-tile test: the shader fades each piece on its own on-screen width
       state.exact.drawLines(
         entry.gpuBuf,
         vp,
@@ -638,15 +724,13 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
         worldPerMz,
         worldPerSec,
         {
-          profile,
-          joinGap: profile ? m.gap_mz : 0,
-          shoulder: profile ? m.gap_mz / 5 : CENTROID_SHOULDER_MZ,
+          zeroGap: state.ui.zeroGap,
+          hasGhosts: entry.cpu?.hasGhosts ?? false,
           pxScale,
         },
         ui,
         state.grid!.rampTexture,
         HEIGHT,
-        state.camera.distance,
         showSmall,
       );
       draws++;
@@ -654,7 +738,8 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
     }
     if (!state.showGrid || entry.gpuLayer === null || !state.grid) continue;
     const cellX = spanX / tidx.gridW[idx];
-    const fade = fadeOf(cellX, originX + spanX / 2, originZ + spanZ / 2);
+    const cellZ = spanZ / Math.max(1, tidx.gridH[idx]);
+    const fade = fadeOf(Math.min(cellX, cellZ), originX + spanX / 2, originZ + spanZ / 2); // closest line spacing
     if (fade < 0.02) continue;
     state.grid.drawLine(
       vp,
@@ -674,7 +759,7 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
       ui,
       fade,
       showSmall,
-      state.camera.distance,
+      clip,
     );
     draws++;
   }
@@ -683,7 +768,8 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
 
 function stickHalfMz(worldPerMz: number): number {
   if (!canvas || canvas.clientHeight === 0) return 0;
-  return (2 * Math.tan((45 * Math.PI) / 360) * state.camera.distance) / canvas.clientHeight / worldPerMz;
+  // the same minimum shoulder width as the vertex shader (THIN_PEAK_CONFIG), at the target distance
+  return (THIN_PEAK_CONFIG.minShoulderPx * 2 * Math.tan((45 * Math.PI) / 360) * state.camera.distance) / canvas.clientHeight / worldPerMz;
 }
 
 function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
@@ -697,6 +783,7 @@ function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
     target: state.target,
     ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy },
     stickHalfMz: stickHalfMz(worldPerMz),
+    zeroGap: state.ui.zeroGap,
     drawList: state.lastDraw,
   };
 }
@@ -806,6 +893,8 @@ function swapFile(newFile: LcmsFile): void {
   const old = state.file;
   if (old && state.cache) state.cache.remap(old.tidx, newFile.tidx, freedGpu);
   state.file = newFile;
+  state.prevRefined = new Set();
+  state.drawItems = [];
   state.target = clampTarget(state.target.mz, state.target.rt, viewMeta());
   if (state.loader) {
     state.loader.dispose();
@@ -924,6 +1013,8 @@ async function installFile(
       state.loader = null;
     }
     state.file = file;
+    state.prevRefined = new Set();
+    state.drawItems = [];
     state.label = label;
     state.storedName = storedName;
     updateLanding();
@@ -958,25 +1049,8 @@ async function installFile(
       }
     }
     if (state.gpu && canvas && !state.inputAttached) {
-      attachCameraInput(canvas, state.camera, cameraHooks());
+      cameraStep = attachCameraInput(canvas, state.camera, cameraHooks());
       state.inputAttached = true;
-    }
-    if (!panelRefresh) {
-      const panelEl = document.querySelector<HTMLElement>("#panel");
-      if (panelEl) {
-        panelRefresh = buildPanel(panelEl, {
-          ui: state.ui,
-          getDetail: () => state.detail,
-          setDetail: (n) => {
-            state.detail = n;
-          },
-          onChange: () => {
-            requestRender();
-            scheduleSave();
-          },
-          onReset: () => resetView(),
-        });
-      }
     }
     const saved = loadView(label); // restore per-file controls + camera (S12 step 4)
     if (saved) {
@@ -987,7 +1061,6 @@ async function installFile(
       state.camera.setDistance(saved.camera.distance);
       state.target = clampTarget(saved.target.mz, saved.target.rt, file.meta);
     }
-    panelRefresh?.();
     infoRefresh?.();
     requestRender();
 }
@@ -1012,7 +1085,6 @@ function cameraHooks() {
       if (axis === "sx") state.ui.sx = v;
       else if (axis === "sy") state.ui.sy = v;
       else state.ui.sz = v;
-      panelRefresh?.();
       scheduleSave();
     },
   };
@@ -1044,6 +1116,8 @@ function closeFile(): void {
   state.storedName = null;
   state.lastGroundCorners = null;
   state.lastDraw = [];
+  state.prevRefined = new Set();
+  state.drawItems = [];
   state.pick = null;
   state.hover = null;
   state.camSig = "";
@@ -1078,7 +1152,7 @@ const buildUi = attachBuildUi({
 
 /* ---------- F2: application menus (PLAN_FINISH D4) ---------- */
 
-function setting(key: "showGridLines" | "showAxisNumbers" | "showInfoPanel" | "showOrientation" | "wireframe" | "showSmallValues" | "showControls") {
+function setting(key: "showGridLines" | "showAxisNumbers" | "showInfoPanel" | "showOrientation" | "wireframe" | "showSmallValues") {
   return (v: boolean): void => {
     saveSettings({ ...settings(), [key]: v });
   };
@@ -1174,7 +1248,6 @@ function transformItems(): MenuItem[] {
     get: () => state.ui.mode === mode,
     choose: () => {
       state.ui.mode = mode;
-      panelRefresh?.();
       requestRender();
       scheduleSave();
     },
@@ -1198,6 +1271,47 @@ function backgroundItems(): MenuItem[] {
   return [...presets, { kind: "action", label: "Custom\u2026", run: pickCustomColour }];
 }
 
+/** View > View controls: the sliders (C++ SlidersMenu), inside the menu. */
+function controlItems(): MenuItem[] {
+  const ui = state.ui;
+  const fmtStretch = (x: number): string => `x${Number(stretchScale(x).toPrecision(3))}`;
+  const fmtPow = (x: number): string => (10 ** x).toPrecision(3);
+  const slider = (
+    label: string,
+    min: number,
+    max: number,
+    step: number,
+    get: () => number,
+    set: (x: number) => void,
+    format: (x: number) => string,
+  ): MenuItem => ({
+    kind: "slider",
+    label,
+    min,
+    max,
+    step,
+    get,
+    set: (x) => {
+      set(x);
+      requestRender();
+      scheduleSave();
+    },
+    format,
+    enabled: () => state.file !== null,
+  });
+  return [
+    slider("m/z stretch", -10, 10, 0.1, () => ui.sx, (x) => (ui.sx = x), fmtStretch),
+    slider("Time stretch", -10, 10, 0.1, () => ui.sz, (x) => (ui.sz = x), fmtStretch),
+    slider("Intensity stretch", -10, 10, 0.1, () => ui.sy, (x) => (ui.sy = x), fmtStretch),
+    { kind: "separator" },
+    slider("Intensity gain", 0, 4, 0.01, () => Math.log10(ui.gain), (x) => (ui.gain = 10 ** x), fmtPow),
+    slider("Max peak height", -3, 0, 0.01, () => Math.log10(ui.clampN), (x) => (ui.clampN = 10 ** x), fmtPow),
+    { kind: "separator" },
+    slider("Zero gap (m/z)", 0, 5, 0.05, () => ui.zeroGap, (x) => (ui.zeroGap = x), (x) => (x === 0 ? "off" : x.toFixed(2))),
+    slider("Amount of detail", 1, 10, 1, () => state.detail, (x) => (state.detail = x), (x) => String(x)),
+  ];
+}
+
 function viewItems(): MenuItem[] {
   return [
     {
@@ -1205,7 +1319,6 @@ function viewItems(): MenuItem[] {
       label: "Reset view",
       run: () => {
         resetView();
-        panelRefresh?.();
         requestRender();
         scheduleSave();
       },
@@ -1226,7 +1339,6 @@ function viewItems(): MenuItem[] {
       get: () => state.ui.flatLighting,
       set: (v) => {
         state.ui.flatLighting = v;
-        panelRefresh?.();
         requestRender();
         scheduleSave();
       },
@@ -1235,7 +1347,7 @@ function viewItems(): MenuItem[] {
     { kind: "separator" },
     { kind: "submenu", label: "Background colour", items: backgroundItems },
     { kind: "separator" },
-    { kind: "check", label: "View controls", get: () => settings().showControls, set: setting("showControls") },
+    { kind: "submenu", label: "View controls", items: controlItems },
   ];
 }
 
@@ -1350,8 +1462,6 @@ function wireUi(): void {
 }
 
 function applyPanelVisibility(): void {
-  const panelEl = document.querySelector<HTMLElement>("#panel");
-  if (panelEl) panelEl.hidden = !settings().showControls;
   const infoEl = document.querySelector<HTMLElement>("#infopanel");
   if (infoEl) infoEl.hidden = !settings().showInfoPanel;
 }
@@ -1424,6 +1534,9 @@ declare global {
       queued: number;
       bytes: number;
       draw: number;
+      drawTiles: number;
+      evictions: number;
+      installs: number;
       lineDraws: number;
       scans: number;
       tiles: number;
@@ -1442,6 +1555,7 @@ declare global {
     lcmsSetWireframe: (on: boolean) => void;
     lcmsCompareWire: () => Promise<{ changed: number; darkLinePixels: number }>;
     lcmsGridFreeLayers: () => number;
+    lcmsAxesLayout: () => { mzLines: number[]; rtLines: number[]; labels: unknown[]; titles: unknown[] } | null;
     lcmsSaveCopy: () => boolean;
   }
 }
@@ -1455,6 +1569,7 @@ window.lcmsUi = new Proxy(state.ui, {
 });
 /** F10: wheel zoom in then out, one notch per frame; flags frames whose
  * non-background fraction differs from BOTH neighbours by more than 0.08. */
+window.lcmsAxesLayout = () => lastAxesLayout;
 window.lcmsZoomProbe = async (notches: number) => {
   const el = document.querySelector<HTMLCanvasElement>("#gl")!;
   const fracs: number[] = [];
@@ -1534,51 +1649,48 @@ function probeOffset(line: [number, number], faceCenter: [number, number]): { li
 /** F9 test/debug helper: pick one visible wire segment and a face sample just inside it. */
 window.lcmsWireProbe = (): { line: [number, number]; face: [number, number] } | null => {
   if (!state.file || !state.cache) return null;
-  const m = state.file.meta;
   const tidx = state.file.tidx;
-  const profile = m.spectrum_mode !== "centroid";
-  const joinGap = profile ? m.gap_mz : 0;
-  if (joinGap > 0) {
-    for (const idx of state.lastDraw) {
-      const entry = state.cache.get(idx);
-      if (!entry || entry.kind !== "exact" || entry.gpuBuf === null) continue;
-      const cpu = entry.cpu;
-      const mz = cpu?.mz;
-      const instances = cpu?.instances;
-      const scanOff = cpu?.scanOff;
-      const scanCount = cpu?.scanCount;
-      if (!mz || !instances || !scanOff || !scanCount) continue;
-      const rtMinAbs = tidx.rtMin[idx];
-      for (let s = 0; s < scanCount.length; s++) {
-        const count = scanCount[s];
-        if (count < 2) continue;
-        const off = scanOff[s];
-        for (let i = 0; i + 1 < count; i++) {
-          const a = mz[off + i];
-          const b = mz[off + i + 1];
-          if (!(b > a && b - a <= joinGap * 1.5)) continue;
-          const pa = (off + i + 1) * 4;
-          const pb = (off + i + 2) * 4;
+  for (const idx of state.lastDraw) {
+    const entry = state.cache.get(idx);
+    if (!entry || entry.kind !== "exact" || entry.gpuBuf === null) continue;
+    const cpu = entry.cpu;
+    const mz = cpu?.mz;
+    const instances = cpu?.instances;
+    const scanOff = cpu?.scanOff;
+    const scanCount = cpu?.scanCount;
+    const instOff = cpu?.instOff;
+    if (!mz || !instances || !scanOff || !scanCount) continue;
+    if (!instOff) continue;
+    const rtMinAbs = tidx.rtMin[idx];
+    for (let s = 0; s < scanCount.length; s++) {
+      const count = scanCount[s];
+      if (count < 2) continue;
+      const off = scanOff[s];
+      for (let i = 0; i + 1 < count; i++) {
+        const a = mz[off + i];
+        const b = mz[off + i + 1];
+        if (!(b > a && (state.ui.zeroGap <= 0 || b - a <= state.ui.zeroGap))) continue;
+        const pa = (instOff[s] + i) * 4;
+        const pb = pa + 4;
           const t0 = instances[pa + 2] + rtMinAbs;
-          const t1 = instances[pa + 3] + rtMinAbs;
-          if (!(t1 > t0)) continue;
-          const yA = heightWorld(instances[pa + 1]);
-          const yB = heightWorld(instances[pb + 1]);
-          if (Math.max(yA, yB) < HEIGHT * 0.005) continue;
-          const mzMid = (a + b) / 2;
-          const rtMid = (t0 + t1) / 2;
-          const yMid = (yA + yB) / 2;
-          const candidates: [[number, number, number], [number, number, number]][] = [
-            [[a, rtMid, yA], [mzMid, rtMid, yMid]], // the start edge across the scan slice
-            [[mzMid, t0, yMid], [mzMid, rtMid, yMid]], // the front edge along the joined segment
-          ];
-          for (const [lp, fp] of candidates) {
-            const line = window.lcmsProject(lp[0], lp[1], lp[2]);
-            const faceCenter = window.lcmsProject(fp[0], fp[1], fp[2]);
-            if (!line || !faceCenter) continue;
-            const probe = probeOffset(line, faceCenter);
-            if (probe) return probe;
-          }
+        const t1 = instances[pa + 3] + rtMinAbs;
+        if (!(t1 > t0)) continue;
+        const yA = heightWorld(instances[pa + 1]);
+        const yB = heightWorld(instances[pb + 1]);
+        if (Math.max(yA, yB) < HEIGHT * 0.005) continue;
+        const mzMid = (a + b) / 2;
+        const rtMid = (t0 + t1) / 2;
+        const yMid = (yA + yB) / 2;
+        const candidates: [[number, number, number], [number, number, number]][] = [
+          [[a, rtMid, yA], [mzMid, rtMid, yMid]], // the start edge across the scan slice
+          [[mzMid, t0, yMid], [mzMid, rtMid, yMid]], // the front edge along the joined segment
+        ];
+        for (const [lp, fp] of candidates) {
+          const line = window.lcmsProject(lp[0], lp[1], lp[2]);
+          const faceCenter = window.lcmsProject(fp[0], fp[1], fp[2]);
+          if (!line || !faceCenter) continue;
+          const probe = probeOffset(line, faceCenter);
+          if (probe) return probe;
         }
       }
     }
@@ -1712,6 +1824,9 @@ window.lcmsStats = () => ({
   queued: state.loader?.pending ?? 0,
   bytes: state.loader?.bytesFetched ?? 0,
   draw: state.lastDraw.length,
+  drawTiles: state.drawItems.length,
+  evictions: state.evictions,
+  installs: state.installs,
   renderMs: state.lastRenderMs,
   lineDraws: state.lineDraws,
   scans: state.file?.scans.scanCount ?? 0,

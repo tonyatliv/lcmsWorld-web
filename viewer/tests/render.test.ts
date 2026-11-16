@@ -1,15 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { rampTextureData, tOf, GRID_W, GRID_H, HEIGHT } from "../src/render/GridRenderer.ts";
+import { tOf, GRID_W, GRID_H, HEIGHT } from "../src/render/GridRenderer.ts";
+import { RAMP_SIZE, rampRgba } from "../src/render/rampData.ts";
 
 describe("colour ramp", () => {
-  const px = rampTextureData();
-  it("is 256 RGBA8 with opaque alpha", () => {
-    expect(px.length).toBe(256 * 4);
-    for (let i = 0; i < 256; i++) expect(px[i * 4 + 3]).toBe(255);
+  const px = rampRgba();
+  it("is 512 RGBA8 with opaque alpha", () => {
+    expect(px.length).toBe(RAMP_SIZE * 4);
+    expect(px.length).toBe(512 * 4);
+    for (let i = 0; i < RAMP_SIZE; i++) expect(px[i * 4 + 3]).toBe(255);
   });
-  it("runs dark blue (low) to white (high)", () => {
-    expect(px[0] < 30 && px[2] > 40).toBe(true);
-    expect(px[255 * 4] > 250 && px[255 * 4 + 1] > 250 && px[255 * 4 + 2] > 250).toBe(true);
+  it("starts at the C++ base colour", () => {
+    expect([px[0], px[1], px[2]]).toEqual([0x94, 0xa5, 0xbc]);
   });
 });
 

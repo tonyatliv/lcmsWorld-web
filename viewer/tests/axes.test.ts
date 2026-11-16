@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { OrbitCamera } from "../src/camera/OrbitCamera.ts";
 import { makeTransform } from "../src/coords.ts";
-import { layoutAxes, visibleRegion, type AxesInput } from "../src/ui/axes.ts";
+import { layoutAxes, resetAxesState, visibleRegion, type AxesInput } from "../src/ui/axes.ts";
 import type { Meta } from "../src/format/meta.ts";
 
 const meta = {
@@ -38,6 +38,7 @@ function project(cam: OrbitCamera, mz: number, rt: number): [number, number] {
 }
 
 describe("layoutAxes", () => {
+  beforeEach(() => resetAxesState());
   it("(a) whole data area in view: numbers lie near the projected near edges", () => {
     const cam = new OrbitCamera();
     cam.setDistance(3);

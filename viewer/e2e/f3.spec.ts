@@ -26,7 +26,7 @@ test.describe("F3 information panel", () => {
     page,
   }) => {
     // known-exact point decoded from small.mzML (S5 exactness demo)
-    test.setTimeout(500_000);
+    test.setTimeout(1_400_000);
     await page.goto("/?url=/fixtures/small.lcms");
     await waitStreamed(page);
     const rt150 = await page.evaluate(() => {
@@ -34,18 +34,20 @@ test.describe("F3 information panel", () => {
       const rt = s.file!.scans.rt[150];
       s.target = { mz: 240.04, rt };
       s.camera.distance = 1.2;
+      s.detail = 10; // revision 2 selector: exact tiles at this zoom need detail 10
       window.lcmsUi.gain = 1;
       return rt;
     });
-    // only the exact tile containing the probe point must be resident (full
-    // settle at this zoom would take minutes on this VM; see s9/s12 notes)
+    // the probe tile arrives near the end of the exact drain: at d=1.2,
+    // detail 10 the wanted set is ~160 tiles and this VM installs ~0.3/s
+    // (window-filling swiftshader redraw per tile), so ~9 min of allowance.
     await page.waitForFunction(
       ([mz, rt]: [number, number]) => {
         const r = window.lcmsPickAt(mz, rt, 0);
         return r !== null && r.exact;
       },
       [240.04, rt150],
-      { timeout: 300_000 },
+      { timeout: 900_000 },
     );
     expect(await page.evaluate(() => window.lcmsStats().exact)).toBeGreaterThan(0);
 

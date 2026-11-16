@@ -24,6 +24,10 @@
       .menu-label { flex: 1; }
       .menu-shortcut { opacity: .65; margin-left: 18px; font-size: 12px; }
       .menu-arrow { margin-left: 12px; }
+      .menu-slider { cursor: default; }
+      .menu-slider .menu-label { min-width: 120px; }
+      .menu-slider input[type="range"] { width: 150px; margin: 0 8px; vertical-align: middle; }
+      .menu-value { display: inline-block; width: 52px; text-align: right; font: 12px monospace; }
       .menu-sep { border-top: 1px solid color-mix(in srgb, var(--bg) 65%, var(--ink) 35%); margin: 4px 6px; }
       /* build progress bar (under the menu bar, hidden when idle) */
       #buildbar { display: none; gap: 8px; align-items: center; padding: 3px 8px; background: color-mix(in srgb, var(--bg) 94%, var(--ink) 6%); font: 12px monospace; }
@@ -50,13 +54,6 @@
       #stored { font: 12px monospace; }
       #stored:empty { display: none; }
       /* floating view-controls panel */
-      #panel { position: absolute; left: 8px; top: 8px; z-index: 5; background: color-mix(in srgb, var(--bg) 84%, transparent); border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 6px; padding: 4px 10px 8px; max-width: 330px; }
-      #panel[hidden] { display: none; }
-      #panel summary { cursor: pointer; font: 12px monospace; color: var(--ink); }
-      .ctl { display: block; font: 12px monospace; margin: 5px 0; color: var(--ink); }
-      .ctl > span:first-child { display: inline-block; width: 118px; }
-      .ctl input[type="range"] { width: 130px; vertical-align: middle; }
-      .ctl .val { display: inline-block; width: 52px; text-align: right; color: var(--ink); }
       /* information panel (F3) */
       .ip-sec { margin: 0 0 10px; }
       .ip-sec h3 { margin: 0 0 4px; font: 600 12px system-ui, sans-serif; text-transform: uppercase; opacity: .75; }
@@ -97,7 +94,6 @@
         <canvas id="gl"></canvas>
         <div id="axes"></div>
         <div id="banner" hidden><span id="banner-text"></span><button id="banner-close" type="button">Dismiss</button></div>
-        <div id="panel" hidden></div>
         <div id="landing">
           <p class="drop">Drop an mzML or .lcms file here</p>
           <div class="row">

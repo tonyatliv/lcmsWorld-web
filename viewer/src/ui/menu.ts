@@ -12,6 +12,18 @@ export type MenuItem =
   | { kind: "check"; label: string; get(): boolean; set(v: boolean): void; enabled?(): boolean }
   | { kind: "radio"; label: string; group: string; get(): boolean; choose(): void }
   | { kind: "submenu"; label: string; items(): MenuItem[] }
+  /** a slider inside the menu; the menu stays open while it is used */
+  | {
+      kind: "slider";
+      label: string;
+      min: number;
+      max: number;
+      step: number;
+      get(): number;
+      set(v: number): void;
+      format(v: number): string;
+      enabled?(): boolean;
+    }
   | { kind: "separator" };
 
 export interface TopMenu {
@@ -32,7 +44,7 @@ interface Level {
 }
 
 function isEnabled(item: MenuItem): boolean {
-  if (item.kind === "check" || item.kind === "action") return item.enabled?.() ?? true;
+  if (item.kind === "check" || item.kind === "action" || item.kind === "slider") return item.enabled?.() ?? true;
   return true;
 }
 
@@ -92,6 +104,9 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
   const rebuildLevel = (level: Level): void => {
     const idx = stack.indexOf(level);
     if (idx < 0) return;
+    // any submenu opened beneath this level must go with it: truncating the
+    // stack alone left the submenu's popup on screen with no owner (G-fix3)
+    closeDeeperThan(level);
     let items: MenuItem[];
     if (idx === 0) {
       items = menus[openTop].items();
@@ -111,7 +126,20 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
   const onLevelKey = (e: KeyboardEvent, level: Level): void => {
     const idx = stack.indexOf(level);
     const enabledRows = level.rows.filter((r) => isEnabled(r.item));
-    const focused = level.rows.find((r) => r.el === document.activeElement);
+    const focused = level.rows.find((r) => r.el === document.activeElement || r.el.contains(document.activeElement));
+    // Left/Right on a slider row move the slider by one step
+    if (focused?.item.kind === "slider" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      const it = focused.item;
+      const v = Math.min(it.max, Math.max(it.min, it.get() + (e.key === "ArrowRight" ? it.step : -it.step)));
+      it.set(v);
+      const inp = focused.el.querySelector("input");
+      if (inp) inp.value = String(it.get());
+      const val = focused.el.querySelector(".menu-value");
+      if (val) val.textContent = it.format(it.get());
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const move = (d: number): void => {
       if (enabledRows.length === 0) return;
       const at = focused ? enabledRows.indexOf(focused) : -1;
@@ -194,6 +222,25 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
       textSpan.className = "menu-label";
       textSpan.textContent = item.label;
       row.append(markSpan, textSpan);
+      if (item.kind === "slider") {
+        row.classList.add("menu-slider");
+        const inp = document.createElement("input");
+        inp.type = "range";
+        inp.min = String(item.min);
+        inp.max = String(item.max);
+        inp.step = String(item.step);
+        inp.value = String(item.get());
+        inp.disabled = !enabled;
+        inp.tabIndex = -1;
+        const val = document.createElement("span");
+        val.className = "menu-value";
+        val.textContent = item.format(item.get());
+        inp.addEventListener("input", () => {
+          item.set(Number(inp.value));
+          val.textContent = item.format(item.get());
+        });
+        row.append(inp, val);
+      }
       if (item.kind === "action" && item.shortcut) {
         const sc = document.createElement("span");
         sc.className = "menu-shortcut";

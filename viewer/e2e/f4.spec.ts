@@ -38,15 +38,50 @@ async function toggleMenuItem(page: import("@playwright/test").Page, label: stri
 async function settled(page: import("@playwright/test").Page): Promise<void> {
   for (let round = 0; round < 10; round++) {
     await waitStreamed(page);
+    const f0 = await page.evaluate(() => window.lcmsState.frame);
     // the self-assign is the point: the lcmsUi proxy set handler calls requestRender
     // eslint-disable-next-line no-self-assign
     await page.evaluate(() => { window.lcmsUi.flatLighting = window.lcmsUi.flatLighting; });
-    const now = await page.evaluate(() => { const s = window.lcmsStats(); return `${s.grid}|${s.exact}|${s.draw}`; });
+    // under load the rAF may lag: wait for that render to actually happen,
+    // then compare after it, not before it
+    await page.waitForFunction((f) => window.lcmsState.frame > f, f0, { timeout: 120_000 });
+    const statStr = () =>
+      page.evaluate(() => {
+        const s = window.lcmsStats();
+        return `${s.grid}|${s.exact}|${s.draw}|${s.inFlight}|${s.queued}`;
+      });
+    const now = await statStr();
     await page.waitForTimeout(400);
-    const again = await page.evaluate(() => { const s = window.lcmsStats(); return `${s.grid}|${s.exact}|${s.draw}`; });
-    if (now === again) return;
+    const again = await statStr();
+    if (now === again && (await compositorFresh(page))) return;
   }
   throw new Error("scene never settled after forced re-renders");
+}
+
+// G1 flake fix: under load the swiftshader compositor can lag the page by
+// seconds, so a screenshot can still show an older frame. Prove the composited
+// picture is the current one: toggle flatLighting (a visible shading change),
+// wait for the screenshot to change, toggle back, wait for it to match the
+// pre-toggle bytes. Returns false if that never happens (settled retries).
+async function compositorFresh(page: import("@playwright/test").Page): Promise<boolean> {
+  const canvas = page.locator("#gl");
+  const base = await canvas.screenshot();
+  await page.evaluate(() => {
+    document.documentElement.dataset.flat0 = String(window.lcmsState.ui.flatLighting);
+    window.lcmsUi.flatLighting = !window.lcmsState.ui.flatLighting;
+  });
+  let changed = false;
+  for (let i = 0; i < 12 && !changed; i++) {
+    await page.waitForTimeout(1000);
+    if (Buffer.compare(await canvas.screenshot(), base) !== 0) changed = true;
+  }
+  if (!changed) return false;
+  await page.evaluate(() => { window.lcmsUi.flatLighting = document.documentElement.dataset.flat0 !== "false"; });
+  for (let i = 0; i < 12; i++) {
+    await page.waitForTimeout(1000);
+    if (Buffer.compare(await canvas.screenshot(), base) === 0) return true;
+  }
+  return false;
 }
 
 test.describe("F4 grid lines + axis numbering", () => {

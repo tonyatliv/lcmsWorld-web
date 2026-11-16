@@ -29,7 +29,6 @@ test("defaults when nothing is stored", () => {
   expect(s).toEqual(DEFAULT_SETTINGS);
   expect(s.wireframe).toBe(true);
   expect(s.showSmallValues).toBe(false);
-  expect(s.showControls).toBe(false);
   expect(s.background).toBe("#e6e7e9");
 });
 
@@ -39,13 +38,11 @@ test("round trip: saved values are read back", () => {
     showGridLines: false,
     wireframe: false,
     background: "#14161a",
-    showControls: true,
   });
   const s = loadSettings();
   expect(s.showGridLines).toBe(false);
   expect(s.wireframe).toBe(false);
   expect(s.background).toBe("#14161a");
-  expect(s.showControls).toBe(true);
   expect(s.showInfoPanel).toBe(true); // untouched default survives
 });
 

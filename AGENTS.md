@@ -5,7 +5,7 @@ This project is built stage by stage from `PLAN.md`. That file is the single sou
 ## Current work
 
 The MVP stages S0–S15 of `PLAN.md` are complete, and most of `PLAN_FINISH.md` (F0–F13).
-**Current work is `PLAN_FIX2.md`, stages G0–G4**, which takes priority over both. For the
+`PLAN_FIX2.md` (G0–G4) is also complete. `PLAN_FIX4.md` (H0–H5) is also complete. `PLAN_FIX5.md` (J0–J4) is also complete. **Current work is `PLAN_SERVER.md`, stages K0–K8**; these take priority over all earlier plans. `PLAN_ANNOTATIONS.md` (M0–M5) is a separate plan, run only when the user asks for it. For the
 older plan, `PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
 decisions that stage names. `PLAN.md` remains the reference for the file format, the builder
 and the viewer architecture.

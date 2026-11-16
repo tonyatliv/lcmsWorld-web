@@ -37,6 +37,8 @@ export interface ExactTile {
   scans: ExactScan[];
   mz: Float64Array;
   intensity: Float32Array;
+  ghostMz: Float64Array | null;
+  ghostIntensity: Float32Array | null;
 }
 
 export function decodeExactTile(payload: Uint8Array): ExactTile {
@@ -67,13 +69,24 @@ export function decodeExactTile(payload: Uint8Array): ExactTile {
   }
   const dataStart = Math.ceil(recordsEnd / 8) * 8;
   const need = dataStart + 8 * nPoints + 4 * nPoints;
-  if (payload.byteLength !== need) {
-    throw new FormatError(`exact: ${payload.byteLength} bytes, expected ${need}`);
+  const ghostStart = Math.ceil(need / 8) * 8;
+  const needGhost = ghostStart + 12 * nScans;
+  if (payload.byteLength !== need && payload.byteLength !== needGhost) {
+    throw new FormatError(`exact: ${payload.byteLength} bytes, expected ${need} or ${needGhost}`);
   }
   const mz = new Float64Array(nPoints);
   for (let i = 0; i < nPoints; i++) mz[i] = v.getFloat64(dataStart + 8 * i, true);
   const intStart = dataStart + 8 * nPoints;
   const intensity = new Float32Array(nPoints);
   for (let i = 0; i < nPoints; i++) intensity[i] = v.getFloat32(intStart + 4 * i, true);
-  return { scans, mz, intensity };
+  let ghostMz: Float64Array | null = null;
+  let ghostIntensity: Float32Array | null = null;
+  if (payload.byteLength === needGhost && nScans > 0) {
+    ghostMz = new Float64Array(nScans);
+    ghostIntensity = new Float32Array(nScans);
+    for (let i = 0; i < nScans; i++) ghostMz[i] = v.getFloat64(ghostStart + 8 * i, true);
+    const gi = ghostStart + 8 * nScans;
+    for (let i = 0; i < nScans; i++) ghostIntensity[i] = v.getFloat32(gi + 4 * i, true);
+  }
+  return { scans, mz, intensity, ghostMz, ghostIntensity };
 }

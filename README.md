@@ -6,6 +6,8 @@ the C++ lcmsWorld viewer. `PLAN.md` is the single source of truth; stage history
 
 Setting up a computer for the first time: see [SETUP.md](SETUP.md).
 
+.lcms files built before 2026-11-15 still open, but must be rebuilt to get seamless joins at tile boundaries.
+
 ## Build and run (quick reference)
 
 All commands run inside WSL from `~/dev/lcmsworld-web`.

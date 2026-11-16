@@ -13,7 +13,6 @@ export interface AppSettings {
   wireframe: boolean;
   showSmallValues: boolean;
   background: string;
-  showControls: boolean;
 }
 
 export const SETTINGS_KEY = "lcmsworld.settings";
@@ -26,7 +25,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wireframe: true,
   showSmallValues: false,
   background: "#e6e7e9",
-  showControls: false,
 };
 
 export const BACKGROUND_PRESETS: { label: string; value: string }[] = [
@@ -56,7 +54,6 @@ function sanitize(raw: unknown): AppSettings {
     "showOrientation",
     "wireframe",
     "showSmallValues",
-    "showControls",
   ] as const) {
     if (typeof src[key] === "boolean") out[key] = src[key] as boolean;
   }

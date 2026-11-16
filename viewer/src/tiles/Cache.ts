@@ -7,7 +7,7 @@ export interface CacheEntry {
   kind: "grid" | "exact";
   firstChild: number;
   childCount: number;
-  lastDrawnFrame: number;
+  lastUsedFrame: number;
   gpuLayer: number | null; // grid: array-texture layer
   gpuBuf: TileBuffers | null; // exact: per-tile VAO/VBO
   gpuBytes: number;
@@ -19,6 +19,9 @@ export interface CacheBudgets {
   maxGridLayers: number;
   maxExactBytes: number;
 }
+
+/** E1/G1: a tile used within the last KEEP_FRAMES frames is never evicted. */
+export const KEEP_FRAMES = 30;
 
 /**
  * Resident tile set with pinned roots and B7 budgets (grid = layer count,
@@ -63,9 +66,9 @@ export class TileCache {
     return this.entries.get(idx);
   }
 
-  markDrawn(idx: number): void {
+  markUsed(idx: number): void {
     const e = this.entries.get(idx);
-    if (e) e.lastDrawnFrame = this.frame;
+    if (e) e.lastUsedFrame = this.frame;
   }
 
   beginFrame(frame: number): void {
@@ -73,11 +76,11 @@ export class TileCache {
   }
 
   /** Install a completed fetch (idempotent). */
-  insert(entry: Omit<CacheEntry, "lastDrawnFrame" | "gpuBytes">): void {
+  insert(entry: Omit<CacheEntry, "lastUsedFrame" | "gpuBytes">): void {
     if (this.entries.has(entry.idx)) return;
     const gpuBytes =
       entry.kind === "grid" ? 128 * 64 * 4 + 64 * 4 : entry.cpu?.instances?.byteLength ?? 0;
-    const full: CacheEntry = { ...entry, gpuBytes, lastDrawnFrame: this.frame };
+    const full: CacheEntry = { ...entry, gpuBytes, lastUsedFrame: this.frame };
     this.entries.set(entry.idx, full);
     if (entry.kind === "grid") this.gridLayersUsed++;
     else this.exactBytesUsed += gpuBytes;
@@ -132,7 +135,7 @@ export class TileCache {
    * children (roots are pinned) until `used + need <= budget * 0.9` for each
    * requested kind. `need` is what the caller wants to allocate: without it a
    * kind is only freed when it is already over budget (freeing down to 90 %).
-   * Tiles drawn in the current or previous frame are never evicted. If too
+   * Tiles used within the last 30 frames are never evicted (G1/E1). If too
    * little can be freed the caller's allocation still fails; the caller then
    * drops the tile and asks the loader to back off (no fetch loop).
    */
@@ -150,9 +153,9 @@ export class TileCache {
       (e) =>
         !isRoot(e.idx) &&
         !this.hasResidentChildren(e) &&
-        e.lastDrawnFrame < this.frame - 1, // drawn this or last frame: pinned (F1/R5)
+        e.lastUsedFrame < this.frame - KEEP_FRAMES, // used within 30 frames: pinned (E1/G1)
     );
-    candidates.sort((a, b) => a.lastDrawnFrame - b.lastDrawnFrame);
+    candidates.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
     for (const e of candidates) {
       const gridOk = this.gridLayersUsed + gNeed <= this.budgets.maxGridLayers * 0.9;
       const exactOk = this.exactBytesUsed + eNeed <= this.budgets.maxExactBytes * 0.9;

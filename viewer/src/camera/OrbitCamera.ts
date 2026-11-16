@@ -12,9 +12,26 @@ export const MIN_DISTANCE = 0.001; // deep enough to frame single data points (C
 export const MAX_DISTANCE = 100;
 
 export class OrbitCamera {
-  distance = 3;
+  private _distance = 3;
   azimuth = 0;
   elevation = 0.7;
+  /** wheel zoom animates toward this (setDistance and direct assignment move it instantly) */
+  distanceTarget = 3;
+  private animating = false;
+
+  get distance(): number {
+    return this._distance;
+  }
+
+  /**
+   * Assigning the distance from outside (tests, hooks) is an instant move and
+   * retargets the smooth zoom; only stepZoom (animating = true) moves it
+   * mid-animation.
+   */
+  set distance(d: number) {
+    this._distance = d;
+    if (!this.animating) this.distanceTarget = d;
+  }
 
   setElevation(e: number): void {
     this.elevation = Math.min(Math.max(e, MIN_ELEVATION), MAX_ELEVATION);
@@ -31,7 +48,26 @@ export class OrbitCamera {
 
   /** Multiplicative wheel zoom toward the target (S7: multiplicative). */
   zoomBy(factor: number): void {
-    this.setDistance(this.distance * factor);
+    this.setDistance(this._distance * factor);
+  }
+
+  /** Multiplicative wheel zoom that ANIMATES the distance toward the new
+   * value (G-fix3: notch-by-notch wheel zoom was jarring). */
+  zoomToward(factor: number): void {
+    this.distanceTarget = Math.min(Math.max(this.distanceTarget * factor, MIN_DISTANCE), MAX_DISTANCE);
+  }
+
+  /** Advance the smooth zoom; true while still animating. Call each frame. */
+  stepZoom(): boolean {
+    const delta = this.distanceTarget - this._distance;
+    if (Math.abs(delta) < this.distanceTarget * 1e-4) {
+      this._distance = this.distanceTarget;
+      return false;
+    }
+    this.animating = true;
+    this._distance += delta * 0.2;
+    this.animating = false;
+    return true;
   }
 
   eye(): vec3 {

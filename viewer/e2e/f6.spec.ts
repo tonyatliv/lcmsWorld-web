@@ -105,15 +105,14 @@ test.describe("F6 stretch shortcuts (D3)", () => {
     expect(scrolled).toEqual([0, 0, 0]);
   });
 
-  test("the slider panel follows the keyboard changes", async ({ page }) => {
+  test("the View controls sliders follow the keyboard changes", async ({ page }) => {
     await page.goto("/?url=/fixtures/small.lcms");
     await waitStreamed(page);
-    await page.evaluate(() => {
-      document.querySelector<HTMLElement>("#panel")!.hidden = false; // show the controls panel
-    });
     await page.keyboard.press("Control+ArrowUp"); // intensity stretch up
-    // panel slider order: m/z, time, intensity; read the intensity input
-    const val = await page.evaluate(() => Number(document.querySelectorAll("#panel input[type=range]")[2].value));
+    await page.click('.menu-top:has-text("View")');
+    await page.click('.menu-row:has-text("View controls")');
+    // slider order: m/z, time, intensity; read the intensity input
+    const val = await page.evaluate(() => Number(document.querySelectorAll<HTMLInputElement>(".menu-slider input[type=range]")[2].value));
     expect(val).toBeGreaterThan(0);
   });
 });

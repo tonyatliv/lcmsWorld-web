@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { TileCache, type CacheEntry } from "../src/tiles/Cache.ts";
+import { KEEP_FRAMES, TileCache, type CacheEntry } from "../src/tiles/Cache.ts";
 import type { TileIndex } from "../src/format/tidx.ts";
 
-function gridEntry(idx: number): Omit<CacheEntry, "lastDrawnFrame" | "gpuBytes"> {
+function gridEntry(idx: number): Omit<CacheEntry, "lastUsedFrame" | "gpuBytes"> {
   return {
     idx,
     kind: "grid",
@@ -16,46 +16,68 @@ function gridEntry(idx: number): Omit<CacheEntry, "lastDrawnFrame" | "gpuBytes">
 }
 
 describe("TileCache.evict with `need` (F1/R5)", () => {
-  it("9th tile at budget 8 evicts oldest undrawn tiles down to 90 %", () => {
+  it("9th tile at budget 8 evicts oldest unused tiles down to 90 %", () => {
     const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
     for (let i = 0; i < 8; i++) cache.insert(gridEntry(i));
-    cache.beginFrame(10);
-    for (let i = 1; i < 8; i++) cache.markDrawn(i); // tile 0 undrawn this frame
+    cache.beginFrame(41); // 41 > KEEP_FRAMES: the insert-time frame is old enough
+    for (let i = 1; i < 8; i++) cache.markUsed(i); // tile 0 unused since frame 0
     const freed: number[] = [];
     cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
-    // only tile 0 is evictable (drawn this frame pins the rest); the goal
-    // used + 1 <= 7.2 wants two frees but only one is legal
-    expect(freed).toEqual([0]); // oldest undrawn, and the only freeable tile
+    // only tile 0 is evictable (used within the last 30 frames pins the rest);
+    // the goal used + 1 <= 7.2 wants two frees but only one is legal
+    expect(freed).toEqual([0]); // oldest unused, and the only freeable tile
     expect(cache.gridLayers).toBe(7);
     expect(cache.has(0)).toBe(false);
   });
 
-  it("all 8 drawn this frame -> nothing evicted", () => {
+  it("all 8 used this frame -> nothing evicted", () => {
     const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
     for (let i = 0; i < 8; i++) cache.insert(gridEntry(i));
-    cache.beginFrame(10);
-    for (let i = 0; i < 8; i++) cache.markDrawn(i);
+    cache.beginFrame(41);
+    for (let i = 0; i < 8; i++) cache.markUsed(i);
     const freed: number[] = [];
     cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
     expect(freed).toEqual([]);
     expect(cache.gridLayers).toBe(8);
   });
 
-  it("tiles drawn in the previous frame are also pinned", () => {
+  it("tiles used 30 frames ago are also pinned (E1/G1, was: previous frame)", () => {
     const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
     for (let i = 0; i < 8; i++) cache.insert(gridEntry(i));
     cache.beginFrame(10);
-    for (let i = 0; i < 8; i++) cache.markDrawn(i); // drawn in frame 10
-    cache.beginFrame(11); // now frame 10 is "previous"
-    const freed: number[] = [];
+    for (let i = 0; i < 8; i++) cache.markUsed(i); // used in frame 10
+    cache.beginFrame(11); // 1 frame later: pinned
+    let freed: number[] = [];
     cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
     expect(freed).toEqual([]);
+    cache.beginFrame(10 + KEEP_FRAMES); // exactly 30 frames: still pinned
+    freed = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([]);
+  });
+
+  it("a tile marked used 10 frames ago is not evicted; 31 frames later it is", () => {
+    const cache = new TileCache({ maxGridLayers: 1, maxExactBytes: 1 << 30 });
+    cache.insert(gridEntry(0)); // frame 0
+    cache.beginFrame(10);
+    cache.markUsed(0); // used 0 frames ago
+    let freed: number[] = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([]); // used 0 frames ago
+    cache.beginFrame(20); // now used 10 frames ago: inside the 30-frame window
+    freed = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([]);
+    cache.beginFrame(41); // now used 31 frames ago: evictable
+    freed = [];
+    cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([0]);
   });
 
   it("without `need`, a kind at or under budget is not touched (old behaviour)", () => {
     const cache = new TileCache({ maxGridLayers: 8, maxExactBytes: 1 << 30 });
     for (let i = 0; i < 7; i++) cache.insert(gridEntry(i));
-    cache.beginFrame(10);
+    cache.beginFrame(41);
     const freed: number[] = [];
     cache.evict(() => false, (e) => freed.push(e.idx));
     expect(freed).toEqual([]);
@@ -66,7 +88,7 @@ describe("TileCache.evict with `need` (F1/R5)", () => {
     const cache = new TileCache({ maxGridLayers: 4, maxExactBytes: 1 << 30 });
     for (let i = 0; i < 4; i++) cache.insert({ ...gridEntry(i), firstChild: 100, childCount: 1 });
     cache.insert({ ...gridEntry(100), firstChild: 0, childCount: 0 }); // child of all four
-    cache.beginFrame(10);
+    cache.beginFrame(41);
     const freed: number[] = [];
     cache.evict(() => false, (e) => freed.push(e.idx), { gridLayers: 1 });
     // the four parents are pinned by their resident child; the child itself is fair game
@@ -74,7 +96,7 @@ describe("TileCache.evict with `need` (F1/R5)", () => {
     for (let i = 0; i < 4; i++) expect(cache.has(i)).toBe(true);
     const cache2 = new TileCache({ maxGridLayers: 4, maxExactBytes: 1 << 30 });
     for (let i = 0; i < 4; i++) cache2.insert(gridEntry(i));
-    cache2.beginFrame(10);
+    cache2.beginFrame(41);
     const freed2: number[] = [];
     cache2.evict((idx) => idx < 4, (e) => freed2.push(e.idx), { gridLayers: 1 });
     expect(freed2).toEqual([]); // all roots

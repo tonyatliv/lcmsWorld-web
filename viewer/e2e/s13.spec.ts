@@ -25,7 +25,7 @@ test("dropping an mzML builds it in the tab, opens it, and matches the native bu
   const d = await dl;
   const out = "/tmp/opencode/browser_small.lcms";
   await d.saveAs(out);
-  const nativeSize = 4538354; // native `lcms build small.mzML` length (S4)
+  const nativeSize = 5589417; // native `lcms build small.mzML` length (J1 sliced strips + time/mz root pyramid; H1 splits and G2 ghosts before that)
   const builtSize = await page.evaluate(async () => {
     const dir = await navigator.storage.getDirectory();
     const h = await dir.getFileHandle("small.lcms");

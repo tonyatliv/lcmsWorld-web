@@ -82,6 +82,7 @@ test.describe("S11 picking + read-out", () => {
       const s = window.lcmsState;
       s.camera.distance = 1.2;
       s.camera.elevation = 0.4;
+      s.detail = 10; // revision 2 selector: exact tiles at this zoom need detail 10
       window.lcmsUi.gain = 1; // kick a render so the selector sees the new view
     });
     await waitStreamed(page);

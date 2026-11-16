@@ -10,7 +10,8 @@ export const GRID_H = 64;
 import { HEIGHT } from "../coords.ts"; // F1/R13: one definition (coords.ts)
 export { HEIGHT };
 
-import { FRAG_COMMON, HEIGHT_FN } from "./shaders.ts";
+import { FRAG_COMMON, HEIGHT_FN, lighting, WIREFRAME_CONFIG } from "./shaders.ts";
+import { RAMP_SIZE, rampRgba } from "./rampData.ts";
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -49,9 +50,15 @@ void main() {
   else if (aMesh.y >= float(uSize.y - 1)) z = uExtent;
   else z = texelFetch(uRowRt, ivec2(row, uLayer), 0).r * uWorldPerSec;
   float t = heightT(texelFetch(uGrid, ivec3(col, row, uLayer), 0).r);
-  if (uLine > 0.5 && uShowSmall < 0.5 && t < 0.002) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    vWorld = vec3(0.0);
+  if (uLine > 0.5 && uShowSmall < 0.5 && t < ${WIREFRAME_CONFIG.smallCutoff.toExponential(3)}) {
+    // not off-screen: a line to a vertex parked outside the clip box is
+    // clipped to the screen edge, which paints long straight lines over the
+    // picture. Stay at the vertex's ground position and fade to 0 instead, so
+    // both-small segments are invisible and half-small ones drop to the floor.
+    vFade = 0.0;
+    vec3 ground = uOrigin + vec3(x, 0.0, z);
+    gl_Position = uVP * vec4(ground, 1.0);
+    vWorld = ground;
     vColorCoord = 0.0;
     return;
   }
@@ -60,6 +67,7 @@ void main() {
   vec3 world = uOrigin + vec3(x, y, z);
   vWorld = world;
   gl_Position = uVP * vec4(world, 1.0);
+  if (uLine > 0.5) gl_Position.z -= ${WIREFRAME_CONFIG.depthBias.toExponential(3)} * gl_Position.w; // see ExactRenderer
 }
 `;
 
@@ -71,47 +79,18 @@ in float vColorCoord;
 in float vFade;
 out vec4 outColor;
 ${FRAG_COMMON}
-uniform float uMixBlack; // 0.55 for the wireframe pass, 0 for fills
-uniform float uUseFade;  // 1 for the wireframe pass (alpha = 0.6 * vFade)
+uniform float uMixBlack; // unused (kept so the uniform list is unchanged)
+uniform float uUseFade;  // 1 for the wireframe pass
+uniform vec4 uClip;      // world x0, x1, z0, z1
+uniform float uUseClip;  // 1 = discard outside uClip
 void main() {
-  nearFade(); // F10
-  vec4 c = shaded(vWorld, vColorCoord);
-  float a = uUseFade > 0.5 ? 0.6 * vFade : c.a;
-  outColor = vec4(mix(c.rgb, vec3(0.0), uMixBlack), a);
+  if (uUseClip > 0.5 && (vWorld.x < uClip.x || vWorld.x > uClip.y || vWorld.z < uClip.z || vWorld.z > uClip.w)) discard;
+  // wireframe pass: as in the C++ original the lines are not lit; they are a dark
+  // version of the surface colour (see WIREFRAME_CONFIG in shaders.ts)
+  if (uUseFade > 0.5) { outColor = wireColour(vColorCoord, vFade); return; }
+  outColor = shaded(vWorld, vColorCoord);
 }
 `;
-
-/** Control-point table (t, rgba) -> 256x1 RGBA8 ramp texture (S8 step 5). */
-const RAMP_STOPS: [number, [number, number, number]][] = [
-  [0.0, [0.05, 0.05, 0.25]],
-  [0.2, [0.0, 0.6, 0.9]],
-  [0.4, [0.1, 0.8, 0.25]],
-  [0.6, [0.95, 0.9, 0.1]],
-  [0.8, [0.95, 0.2, 0.1]],
-  [1.0, [1.0, 1.0, 1.0]],
-];
-
-export function rampTextureData(): Uint8Array {
-  const out = new Uint8Array(256 * 4);
-  for (let i = 0; i < 256; i++) {
-    const t = i / 255;
-    let a = RAMP_STOPS[0];
-    let b = RAMP_STOPS[RAMP_STOPS.length - 1];
-    for (let s = 0; s < RAMP_STOPS.length - 1; s++) {
-      if (t >= RAMP_STOPS[s][0] && t <= RAMP_STOPS[s + 1][0]) {
-        a = RAMP_STOPS[s];
-        b = RAMP_STOPS[s + 1];
-        break;
-      }
-    }
-    const f = (t - a[0]) / Math.max(1e-9, b[0] - a[0]);
-    for (let c = 0; c < 3; c++) {
-      out[i * 4 + c] = Math.round((a[1][c] + (b[1][c] - a[1][c]) * f) * 255);
-    }
-    out[i * 4 + 3] = 255;
-  }
-  return out;
-}
 
 export class GridRenderer {
   readonly layers: number;
@@ -135,8 +114,9 @@ export class GridRenderer {
     const UNIS = [
       "uVP", "uOrigin", "uCellX", "uWorldPerSec", "uSize", "uLayer", "uExtent",
       "uGrid", "uRowRt", "uGain", "uClampN", "uTClampN", "uMode",
-      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightDir", "uFlatLighting",
-      "uLine", "uShowSmall", "uFade", "uMixBlack", "uUseFade", "uCamDist",
+      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting",
+      "uLine", "uShowSmall", "uFade", "uMixBlack", "uUseFade",
+      "uClip", "uUseClip",
     ];
     for (const name of UNIS) this.u[name] = gl.getUniformLocation(this.program, name);
     const mesh = this.buildMesh();
@@ -238,8 +218,8 @@ export class GridRenderer {
     const gl = this.gl;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 256, 1);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, rampTextureData());
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, RAMP_SIZE, 1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, RAMP_SIZE, 1, gl.RGBA, gl.UNSIGNED_BYTE, rampRgba());
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     return tex;
@@ -314,7 +294,7 @@ export class GridRenderer {
     originX: number,
     originZ: number,
     ui: GridUniforms,
-    camDist: number,
+    clip: [number, number, number, number] | null,
   ): void {
     const gl = this.gl;
     gl.useProgram(this.program);
@@ -330,7 +310,8 @@ export class GridRenderer {
     gl.uniform1f(this.u.uLine, 0);
     gl.uniform1f(this.u.uMixBlack, 0);
     gl.uniform1f(this.u.uUseFade, 0);
-    gl.uniform1f(this.u.uCamDist, camDist);
+    gl.uniform1f(this.u.uUseClip, clip ? 1 : 0);
+    if (clip) gl.uniform4f(this.u.uClip, clip[0], clip[1], clip[2], clip[3]);
     this.setSharedUniforms(ui);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.gridTex);
@@ -358,7 +339,7 @@ export class GridRenderer {
     ui: GridUniforms,
     fade: number,
     showSmallValues: boolean,
-    camDist: number,
+    clip: [number, number, number, number] | null,
   ): void {
     const gl = this.gl;
     gl.useProgram(this.program);
@@ -376,7 +357,8 @@ export class GridRenderer {
     gl.uniform1f(this.u.uFade, fade);
     gl.uniform1f(this.u.uMixBlack, 0.55);
     gl.uniform1f(this.u.uUseFade, 1);
-    gl.uniform1f(this.u.uCamDist, camDist);
+    gl.uniform1f(this.u.uUseClip, clip ? 1 : 0);
+    if (clip) gl.uniform4f(this.u.uClip, clip[0], clip[1], clip[2], clip[3]);
     this.setSharedUniformsOn(this.u, ui);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.gridTex);
@@ -388,7 +370,8 @@ export class GridRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.rampTex);
     gl.uniform1i(this.u.uRamp, 2);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    // colour blends by the line alpha; the canvas alpha stays 1 (otherwise the page shows through the lines)
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
     gl.depthMask(false);
     gl.bindVertexArray(this.vaoLine);
     gl.drawElements(gl.LINES, this.lineIndexCount, gl.UNSIGNED_SHORT, 0);
@@ -410,7 +393,9 @@ export class GridRenderer {
     gl.uniform1f(u.uIntensityMax, ui.intensityMax);
     gl.uniform1f(u.uSy, ui.sy);
     gl.uniform1f(u.uHEIGHT, HEIGHT);
-    gl.uniform3f(u.uLightDir, 0.4, 0.9, 0.3);
+    gl.uniform3f(u.uLightPos, lighting.lightPos[0], lighting.lightPos[1], lighting.lightPos[2]);
+    gl.uniform3f(u.uEyePos, lighting.eyePos[0], lighting.eyePos[1], lighting.eyePos[2]);
+    gl.uniform1f(u.uLightGain, lighting.gain);
     gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
   }
 

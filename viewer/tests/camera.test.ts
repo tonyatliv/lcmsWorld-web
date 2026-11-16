@@ -86,3 +86,21 @@ describe("OrbitCamera", () => {
     expect(mat4.invert(mat4.create(), vp)).not.toBeNull();
   });
 });
+
+import { easeFraction } from "../src/camera/input.ts";
+
+describe("camera smoothing (easeFraction)", () => {
+  it("applies everything at once when smoothing is off", () => {
+    expect(easeFraction(16, 0)).toBe(1);
+  });
+  it("applies about 63 % after one time constant and never more than all of it", () => {
+    expect(easeFraction(60, 60)).toBeCloseTo(1 - Math.exp(-1), 10);
+    expect(easeFraction(1e6, 60)).toBeLessThanOrEqual(1);
+    expect(easeFraction(0, 60)).toBe(0);
+  });
+  it("does not depend on the frame rate", () => {
+    // remaining after two 8 ms frames equals remaining after one 16 ms frame
+    const two = (1 - easeFraction(8, 60)) * (1 - easeFraction(8, 60));
+    expect(two).toBeCloseTo(1 - easeFraction(16, 60), 12);
+  });
+});

@@ -34,8 +34,9 @@ test("D2 marker: the cross jumps between exact points; hidden over a grid tile @
   await expect(page.locator("#ip-file")).toContainText("small.lcms");
   await page.evaluate(() => {
     const s = window.lcmsState;
-    s.camera.distance = 1.5;
+    s.camera.distance = 0.35; // neighbouring points sit >= 2 px apart (they were sub-pixel at 1.5)
     s.camera.elevation = 0.4;
+    s.detail = 10; // revision 2 selector: exact tiles at this zoom need detail 10
     window.lcmsUi.gain = 4;
   });
   await streamed(page);
@@ -59,16 +60,21 @@ test("D2 marker: the cross jumps between exact points; hidden over a grid tile @
           const h = window.lcmsSurfaceAt(e.cpu!.mz[p], rtMid) ?? 0;
           const g = window.lcmsProject(e.cpu!.mz[p], rtMid, h);
           const gm = window.lcmsProject(e.cpu!.mz[p], rtMid, h * 0.5);
-          if (g && gm && g[0] > 20 && g[0] < window.innerWidth - 20 && g[1] > 20 && g[1] < window.innerHeight - 20) {
+          const cv = document.querySelector("#gl")!;
+          // stage can be taller than the viewport: the mouse cannot reach
+          // below it, so only consider points visible in the window too
+          const hw = Math.min(cv.clientWidth, window.innerWidth);
+          const hh = Math.min(cv.clientHeight, window.innerHeight);
+          if (g && gm && g[0] > 20 && g[0] < hw - 20 && g[1] > 20 && g[1] < hh - 20 && gm[0] > 20 && gm[0] < hw - 20 && gm[1] > 20 && gm[1] < hh - 20) {
             run.push({ x: g[0], y: g[1], hx: gm[0], hy: gm[1], mz: e.cpu!.mz[p], scan: ord });
           } else run.length = 0;
-          if (run.length >= 3) return run.slice(0, 3);
+          if (run.length >= 5) return [run[0], run[2], run[4]];
         }
       }
     }
     return null;
   });
-  expect(pts, "no three consecutive exact points project on screen").not.toBeNull();
+  expect(pts, "no five consecutive exact points project on screen").not.toBeNull();
   const marker = page.locator("#pick-marker");
   const cbox = (await page.locator("#gl").boundingBox())!;
 

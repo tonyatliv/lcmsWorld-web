@@ -18,6 +18,7 @@ interface Inflight {
   worker: number;
   retries: number;
   cancelled: boolean;
+  misses: number;
 }
 
 /**
@@ -140,10 +141,13 @@ export class TileLoader {
     fresh.sort((a, b) => b.priority - a.priority);
     this.queue = fresh;
     this.queued = new Set(fresh.map((q) => q.idx));
-    // abort in-flight requests that are no longer wanted (roots stay: the
-    // controller always lists them while they load)
+    // G1: do not cancel on a brief absence from the wanted list (the selector
+    // may skip a frame while it settles); cancel only after 10 missed frames.
+    // (roots stay: the controller always lists them while they load)
     for (const fly of [...this.inflight.values()]) {
-      if (!wantedIds.has(fly.idx) && !this.isRoot(fly.idx)) {
+      if (wantedIds.has(fly.idx) || this.isRoot(fly.idx)) {
+        fly.misses = 0;
+      } else if (++fly.misses >= 10 && !fly.cancelled) {
         this.cancel(fly);
       }
     }
@@ -177,7 +181,7 @@ export class TileLoader {
         mzMin: rec.mzMin[item.idx],
         rtMin: rec.rtMin[item.idx],
       };
-      const fly: Inflight = { reqId, idx: item.idx, worker, retries: item.retries, cancelled: false };
+      const fly: Inflight = { reqId, idx: item.idx, worker, retries: item.retries, cancelled: false, misses: 0 };
       this.inflight.set(reqId, fly);
       this.byIdx.set(item.idx, fly);
       this.workers[worker].postMessage({ kind: "fetch", req });

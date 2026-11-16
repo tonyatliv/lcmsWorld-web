@@ -4,7 +4,7 @@ import type { TileIndex } from "../format/tidx.ts";
 import type { TileCache } from "../tiles/Cache.ts";
 import { HEIGHT, stretchScale, type WorldTransform } from "../coords.ts";
 import { tOf } from "../render/GridRenderer.ts";
-import { CENTROID_SHOULDER_MZ, pieceAt, type ShapeParams } from "../render/exactShape.ts";
+import { pieceAt, type ShapeParams } from "../render/exactShape.ts";
 
 /**
  * CPU-side surface height from the CPU copies of the drawn tiles (S11/B7).
@@ -23,6 +23,7 @@ export interface SurfaceCtx {
   target: { mz: number; rt: number };
   ui: { gain: number; clampN: number; mode: number; sy: number };
   stickHalfMz: number; // must match the GPU uniform (one pixel at target distance)
+  zeroGap: number;
   drawList: number[];
 }
 
@@ -96,23 +97,23 @@ export function heightAt(ctx: SurfaceCtx, mz: number, rt: number): SurfaceHit | 
   const count = counts[slot];
   if (count <= 0) return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
 
-  // D1/F7: the drawn shape - joined runs, shoulders, caps - via the shared
-  // reference implementation. Minimum width uses the pixel size at the target
-  // distance (acceptable on the CPU side, per the plan).
-  const profile = ctx.meta.spectrum_mode !== "centroid";
+  // E2: the drawn shape, via the shared reference implementation.
+  const ghostMzArr = entry.cpu?.ghostMz;
+  const ghostIntenArr = entry.cpu?.ghostInten;
+  const ghostMz = ghostMzArr ? ghostMzArr[slot] : NaN;
+  const ghostRaw = ghostIntenArr && !Number.isNaN(ghostMz) ? ghostIntenArr[slot] : 0;
   const params: ShapeParams = {
-    joinGap: profile ? ctx.meta.gap_mz : 0,
-    shoulder: profile ? ctx.meta.gap_mz / 5 : CENTROID_SHOULDER_MZ,
-    profile,
+    zeroGap: ctx.zeroGap,
     minHalfWidthMz: ctx.stickHalfMz,
+    hasGhosts: entry.cpu?.hasGhosts ?? false,
   };
-  const found = pieceAt(mzs, off, count, mz, params);
+  const found = pieceAt(mzs, off, count, ghostMz, mz, params);
   if (!found) return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
   const { i, pc } = found;
   const f = pc.x1 > pc.x0 ? (mz - pc.x0) / (pc.x1 - pc.x0) : 0;
-  const rawAt = (code: 0 | 1 | 2): number =>
-    code === 0 ? 0 : code === 1 ? intens[off + i] : intens[off + i + 1];
-  const raw = rawAt(pc.h0) + (rawAt(pc.h1) - rawAt(pc.h0)) * f;
-  const y = surfaceY(rawAt(pc.h0), ui, imax) + (surfaceY(rawAt(pc.h1), ui, imax) - surfaceY(rawAt(pc.h0), ui, imax)) * f;
-  return { y, raw, tileIdx: idx, kind: "exact" };
+  const nextRaw = i + 1 < count ? intens[off + i + 1] : ghostRaw;
+  const rawAt = (code: 0 | 1 | 2): number => (code === 0 ? 0 : code === 1 ? intens[off + i] : nextRaw);
+  const y0 = surfaceY(rawAt(pc.h0), ui, imax);
+  const y1 = surfaceY(rawAt(pc.h1), ui, imax);
+  return { y: y0 + (y1 - y0) * f, raw: rawAt(pc.h0) + (rawAt(pc.h1) - rawAt(pc.h0)) * f, tileIdx: idx, kind: "exact" };
 }

@@ -10,6 +10,24 @@ import { mzToWorld, rtToWorld, worldToMz, worldToRt } from "../coords.ts";
  * the ground grid lines are GL and live in render/gridlines.ts.
  */
 
+/** chain grouping key: a stage border, or which data/floor end the line runs to */
+export type ScreenEdge = "left" | "right" | "top" | "bottom" | "rt-min" | "rt-max" | "mz-min" | "mz-max";
+export interface LabelSpec {
+  x: number;
+  y: number;
+  text: string;
+  axis: "mz" | "rt";
+  edge: ScreenEdge; // chain key
+  flipX: boolean; // text grows leftward from x so near-right labels stay on stage
+}
+export interface TitleSpec {
+  x: number;
+  y: number;
+  angleDeg: number;
+  text: string;
+  flipX: boolean; // anchor right-to-left so titles near the right edge stay in
+}
+
 export interface AxesInput {
   meta: Meta;
   camera: OrbitCamera;
@@ -23,8 +41,8 @@ export interface AxesInput {
 export interface AxesLayout {
   mzLines: number[]; // m/z values (data units)
   rtLines: number[]; // time values (seconds)
-  labels: { x: number; y: number; text: string; axis: "mz" | "rt" }[]; // CSS px
-  titles: { x: number; y: number; angleDeg: number; text: string }[];
+  labels: LabelSpec[]; // CSS px
+  titles: TitleSpec[];
 }
 
 /** 1/2/5 x 10^k sequence ascending from the smallest representable step. */
@@ -94,82 +112,150 @@ export function visibleRegion(input: AxesInput): { mz0: number; mz1: number; rt0
   };
 }
 
+/** step re-pick throttle (C++ caches its grid range between frames; ~250 ms) */
+const lastStep: { mz?: { step: number | null; time?: number }; rt?: { step: number | null; time?: number } } = {};
+const lastEdge: { mz?: ScreenEdge; rt?: ScreenEdge } = {};
+
+/** clear the cross-frame caches (tests; also called on mode switches) */
+export function resetAxesState(): void {
+  delete lastStep.mz;
+  delete lastStep.rt;
+  delete lastEdge.mz;
+  delete lastEdge.rt;
+}
+
 export function layoutAxes(input: AxesInput): AxesLayout {
-  const { camera, transform: t, target, vp, viewW, viewH } = input;
+  const { meta, camera, transform: t, target, vp, viewW, viewH } = input;
+  const eye = camera.eye();
   const region = visibleRegion(input);
   if (region.mz1 <= region.mz0 || region.rt1 <= region.rt0) {
     return { mzLines: [], rtLines: [], labels: [], titles: [] };
   }
   const { mz0, mz1, rt0, rt1 } = region;
 
-  // the edge of the region nearer the camera (where labels sit)
-  const eye = camera.eye();
-  const eyeMz = worldToMz(eye[0], target.mz, t);
-  const eyeRt = worldToRt(eye[2], target.rt, t);
-  const mzNear = eyeMz >= (mz0 + mz1) / 2 ? mz1 : mz0;
-  const rtNear = eyeRt >= (rt0 + rt1) / 2 ? rt1 : rt0;
-
-  /** smallest 1/2/5*10^k step with lines >= 70 px apart at the label end */
-  const pickStep = (
-    lo: number,
-    hi: number,
-    pxGap: (a: number, b: number) => number,
-  ): { step: number; gapPx: number } | null => {
-    for (const step of stepCandidates()) {
-      if (step > (hi - lo) * 4) break;
-      const at = lo + (hi - lo) * 0.5; // measured along the label end
-      const gap = pxGap(at, at + step);
-      if (gap >= 70 || step > (hi - lo)) return { step, gapPx: gap };
+  // the six frustum half-planes, y = 0: each is (a*x + c*z + d >= 0); rows
+  // are (x, z, const) for x', y', z' and w' of the VP matrix
+  const rows: [number, number, number][] = [
+    [vp[0], vp[8], vp[12]],
+    [vp[1], vp[9], vp[13]],
+    [vp[2], vp[10], vp[14]],
+  ];
+  const wrow: [number, number, number] = [vp[3], vp[11], vp[15]];
+  /** the on-screen ground segment of an axis line whose fixed world
+   * coordinate is `fixed`, intersected with [sLo, sHi] in the varying world
+   * coordinate (z for mz lines, x for rt lines); null when off screen */
+  const frustumSpan = (axis: "mz" | "rt", fixed: number, sLo: number, sHi: number): [number, number] | null => {
+    let lo = sLo;
+    let hi = sHi;
+    for (const r of rows) {
+      for (const sign of [1, -1]) {
+        const a = sign > 0 ? r[0] + wrow[0] : wrow[0] - r[0];
+        const c = sign > 0 ? r[1] + wrow[1] : wrow[1] - r[1];
+        const d = sign > 0 ? r[2] + wrow[2] : wrow[2] - r[2];
+        const C = axis === "mz" ? c : a;
+        const E = axis === "mz" ? a * fixed + d : c * fixed + d;
+        if (C === 0) {
+          if (E < 0) return null;
+          continue;
+        }
+        const b = -E / C;
+        if (C > 0) lo = Math.max(lo, b);
+        else hi = Math.min(hi, b);
+        if (lo > hi) return null;
+      }
     }
-    return null;
+    return [lo, hi];
   };
 
-  const mzStep = pickStep(mz0, mz1, (a, b) => {
-    const p = projectPx(vp, mzToWorld(a, target.mz, t), rtToWorld(rtNear, target.rt, t), viewW, viewH);
-    const q = projectPx(vp, mzToWorld(b, target.mz, t), rtToWorld(rtNear, target.rt, t), viewW, viewH);
-    return p && q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 0;
-  });
+  /**
+   * C++ rule (Landscape.cpp:1041-1057): the screen distance, measured AT THE
+   * CAMERA TARGET, from the target to one step away along the axis; the first
+   * candidate exceeding 30 px wins. Measuring at the target captures both the
+   * sideways gap of parallel lines AND the depth-compressed spacing of lines
+   * running away from the camera; sampling two lines at shared parameters
+   * collapses to ~0 px when the view looks along the axis (the samples lie on
+   * the sight line). The step is only re-picked every ~250 ms (the C++ caches
+   * its range between frames for the same reason: no flicker on nudges).
+   */
+  const MIN_STEP_PX = 30;
+  const stepGapAtTarget = (axis: "mz" | "rt", stepData: number): number => {
+    const p0 = projectPx(vp, 0, 0, viewW, viewH); // camera target (world origin)
+    const wx = axis === "mz" ? mzToWorld(target.mz + stepData, target.mz, t) : 0;
+    const wz = axis === "rt" ? rtToWorld(target.rt + stepData, target.rt, t) : 0;
+    const p1 = projectPx(vp, wx, wz, viewW, viewH);
+    if (!p0 || !p1) return 0;
+    return Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+  };
+
+  /**
+   * Smallest 1/2/5*10^k step whose lines are >= 30 px apart at the camera
+   * target (C++ rule). Hard cap: never below span/99 (max 100 lines per axis).
+   */
+  const pickStep = (lo: number, hi: number, axis: "mz" | "rt"): number | null => {
+    const prev = lastStep[axis];
+    if (prev !== undefined && performance.now() - (prev.time ?? 0) < 250) return prev.step;
+    const minStep = (hi - lo) / 99;
+    const inMin = axis === "rt";
+    let chosen: number | null = null;
+    for (const step of stepCandidates()) {
+      if (step > (hi - lo) * 4) break;
+      const gap = stepGapAtTarget(axis, inMin ? step * 60 : step);
+      if (gap >= MIN_STEP_PX && step >= minStep) {
+        chosen = step;
+        break;
+      }
+    }
+    lastStep[axis] = { step: chosen, time: performance.now() };
+    return chosen;
+  };
+
+  const mzStep = pickStep(mz0, mz1, "mz");
   // time lines in minutes: candidates are 1/2/5*10^k minutes
-  const rtStepMin = rt0 / 60 <= rt1 / 60 ? pickStep(rt0 / 60, rt1 / 60, (a, b) => {
-    const p = projectPx(vp, mzToWorld(mzNear, target.mz, t), rtToWorld(a * 60, target.rt, t), viewW, viewH);
-    const q = projectPx(vp, mzToWorld(mzNear, target.mz, t), rtToWorld(b * 60, target.rt, t), viewW, viewH);
-    return p && q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 0;
-  }) : null;
+  const rtStepMin = rt0 / 60 <= rt1 / 60 ? pickStep(rt0 / 60, rt1 / 60, "rt") : null;
 
   const mzLines: number[] = [];
-  if (mzStep) {
-    for (let v = Math.ceil(mz0 / mzStep.step) * mzStep.step; v <= mz1 + mzStep.step * 1e-9; v += mzStep.step) {
+  if (mzStep !== null) {
+    for (let v = Math.ceil(mz0 / mzStep) * mzStep; v <= mz1 + mzStep * 1e-9; v += mzStep) {
       mzLines.push(v);
     }
   }
   const rtLines: number[] = [];
-  if (rtStepMin) {
-    for (let v = Math.ceil(rt0 / 60 / rtStepMin.step) * rtStepMin.step * 60; v <= rt1 + 1e-9; v += rtStepMin.step * 60) {
+  if (rtStepMin !== null) {
+    for (let v = Math.ceil(rt0 / 60 / rtStepMin) * rtStepMin * 60; v <= rt1 + 1e-9; v += rtStepMin * 60) {
       rtLines.push(v);
     }
   }
 
-  // numbers: project the two ends of each line (across the visible region),
-  // clip to the stage inset by 10 px, take the end nearer the camera.
+  // numbers (G-fix3: dominant-edge chains): each axis labels its lines along
+  // ONE stage edge - the edge that the most lines cross - instead of putting
+  // each number at whichever end happens to be nearer the camera. The old
+  // per-end choice made the label chain jump edges between frames (numbers
+  // "bent" through the middle, axis titles teleported). Titles then follow
+  // the chain, and the DOM renderer anchors text against the chain's edge so
+  // right-edge numbers are not cut off by the window.
   const inset = 10;
-  const camDist = (mz: number, rt: number): number => {
-    const wx = mzToWorld(mz, target.mz, t);
-    const wz = rtToWorld(rt, target.rt, t);
-    return (wx - eye[0]) ** 2 + (eye[1] - 0) ** 2 + (wz - eye[2]) ** 2; // ground y = 0
-  };
-  const place = (
-    axis: "mz" | "rt",
-    values: number[],
-    pt: (v: number, e: number) => [number, number], // world x,z of (value, end)
-    farOf: (v: number) => { near: number; far: number },
-  ): { x: number; y: number; text: string; axis: "mz" | "rt" }[] => {
-    const out: { x: number; y: number; text: string; axis: "mz" | "rt" }[] = [];
-    let lastX = NaN;
-    let lastY = NaN;
+  const borderOf = (q: [number, number]): ScreenEdge =>
+    q[0] <= inset + 2 ? "left"
+      : q[0] >= viewW - inset - 2 ? "right"
+      : q[1] <= viewH / 2 ? "top"
+      : "bottom";
+  interface LineEnds {
+    v: number;
+    base: [number, number];
+    other: [number, number];
+    edge: ScreenEdge;
+    clipped: boolean;
+  }
+  const place = (axis: "mz" | "rt", values: number[]): LabelSpec[] => {
+    const lines: LineEnds[] = [];
     for (const v of values) {
-      const { near, far } = farOf(v);
-      const pa = projectPx(vp, ...pt(v, near), viewW, viewH);
-      const pb = projectPx(vp, ...pt(v, far), viewW, viewH);
+      const fixed = axis === "mz" ? mzToWorld(v, target.mz, t) : rtToWorld(v, target.rt, t);
+      const sLo = axis === "mz" ? rtToWorld(meta.rt_min, target.rt, t) : mzToWorld(meta.mz_min, target.mz, t);
+      const sHi = axis === "mz" ? rtToWorld(meta.rt_max, target.rt, t) : mzToWorld(meta.mz_max, target.mz, t);
+      const sp = frustumSpan(axis, fixed, sLo, sHi);
+      if (!sp) continue;
+      const pa = projectPx(vp, ...(axis === "mz" ? ([fixed, sp[0]] as const) : ([sp[0], fixed] as const)), viewW, viewH);
+      const pb = projectPx(vp, ...(axis === "mz" ? ([fixed, sp[1]] as const) : ([sp[1], fixed] as const)), viewW, viewH);
       if (!pa || !pb) continue;
       // Liang-Barsky clip to the inset stage rectangle
       let t0 = 0;
@@ -188,55 +274,85 @@ export function layoutAxes(input: AxesInput): AxesLayout {
         }
         return true;
       };
-      const clipped =
-        clip(-dx, pa[0] - inset) &&
-        clip(dx, viewW - inset - pa[0]) &&
-        clip(-dy, pa[1] - inset) &&
-        clip(dy, viewH - inset - pa[1]);
-      if (!clipped) continue;
+      if (!clip(-dx, pa[0] - inset) || !clip(dx, viewW - inset - pa[0]) || !clip(-dy, pa[1] - inset) || !clip(dy, viewH - inset - pa[1])) continue;
       const qa: [number, number] = [pa[0] + t0 * dx, pa[1] + t0 * dy];
       const qb: [number, number] = [pa[0] + t1 * dx, pa[1] + t1 * dy];
-      const aWasClipped = t0 > 1e-9;
-      const bWasClipped = t1 < 1 - 1e-9;
-      const nearEndIsA =
-        axis === "mz" ? camDist(v, near) <= camDist(v, far) : camDist(near, v) <= camDist(far, v);
-      let x: number;
-      let y: number;
-      if (nearEndIsA ? !aWasClipped : !bWasClipped) {
-        // the nearer end is the data edge: 14 px beyond it along the line
-        const base = nearEndIsA ? qa : qb;
-        const other = nearEndIsA ? qb : qa;
-        const ux0 = base[0] - other[0];
-        const uy0 = base[1] - other[1];
-        const len = Math.hypot(ux0, uy0) || 1;
-        x = base[0] + 14 * (ux0 / len);
-        y = base[1] + 14 * (uy0 / len);
-      } else {
-        // clipped by the stage border: just inside it
-        const base = nearEndIsA ? qa : qb;
-        const other = nearEndIsA ? qb : qa;
-        const ux = other[0] - base[0];
-        const uy = other[1] - base[1];
-        const len = Math.hypot(ux, uy) || 1;
-        x = base[0] + 4 * (ux / len);
-        y = base[1] + 4 * (uy / len);
+      // the end nearer the camera (the chain runs along the camera-facing side
+      // of the floor); stable tiebreak when the ends are nearly equidistant
+      // (view straight down an axis): prefer the lower, then more rightward,
+      // end - depth alone flip-flops with tiny camera moves there
+      const e0 = axis === "mz" ? worldToRt(sp[0], target.rt, t) : worldToMz(sp[0], target.mz, t);
+      const e1 = axis === "mz" ? worldToRt(sp[1], target.rt, t) : worldToMz(sp[1], target.mz, t);
+      const dd = (mz: number, rt: number): number =>
+        (mzToWorld(mz, target.mz, t) - eye[0]) ** 2 + eye[1] ** 2 + (rtToWorld(rt, target.rt, t) - eye[2]) ** 2;
+      const dA = axis === "mz" ? dd(v, e0) : dd(e0, v);
+      const dB = axis === "mz" ? dd(v, e1) : dd(e1, v);
+      let nearIsA = dA <= dB;
+      if (Math.abs(dA - dB) < 0.03 * Math.max(dA, dB)) {
+        // ends equidistant (view straight down an axis): prefer the more
+        // rightward end, then the lower - deterministic chain side
+        nearIsA = Math.abs(qa[0] - qb[0]) > 2 ? qa[0] > qb[0] : qa[1] > qb[1];
       }
+      const aClipped = t0 > 1e-9;
+      const bClipped = t1 < 1 - 1e-9;
+      const base = nearIsA ? qa : qb;
+      const clipped = nearIsA ? aClipped : bClipped;
+      // chain key: the stage border a clipped end sits on, else which floor
+      // (data) end the line runs to - the identity, not the projected
+      // position: a stripe running off to the side keeps its whole chain on
+      // that side even when its far members sit mid-screen
+      const edge: ScreenEdge = clipped
+        ? borderOf(base)
+        : axis === "mz"
+        ? nearIsA
+          ? "rt-min"
+          : "rt-max"
+        : nearIsA
+        ? "mz-min"
+        : "mz-max";
+      lines.push({ v, base, other: nearIsA ? qb : qa, edge, clipped });
+    }
+    // dominant edge: label only the chain on the stage edge most lines cross
+    // (no 90-degree bend through the corner); previous edge keeps the chain
+    // while within one line of the leader so nudges do not swap it
+    const count = new Map<ScreenEdge, number>();
+    for (const ln of lines) count.set(ln.edge, (count.get(ln.edge) ?? 0) + 1);
+    let best: ScreenEdge | undefined;
+    for (const [edge, c] of count) {
+      if (best === undefined || c > (count.get(best) ?? 0)) best = edge;
+    }
+    if (best === undefined) return [];
+    const prev = lastEdge[axis];
+    if (prev !== undefined && prev !== best && (count.get(prev) ?? 0) >= (count.get(best) ?? 0) - 1) best = prev;
+    lastEdge[axis] = best;
+    const out: LabelSpec[] = [];
+    let lastX = NaN;
+    let lastY = NaN;
+    for (const ln of lines) {
+      if (ln.edge !== best) continue;
+      // data edge (unclipped): 14 px beyond it; stage border: 4 px inside
+      const ux = ln.base[0] - ln.other[0];
+      const uy = ln.base[1] - ln.other[1];
+      const len = Math.hypot(ux, uy) || 1;
+      const d = ln.clipped ? -4 : 14;
+      const x = ln.base[0] + d * (ux / len);
+      const y = ln.base[1] + d * (uy / len);
       if (out.length && Math.hypot(x - lastX, y - lastY) < 40) continue;
       lastX = x;
       lastY = y;
-      const step = axis === "mz" ? (mzStep?.step ?? 1) : (rtStepMin?.step ?? 1);
-      out.push({ x, y, text: fmt(axis === "rt" ? v / 60 : v, step), axis });
+      const step = axis === "mz" ? (mzStep ?? 1) : (rtStepMin ?? 1);
+      out.push({ x, y, text: fmt(axis === "rt" ? ln.v / 60 : ln.v, step), axis, edge: best, flipX: x > viewW - 60 });
     }
     return out;
   };
 
-  const mzLabels = place("mz", mzLines, (v, e) => [mzToWorld(v, target.mz, t), rtToWorld(e, target.rt, t)], () => ({ near: rt0, far: rt1 }));
-  const rtLabels = place("rt", rtLines, (v, e) => [mzToWorld(e, target.mz, t), rtToWorld(v, target.rt, t)], () => ({ near: mz0, far: mz1 }));
+  const mzLabels = place("mz", mzLines);
+  const rtLabels = place("rt", rtLines);
   const labels = [...mzLabels, ...rtLabels];
 
   // titles: midpoint of first and last number of an axis, 26 px further out,
   // rotated to the screen angle between them (hidden below two numbers)
-  const titles: { x: number; y: number; angleDeg: number; text: string }[] = [];
+  const titles: TitleSpec[] = [];
   const title = (ls: typeof labels, text: string): void => {
     if (ls.length < 2) return;
     const a = ls[0];
@@ -261,7 +377,7 @@ export function layoutAxes(input: AxesInput): AxesLayout {
     let deg = (Math.atan2(uy, ux) * 180) / Math.PI;
     if (deg > 90) deg -= 180;
     if (deg < -90) deg += 180;
-    titles.push({ x: px, y: py, angleDeg: deg, text });
+    titles.push({ x: px, y: py, angleDeg: deg, text, flipX: px + text.length * 8 > viewW - 4 });
   };
   title(mzLabels, "m/z");
   title(rtLabels, "time (min)");
@@ -280,14 +396,15 @@ export function renderAxesDom(container: HTMLElement, layout: AxesLayout): void 
       const l = layout.labels[i];
       el.className = `label label-${l.axis}`;
       el.textContent = l.text;
-      el.style.transform = "";
+      // anchor against the chain edge so stage-edge numbers stay fully visible
+      el.style.transform = l.flipX ? "translateX(-100%)" : "";
       el.style.left = `${l.x}px`;
       el.style.top = `${l.y}px`;
     } else {
       const t = layout.titles[i - layout.labels.length];
       el.className = "axis-title";
       el.textContent = t.text;
-      el.style.transform = `rotate(${t.angleDeg.toFixed(2)}deg)`;
+      el.style.transform = `rotate(${t.angleDeg.toFixed(2)}deg)${t.flipX ? " translateX(-100%)" : ""}`;
       el.style.left = `${t.x}px`;
       el.style.top = `${t.y}px`;
     }

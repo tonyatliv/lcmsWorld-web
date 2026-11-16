@@ -11,3 +11,4 @@ viewer/playwright-report/
 viewer/public/fixtures/datasetA.lcms
 viewer/public/fixtures/small_c.lcms
 viewer/public/fixtures/small.mzML
+RawFileReader/

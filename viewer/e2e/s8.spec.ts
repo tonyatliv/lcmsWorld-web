@@ -79,10 +79,10 @@ test("root grid tiles render; console uniforms repaint without reload", async ({
 
 const datasetA = new URL("../public/fixtures/datasetA.lcms", import.meta.url);
 
-test("no visible ground gaps between adjacent root tiles (datasetA, 5 roots)", async ({ page }) => {
+test("no visible ground gaps between adjacent root tiles (datasetA, 7 roots)", async ({ page }) => {
   test.skip(!existsSync(datasetA), "public/fixtures/datasetA.lcms missing (copy from testdata/out)");
   await page.goto("/?url=/fixtures/datasetA.lcms");
-  await expect(page.locator("#ip-file")).toContainText("datasetA"); // F3: "roots 5" tile dump is gone; the gap test below is the 5-root check
+  await expect(page.locator("#ip-file")).toContainText("datasetA"); // F3: "roots N" tile dump is gone; the gap test below is the 7-root check (J2 sliced builder: datasetA has 7 roots)
   await page.waitForTimeout(800);
 
   // top-down view so tile silhouettes lie side by side without perspective tricks

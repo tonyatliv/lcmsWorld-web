@@ -38,7 +38,7 @@ describe("fixture .lcms file", () => {
 
   it("totals match META", () => {
     expect(file.scans.scanCount).toBe(file.meta.scan_count);
-    expect(file.tidx.rootCount).toBe(1);
+    expect(file.tidx.rootCount).toBe(8); // J1: tiny has one strip cut into 8 m/z slices
     let sum = 0;
     for (let i = 0; i < file.scans.scanCount; i++) sum += file.scans.nPoints[i];
     expect(sum).toBe(file.meta.point_count);
@@ -51,7 +51,9 @@ describe("fixture .lcms file", () => {
     expect(file.tidx.kind[0]).toBe(TILE_KIND_EXACT);
     const tile = decodeExactTile(await file.tilePayload(0));
     expect(tile.scans.length).toBe(20);
-    expect(tile.mz.length).toBe(file.meta.point_count);
+    // J1: tile 0 is only slice 0 (m/z [100,125)) of the strip; its points are the
+    // sum of its scan blocks, not the whole file.
+    expect(tile.mz.length).toBe(tile.scans.reduce((s, sc) => s + sc.pointCount, 0));
     // first 20 points, copied from `lcms dump-tile testdata/synth/tiny.lcms 0`
     const expected: [number, number][] = [
       [100.5, 7.637758],
@@ -80,9 +82,9 @@ describe("fixture .lcms file", () => {
       expect(tile.intensity[i]).toBe(Math.fround(intensity));
     });
     // scan block boundaries from the dump
-    expect(tile.scans[0]).toEqual({ scanId: 0, pointOffset: 0, pointCount: 379 });
-    expect(tile.scans[1]).toEqual({ scanId: 1, pointOffset: 379, pointCount: 380 });
-    expect(tile.scans[19]).toEqual({ scanId: 19, pointOffset: 7303, pointCount: 373 });
+    expect(tile.scans[0]).toEqual({ scanId: 0, pointOffset: 0, pointCount: 49 });
+    expect(tile.scans[1]).toEqual({ scanId: 1, pointOffset: 49, pointCount: 50 });
+    expect(tile.scans[19]).toEqual({ scanId: 19, pointOffset: 912, pointCount: 44 });
   });
 
   it("SCAN table matches the mzML-derived bounds", () => {
@@ -97,13 +99,13 @@ describe("fixture .lcms file", () => {
 describe("TileTree", () => {
   it("accessors agree with the raw arrays", () => {
     const tree = new TileTree(file.tidx);
-    expect(tree.tileCount).toBe(1);
-    expect(tree.rootCount).toBe(1);
+    expect(tree.tileCount).toBe(8);
+    expect(tree.rootCount).toBe(8);
     expect(tree.isExact(0)).toBe(true);
     expect(tree.children(0)).toBeNull();
     expect(tree.level(0)).toBe(0);
-    expect(tree.bbox(0)).toEqual({ mzMin: 100, mzMax: 300, rtMin: 0, rtMax: 1200 });
-    expect(tree.nPoints(0)).toBe(7676);
+    expect(tree.bbox(0)).toEqual({ mzMin: 100, mzMax: 125, rtMin: 0, rtMax: 1200 });
+    expect(tree.nPoints(0)).toBe(956); // J1: tile 0 is the first of 8 m/z slices of the strip
   });
 });
 
@@ -135,6 +137,45 @@ describe("payload decoders (synthetic buffers)", () => {
     v.setUint32(12, 0, true); // point_offset
     v.setUint32(16, 5, true); // point_count > n_points
     expect(() => decodeExactTile(new Uint8Array(b))).toThrow(/exceed/);
+  });
+
+  it("exact payload with ghosts decodes both old and new sizes", () => {
+    // nScans 2, nPoints 3: recordsEnd 32, need 68, ghostStart 72, needGhost 96
+    const b = new ArrayBuffer(96);
+    const v = new DataView(b);
+    v.setUint32(0, 2, true);
+    v.setUint32(4, 3, true);
+    v.setUint32(8, 4, true); // scan 4: points 0..2
+    v.setUint32(12, 0, true);
+    v.setUint32(16, 2, true);
+    v.setUint32(20, 9, true); // scan 9: point 2
+    v.setUint32(24, 2, true);
+    v.setUint32(28, 1, true);
+    v.setFloat64(32, 100.0, true);
+    v.setFloat64(40, 110.0, true);
+    v.setFloat64(48, 105.0, true);
+    v.setFloat32(56, 1.0, true);
+    v.setFloat32(60, 2.0, true);
+    v.setFloat32(64, 3.0, true);
+    // bytes 68..72 are the ghost alignment padding: must stay zero
+    v.setFloat64(72, 120.5, true); // ghost of scan 4
+    v.setFloat64(80, NaN, true); // no ghost for scan 9
+    v.setFloat32(88, 12.25, true);
+    v.setFloat32(92, 0.0, true);
+    const t = decodeExactTile(new Uint8Array(b));
+    expect(t.ghostMz).not.toBeNull();
+    expect(t.ghostMz![0]).toBe(120.5);
+    expect(Number.isNaN(t.ghostMz![1])).toBe(true);
+    expect(t.ghostIntensity![0]).toBe(12.25);
+    // old-format payload (68 bytes) still decodes, ghosts null
+    const old = decodeExactTile(new Uint8Array(b, 0, 68));
+    expect(old.ghostMz).toBeNull();
+    expect(old.ghostIntensity).toBeNull();
+    expect(old.mz[2]).toBe(105.0);
+    // one byte past the ghost arrays is rejected
+    const extra = new Uint8Array(97);
+    extra.set(new Uint8Array(b));
+    expect(() => decodeExactTile(extra)).toThrow(/expected 68 or 96/);
   });
 });
 

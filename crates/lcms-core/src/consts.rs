@@ -10,8 +10,11 @@ pub const LEAF_MAX_POINTS: usize = 16_384;
 pub const STRIP_MAX_POINTS: usize = 6_000_000;
 /// A strip holds at most this many scans before being built.
 pub const STRIP_MAX_SCANS: usize = 512;
-/// The root pyramid groups this many consecutive roots per parent.
-pub const ROOT_FANOUT: usize = 4;
+/// Kept for old callers; the root pyramid always merges in pairs (PLAN_FIX5).
+pub const ROOT_FANOUT: usize = 2;
+/// Every strip is cut into this many equal m/z slices; each slice is the root of its
+/// own tile tree, and the root pyramid merges slices both in time and in m/z.
+pub const STRIP_MZ_SLICES: usize = 8;
 /// While there are more than this many roots, the pyramid is merged.
 pub const ROOT_MAX: usize = 8;
 /// Maximum node recursion depth.

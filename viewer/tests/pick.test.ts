@@ -64,7 +64,7 @@ function fakeGridCtx(peakCol: number): { ctx: SurfaceCtx; cache: TileCache; tidx
   const ctx: SurfaceCtx = {
     tidx, scans, meta, cache,
     transform: makeTransform(meta, 0, 0), target: { mz: 500, rt: 300 },
-    ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 1, drawList: [0],
+    ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 1, zeroGap: 0.5, drawList: [0],
   };
   return { ctx, cache, tidx };
 }
@@ -139,7 +139,7 @@ function fakeExactCtx(mz: number[], inten: number[]): SurfaceCtx {
       id: 0, ok: true, kind: "exact", bytes: 0,
       mz: Float64Array.from(mz), inten: Float32Array.from(inten),
       scanIds: Int32Array.from([0]), scanOff: Int32Array.from([0]), scanCount: Int32Array.from([mz.length]),
-      instances: new Float32Array(0),
+      instances: new Float32Array(0), hasGhosts: false,
     },
   });
   const scans: ScanTable = {
@@ -149,18 +149,18 @@ function fakeExactCtx(mz: number[], inten: number[]): SurfaceCtx {
   return {
     tidx, scans, meta, cache,
     transform: makeTransform(meta, 0, 0), target: { mz: 500, rt: 300 },
-    ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 0.01, drawList: [0],
+    ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 0.01, zeroGap: 0.5, drawList: [0],
   };
 }
 
-describe("heightAt on an exact tile follows D1 shapes", () => {
-  it("gap larger than G: zero between the shoulders, halfway down the falling one", () => {
+describe("heightAt on an exact tile follows revision-2 shapes", () => {
+  it("gap larger than zeroGap: zero between the shoulders, halfway down the falling one", () => {
     const ctx = fakeExactCtx([100, 105], [500, 500]);
     expect(heightAt(ctx, 100, 302)?.raw).toBe(500);
-    expect(heightAt(ctx, 101, 302)?.raw).toBe(0); // G=1: gap 5, zero between
+    expect(heightAt(ctx, 101, 302)?.raw).toBe(0); // gap 5 > zeroGap 0.5: zero between
     expect(heightAt(ctx, 104.5, 302)?.raw).toBe(0);
-    expect(heightAt(ctx, 100.1, 302)?.raw).toBeCloseTo(250); // S0=0.2, halfway down
-    expect(heightAt(ctx, 104.9, 302)?.raw).toBeCloseTo(250); // rising shoulder
+    expect(heightAt(ctx, 100.025, 302)?.raw).toBeCloseTo(250); // SHOULDER_MAX 0.05, halfway down
+    expect(heightAt(ctx, 104.975, 302)?.raw).toBeCloseTo(250); // rising shoulder
   });
 
   it("joined run: linear in world height between the points", () => {
@@ -170,11 +170,13 @@ describe("heightAt on an exact tile follows D1 shapes", () => {
     expect(hit?.y).toBeCloseTo(surfaceY(375, ctx.ui, 1000));
   });
 
-  it("single profile point: flat caps either side", () => {
+  it("single point, no ghosts: rising and falling shoulders either side", () => {
     const ctx = fakeExactCtx([100], [500]);
-    expect(heightAt(ctx, 99.9, 302)?.raw).toBe(500);
-    expect(heightAt(ctx, 100.1, 302)?.raw).toBe(500);
-    expect(heightAt(ctx, 100.2, 302)?.raw).toBe(0);
+    expect(heightAt(ctx, 100, 302)?.raw).toBe(500);
+    expect(heightAt(ctx, 99.975, 302)?.raw).toBeCloseTo(250); // rising shoulder
+    expect(heightAt(ctx, 100.025, 302)?.raw).toBeCloseTo(250); // falling shoulder
+    expect(heightAt(ctx, 99.9, 302)?.raw).toBe(0);
+    expect(heightAt(ctx, 100.1, 302)?.raw).toBe(0);
   });
 });
 
@@ -207,7 +209,7 @@ describe("nearest on a hand-built exact tile (D2)", () => {
         mz: Float64Array.from([100, 200, 300]),
         inten: Float32Array.from([100, 900, 50]),
         scanIds: Int32Array.from([0]), scanOff: Int32Array.from([0]), scanCount: Int32Array.from([3]),
-        instances: new Float32Array(4 * 4),
+        instances: new Float32Array(4 * 4), hasGhosts: false,
       },
     });
     const scans: ScanTable = {
@@ -259,7 +261,7 @@ describe("nearest on a hand-built exact tile (D2)", () => {
         mz: Float64Array.from([100, 200, 300]),
         inten: Float32Array.from([100, 900, 50]),
         scanIds: Int32Array.from([0]), scanOff: Int32Array.from([0]), scanCount: Int32Array.from([3]),
-        instances: new Float32Array(4 * 4),
+        instances: new Float32Array(4 * 4), hasGhosts: false,
       },
     });
     const scans: ScanTable = {
@@ -354,7 +356,7 @@ describe("row_rt is tile-relative (B5)", () => {
     const ctx: SurfaceCtx = {
       tidx, scans, meta: metaOff, cache,
       transform: makeTransform(metaOff, 0, 0), target: { mz: 500, rt: 2020 },
-      ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 1, drawList: [0],
+      ui: { gain: 1, clampN: 1, mode: 0, sy: 0 }, stickHalfMz: 1, zeroGap: 0.5, drawList: [0],
     };
     const mz = (peakCol + 0.5) * (1000 / 128);
     const rt = 1720 + (peakRow + 0.5) * (600 / 64);

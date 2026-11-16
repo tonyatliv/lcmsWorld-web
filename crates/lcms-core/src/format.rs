@@ -687,6 +687,10 @@ pub struct ExactTile {
     pub scans: Vec<ExactScan>,
     pub mz: Vec<f64>,
     pub intensity: Vec<f32>,
+    /// E3: per scan, the next point of that scan beyond this tile (NaN m/z = none).
+    /// Both empty = old format without ghosts; otherwise both have `scans.len()` entries.
+    pub ghost_mz: Vec<f64>,
+    pub ghost_intensity: Vec<f32>,
 }
 
 impl ExactTile {
@@ -706,6 +710,18 @@ impl ExactTile {
         }
         for v in &self.intensity {
             b.extend_from_slice(&v.to_le_bytes());
+        }
+        if !self.ghost_mz.is_empty() {
+            debug_assert_eq!(self.ghost_mz.len(), self.scans.len());
+            debug_assert_eq!(self.ghost_intensity.len(), self.scans.len());
+            let end = b.len();
+            b.resize(end.div_ceil(8) * 8, 0);
+            for v in &self.ghost_mz {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in &self.ghost_intensity {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
         }
         b
     }
@@ -769,17 +785,39 @@ impl ExactTile {
         let intensity = (0..n_points as usize)
             .map(|_| c.f32("exact intensity"))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut ghost_mz = Vec::new();
+        let mut ghost_intensity = Vec::new();
         if c.remaining() != 0 {
-            return Err(FormatError::CountMismatch {
-                what: "exact tile trailing bytes",
-                declared: 0,
-                actual: c.remaining() as u64,
-            });
+            let target = c.pos.div_ceil(8) * 8;
+            while c.pos < target {
+                if c.u8("exact ghost padding")? != 0 {
+                    return Err(FormatError::CountMismatch {
+                        what: "exact ghost padding",
+                        declared: 0,
+                        actual: 1,
+                    });
+                }
+            }
+            ghost_mz = (0..n_scans as usize)
+                .map(|_| c.f64("exact ghost mz"))
+                .collect::<Result<Vec<_>, _>>()?;
+            ghost_intensity = (0..n_scans as usize)
+                .map(|_| c.f32("exact ghost intensity"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if c.remaining() != 0 {
+                return Err(FormatError::CountMismatch {
+                    what: "exact tile trailing bytes",
+                    declared: 0,
+                    actual: c.remaining() as u64,
+                });
+            }
         }
         Ok(ExactTile {
             scans,
             mz,
             intensity,
+            ghost_mz,
+            ghost_intensity,
         })
     }
 }
@@ -1144,6 +1182,8 @@ mod tests {
             ],
             mz: vec![100.25, 200.5, 300.75],
             intensity: vec![1.0, 2.5, -3.25],
+            ghost_mz: Vec::new(),
+            ghost_intensity: Vec::new(),
         }
     }
 
@@ -1162,6 +1202,8 @@ mod tests {
             }],
             mz: vec![1.0],
             intensity: vec![2.0],
+            ghost_mz: Vec::new(),
+            ghost_intensity: Vec::new(),
         };
         let b1 = t1.encode();
         // 8 + 12 = 20 -> padded with 4 zeros to 24, then 8 + 4 bytes of point data.
@@ -1172,6 +1214,8 @@ mod tests {
             scans: vec![],
             mz: vec![],
             intensity: vec![],
+            ghost_mz: Vec::new(),
+            ghost_intensity: Vec::new(),
         };
         assert_eq!(ExactTile::decode(&t0.encode()).unwrap(), t0);
     }
@@ -1209,11 +1253,76 @@ mod tests {
             }],
             mz: vec![],
             intensity: vec![],
+            ghost_mz: Vec::new(),
+            ghost_intensity: Vec::new(),
         };
         let mut b4 = t4.encode();
         let pad = 8 + 12; // first padding position
         b4[pad] = 1;
         assert!(ExactTile::decode(&b4).is_err());
+    }
+
+    #[test]
+    fn exact_round_trip_with_ghosts() {
+        let t = ExactTile {
+            scans: vec![
+                ExactScan {
+                    scan_id: 1,
+                    point_offset: 0,
+                    point_count: 1,
+                },
+                ExactScan {
+                    scan_id: 2,
+                    point_offset: 1,
+                    point_count: 1,
+                },
+                ExactScan {
+                    scan_id: 3,
+                    point_offset: 2,
+                    point_count: 1,
+                },
+            ],
+            mz: vec![100.0, 200.0, 300.0],
+            intensity: vec![5.0, 6.0, 7.0],
+            ghost_mz: vec![101.5, f64::NAN, 300.25],
+            ghost_intensity: vec![1.5, 0.0, 2.25],
+        };
+        let b = t.encode();
+        let d = ExactTile::decode(&b).unwrap();
+        assert_eq!(d.scans, t.scans);
+        assert_eq!(d.mz, t.mz);
+        assert_eq!(d.intensity, t.intensity);
+        assert_eq!(d.ghost_mz.len(), 3);
+        assert_eq!(d.ghost_intensity, t.ghost_intensity);
+        for (a, e) in d.ghost_mz.iter().zip(&t.ghost_mz) {
+            assert_eq!(a.to_bits(), e.to_bits());
+        }
+    }
+
+    #[test]
+    fn exact_old_format_has_empty_ghosts() {
+        let t = sample_exact();
+        let d = ExactTile::decode(&t.encode()).unwrap();
+        assert!(d.ghost_mz.is_empty());
+        assert!(d.ghost_intensity.is_empty());
+    }
+
+    #[test]
+    fn exact_extra_byte_after_ghosts_is_error() {
+        let t = ExactTile {
+            scans: vec![ExactScan {
+                scan_id: 0,
+                point_offset: 0,
+                point_count: 1,
+            }],
+            mz: vec![1.0],
+            intensity: vec![2.0],
+            ghost_mz: vec![f64::NAN],
+            ghost_intensity: vec![0.0],
+        };
+        let mut b = t.encode();
+        b.push(0);
+        assert!(ExactTile::decode(&b).is_err());
     }
 
     #[test]

@@ -24,7 +24,14 @@ test("build while viewing: strips appear, camera survives checkpoints, final fil
     const w = window as unknown as Record<string, unknown>;
     w.lcmsBuildOptions = { strip_max_scans: 5 };
     w.lcmsStepMs = 5;
-    w.lcmsBuildDelayMs = 400;
+    // J4 allowance (old 400 -> 2000): the J1 sliced builder builds tiny strips far
+    // faster (each 5-scan strip is 8 small slice trees), so at 400 ms/step the whole
+    // build finished ~25 s before the slow provisional-file swaps could show more
+    // than two scan counts ("scan counts seen: 5,45"). The assertion (scan count
+    // climbs through >= 3 checkpoints, data on screen throughout) is unchanged; the
+    // per-step delay just stretches the build so the worker's 1500 ms checkpoint
+    // gate lands often while the view is open.
+    w.lcmsBuildDelayMs = 2000;
   });
   await page.goto("/");
   await page.setInputFiles("#file", mzml.pathname);

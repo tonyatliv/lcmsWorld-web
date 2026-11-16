@@ -1,6 +1,7 @@
 /**
- * Shared GLSL pieces (S10/B7): the height function is included verbatim in both
- * the grid and exact vertex shaders so CPU and GPU agree (S11 relies on it).
+ * Shared GLSL pieces. The height function is included verbatim in both the grid and
+ * exact vertex shaders so CPU and GPU agree. The lighting follows the original C++ model
+ * (one point light, flat per-face normals); its numbers are in LIGHTING_CONFIG.
  */
 
 export const HEIGHT_FN = `
@@ -22,42 +23,152 @@ float heightT(float intensity) {
 }
 `;
 
+/* ======================================================================================
+ * LIGHTING CONFIGURATION  -  edit the numbers here; reload the page to see the change.
+ *
+ *   colour = ramp colour * (ambient + power * cosTheta) + specular * power * cosAlpha^shininess
+ *   power  = brightness * (height / distance to the light)^2
+ *
+ * cosTheta: angle between the face normal and the direction to the light (1 = face-on).
+ * Faces turned away from the light get the ambient level only.
+ * World units: the ground plane is 1.78 wide (m/z) by 1.0 deep (time) before stretching.
+ * ==================================================================================== */
+export const LIGHTING_CONFIG = {
+  /** "Uniform lighting" (View menu) when a file is first opened and after Reset view.
+   * false = the point light below is on. */
+  uniformByDefault: false,
+  /** Light every face gets regardless of direction. Lower = stronger contrast between
+   * lit and unlit faces. (C++ original: 0.7) */
+  ambient: 0.6,
+  /** Extra light on a face-up surface directly under the light. ambient + brightness
+   * above 1 washes colours out towards white. (C++ original: 0.554) */
+  brightness: 0.8,
+  /** Height of the light above the ground plane, world units. Lower = a more local pool
+   * of light with a stronger fall-off towards the far corners. (C++ original: 3.9) */
+  height: 1.4,
+  /** Where the light hangs over the plane: 0 = lowest m/z edge, 1 = highest m/z edge. */
+  mzPosition: 0.25,
+  /** 0 = start-of-run edge, 1 = end-of-run edge (the edge nearest the opening camera).
+   * Off-centre, so side faces towards the light are brighter than those facing away. */
+  timePosition: 0.85,
+  /** Strength of the white highlight. 0 = none. (C++ original: 0.28) */
+  specular: 0.25,
+  /** Tightness of the highlight: higher = smaller, sharper. (C++ original: 5) */
+  shininess: 5,
+  /** true: when the view is stretched the light is raised by the same factor (and its
+   * power kept constant), so the lit area still covers the stretched plane. */
+  followStretch: true,
+};
+/* ============================== end of lighting configuration ========================= */
+
+/* ======================================================================================
+ * WIREFRAME CONFIGURATION (the dark lines along the edges of the data points)
+ * As in the C++ original: the lines ignore the light and are the surface colour
+ * multiplied by `brightness` (C++: ambient 0.2, light power 0), drawn solid.
+ * ==================================================================================== */
+export const WIREFRAME_CONFIG = {
+  /** Line colour = surface colour x this. 0 = black lines, 1 = invisible. (C++: 0.2) */
+  brightness: 0.45,
+  /** 1 = solid lines, lower = see-through. (C++: 1) */
+  opacity: 0.6,
+  /** How far the lines are pulled towards the camera in depth so they are not hidden by
+   * the face they lie on (fraction of the depth range). Too small: lines break up or
+   * vanish, vertical ones first. Too large: lines show through thin walls. */
+  depthBias: 2e-5,
+  /** Unless View > "Show small values" is ticked, lines are left off data whose height
+   * is below this fraction of the full height scale, so the flat base is not covered
+   * in lines. (C++ baseRemoval: 3.5 / 3 vertices / 3500 = 0.00033; before: 0.002) */
+  smallCutoff: 0.00033,
+  /** Full-detail data points: lines are dropped where they would be too dense. The
+   * measure is the on-screen spacing of neighbouring lines: the smaller of a data
+   * point width (m/z) and depth (one scan in time), in pixels. No lines at
+   * fadeStartPx or closer, full strength from fadeFullPx. 0 and 0 = always draw every
+   * line (the C++ original). */
+  fadeStartPx: 2,
+  fadeFullPx: 5,
+  /** The same two numbers for the coarse (far-away, averaged) tiles, measured on the
+   * smaller side of one grid cell. Kept high: outlining every cell of a distant tile turns
+   * the whole picture dark. */
+  gridFadeStartPx: 3,
+  gridFadeFullPx: 8,
+};
+/* ============================== end of wireframe configuration ======================== */
+
+/* ======================================================================================
+ * THIN PEAK CONFIGURATION
+ * A data point with no close neighbour is drawn as a spike with a sloping shoulder on
+ * each side. Each shoulder is at least this many screen pixels wide at its base, so a
+ * lone peak is never thinner than twice this, however far away or side-on it is.
+ * (Before: 0.5.)
+ * ==================================================================================== */
+export const THIN_PEAK_CONFIG = {
+  minShoulderPx: 1.5,
+};
+/* ============================== end of thin peak configuration ======================== */
+
+/**
+ * Lighting state for the current frame, in camera-relative world coordinates.
+ * main.ts render() fills it in once per frame, before anything is drawn; the
+ * renderers read it when they set their uniforms.
+ */
+export const lighting = {
+  lightPos: [0, LIGHTING_CONFIG.height, 0] as [number, number, number],
+  eyePos: [0, 1, 1] as [number, number, number],
+  /** (light height / LIGHT_HEIGHT)^2: keeps the brightness under the light constant
+   * when the light is raised because the view is stretched. */
+  gain: 1,
+};
+
+/** Height of the light above the ground plane, world units. */
+export const LIGHT_HEIGHT = LIGHTING_CONFIG.height;
+
+const glsl = (x: number): string => (Number.isFinite(x) ? x : 0).toFixed(6);
+
+/**
+ * Shared fragment code. The colour is taken from the 512-entry ramp with linear
+ * interpolation between neighbouring entries, so a face shows a continuous gradient
+ * (not one band per ramp entry). The normal is one per triangle (from screen-space
+ * derivatives); it is never averaged or smoothed between faces, so every face of a
+ * data point is a distinct flat shade.
+ * "Uniform lighting" (uFlatLighting = 1) shows the plain colour.
+ */
 export const FRAG_COMMON = `
 uniform sampler2D uRamp;
-uniform vec3 uLightDir;
+uniform vec3 uLightPos;      // camera-relative world position of the light
+uniform vec3 uEyePos;        // camera-relative world position of the camera
+uniform float uLightGain;    // see lighting.gain
 uniform float uFlatLighting;
-uniform float uCamDist; // camera distance (F10 zoom-flash fade)
 
-// F10: geometry much nearer the camera than the target pops during wheel
-// zoom (a 1 px stick at 1/10 the target distance is 10 px wide). Fragments
-// closer than NEAR_FADE_MIN than the target are discarded; between
-// NEAR_FADE_MIN and NEAR_FADE_MAX they dissolve through a 4x4 ordered dither.
-const float NEAR_FADE_MIN = 0.15; // eye depth / camera distance
-const float NEAR_FADE_MAX = 0.40;
-void nearFade() {
-  float r = (1.0 / gl_FragCoord.w) / uCamDist;
-  if (r < NEAR_FADE_MIN) discard;
-  if (r < NEAR_FADE_MAX) {
-    int x = int(mod(gl_FragCoord.x, 4.0));
-    int y = int(mod(gl_FragCoord.y, 4.0));
-    // row-major 4x4 Bayer matrix / 16
-    int c = x + y * 4;
-    int bayer[16];
-    bayer[0]=0; bayer[1]=8; bayer[2]=2; bayer[3]=10;
-    bayer[4]=12; bayer[5]=4; bayer[6]=14; bayer[7]=6;
-    bayer[8]=3; bayer[9]=11; bayer[10]=1; bayer[11]=9;
-    bayer[12]=15; bayer[13]=7; bayer[14]=13; bayer[15]=5;
-    float threshold = (float(bayer[c]) + 0.5) / 16.0;
-    if ((r - NEAR_FADE_MIN) / (NEAR_FADE_MAX - NEAR_FADE_MIN) < threshold) discard;
-  }
+const float AMBIENT = ${glsl(LIGHTING_CONFIG.ambient)};
+const float LIGHT_K = ${glsl(LIGHTING_CONFIG.brightness * LIGHTING_CONFIG.height * LIGHTING_CONFIG.height)};
+const float SPECULAR = ${glsl(LIGHTING_CONFIG.specular)};
+const float SHININESS = ${glsl(Math.max(0.01, LIGHTING_CONFIG.shininess))};
+
+vec3 rampColour(float coord) {
+  float f = clamp(coord, 0.0, 1.0) * 511.0;
+  int i0 = min(int(f), 511);
+  int i1 = min(i0 + 1, 511);
+  return mix(texelFetch(uRamp, ivec2(i0, 0), 0).rgb, texelFetch(uRamp, ivec2(i1, 0), 0).rgb, f - float(i0));
+}
+
+vec4 wireColour(float coord, float fade) {
+  return vec4(rampColour(coord) * ${glsl(WIREFRAME_CONFIG.brightness)}, ${glsl(WIREFRAME_CONFIG.opacity)} * fade);
 }
 
 vec4 shaded(vec3 vWorld, float vColorCoord) {
-  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
-  float diff = max(dot(n, normalize(uLightDir)), 0.0);
-  float light = 0.45 + mix(diff, 1.0, uFlatLighting) * 0.55;
-  int idx = clamp(int(vColorCoord * 255.0 + 0.5), 0, 255);
-  vec3 col = texelFetch(uRamp, ivec2(idx, 0), 0).rgb * light;
-  return vec4(col, 1.0);
+  vec3 base = rampColour(vColorCoord);
+  if (uFlatLighting > 0.5) return vec4(base, 1.0);
+  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld))); // flat: one normal per triangle
+  vec3 toEye = normalize(uEyePos - vWorld);
+  if (dot(n, toEye) < 0.0) n = -n;                        // always the side facing the viewer
+  vec3 toLight = uLightPos - vWorld;
+  float d2 = max(dot(toLight, toLight), 1e-6);
+  vec3 l = toLight * inversesqrt(d2);
+  float power = LIGHT_K * uLightGain / d2;
+  float cosTheta = clamp(dot(n, l), 0.0, 1.0);
+  float cosAlpha = clamp(dot(toEye, reflect(-l, n)), 0.0, 1.0);
+  float spec = SPECULAR * power * pow(max(cosAlpha, 1e-4), SHININESS);
+  vec3 col = base * (AMBIENT + power * cosTheta) + vec3(spec);
+  return vec4(min(col, vec3(1.0)), 1.0);
 }
 `;

@@ -412,11 +412,19 @@ fn cmd_dump_tile(file: PathBuf, index: usize) -> Result<()> {
         }
         Tile::Exact { tile, .. } => {
             println!("  scans {}:", tile.scans.len());
-            for sc in &tile.scans {
+            for (si, sc) in tile.scans.iter().enumerate() {
                 println!(
                     "    scan {} offset {} count {}",
                     sc.scan_id, sc.point_offset, sc.point_count
                 );
+                if si < tile.ghost_mz.len() {
+                    let gmz = tile.ghost_mz[si];
+                    if gmz.is_nan() {
+                        println!("      ghost none");
+                    } else {
+                        println!("      ghost {} {}", gmz, tile.ghost_intensity[si]);
+                    }
+                }
             }
             let pairs: Vec<(f64, f32)> = tile
                 .mz

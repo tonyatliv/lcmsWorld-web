@@ -37,10 +37,6 @@ export function inkColor(bgHex: string): string {
   return luminance(parseHex(bgHex)) > 0.55 ? "#22262b" : "#d5dbe2";
 }
 
-export function groundFillColor(bgHex: string): Rgb {
-  return mix(parseHex(bgHex), [128, 128, 128], 0.06);
-}
-
 export function groundOutlineColor(bgHex: string): Rgb {
   return mix(parseHex(bgHex), parseHex(inkColor(bgHex)), 0.5);
 }

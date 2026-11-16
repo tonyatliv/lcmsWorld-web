@@ -133,6 +133,8 @@ pub struct BuilderOptions {
     pub grid_h: u16,
     pub root_fanout: usize,
     pub root_max: usize,
+    /// m/z slices per strip (PLAN_FIX5). 1 = one full-width root per strip.
+    pub strip_mz_slices: usize,
 }
 
 impl Default for BuilderOptions {
@@ -149,6 +151,7 @@ impl Default for BuilderOptions {
             grid_h: consts::GRID_H,
             root_fanout: consts::ROOT_FANOUT,
             root_max: consts::ROOT_MAX,
+            strip_mz_slices: consts::STRIP_MZ_SLICES,
         }
     }
 }
@@ -215,6 +218,10 @@ struct RootRep {
     n_points: u64,
     node: usize,
     rows: Vec<GridRow>,
+    /// position in the root pyramid: time index (strip number, halved by every time
+    /// merge) and m/z column (slice number, halved by every m/z merge)
+    ti: usize,
+    cj: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -264,6 +271,12 @@ struct Builder<S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
     last_scan_rt: Option<f64>,
     prev_strip_last_rt: Option<f64>,
     scans_seen: usize,
+    // m/z slice lattice (PLAN_FIX5): slice j covers
+    // [slice_lo + j * slice_w, slice_lo + (j + 1) * slice_w). Fixed by the first strip
+    // that has points, so the slices of all strips line up exactly.
+    slice_lo: f64,
+    slice_w: f64,
+    strips_built: usize,
 }
 
 type BoxedProgress = Box<dyn FnMut(u64, u64)>;
@@ -371,6 +384,9 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             last_scan_rt: None,
             prev_strip_last_rt: None,
             scans_seen: 0,
+            slice_lo: 0.0,
+            slice_w: 0.0,
+            strips_built: 0,
         }
     }
 
@@ -543,31 +559,56 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         if strip_mz_min > strip_mz_max {
             return Ok(()); // no points in this strip: no tiles
         }
-        let hi = root_hi(strip_mz_min, strip_mz_max);
         let base = (self.scans.len() - strip.len()) as u32;
-        if let Some(id) = self.build_node(
-            &strip,
-            NodeRange {
+        // PLAN_FIX5: cut the strip into m/z slices on a lattice shared by all strips.
+        if self.slice_w <= 0.0 {
+            let slices = self.options.strip_mz_slices.max(1);
+            self.slice_lo = strip_mz_min;
+            self.slice_w = (root_hi(strip_mz_min, strip_mz_max) - strip_mz_min) / slices as f64;
+        }
+        let (slice_lo, slice_w) = (self.slice_lo, self.slice_w);
+        let edge = |j: i64| slice_lo + (j as f64) * slice_w;
+        // first and last slice that hold points of this strip (a later strip may reach
+        // outside the first strip's range: the lattice simply continues)
+        let mut j0 = ((strip_mz_min - slice_lo) / slice_w).floor() as i64;
+        while edge(j0) > strip_mz_min {
+            j0 -= 1;
+        }
+        while edge(j0 + 1) <= strip_mz_min {
+            j0 += 1;
+        }
+        let mut j1 = ((strip_mz_max - slice_lo) / slice_w).floor() as i64;
+        while edge(j1) > strip_mz_max {
+            j1 -= 1;
+        }
+        while edge(j1 + 1) <= strip_mz_max {
+            j1 += 1;
+        }
+        let ti = self.strips_built;
+        self.strips_built += 1;
+        for j in j0..=j1 {
+            let range = NodeRange {
                 s0: 0,
                 s1: strip.len(),
-                lo: strip_mz_min,
-                hi,
-            },
-            0,
-            base,
-        )? {
-            let rows = self.grid_rows(&strip, id);
-            let n = &self.nodes[id];
-            self.roots.push(RootRep {
-                mz_min: n.mz_min,
-                mz_max: n.mz_max,
-                rt_min: n.rt_min,
-                rt_max: n.rt_max,
-                max_intensity: n.max_intensity,
-                n_points: n.n_points as u64,
-                node: id,
-                rows,
-            });
+                lo: edge(j),
+                hi: edge(j + 1),
+            };
+            if let Some(id) = self.build_node(&strip, range, 0, base)? {
+                let rows = self.grid_rows(&strip, id, edge(j), edge(j + 1));
+                let n = &self.nodes[id];
+                self.roots.push(RootRep {
+                    mz_min: edge(j),
+                    mz_max: edge(j + 1),
+                    rt_min: n.rt_min,
+                    rt_max: n.rt_max,
+                    max_intensity: n.max_intensity,
+                    n_points: n.n_points as u64,
+                    node: id,
+                    rows,
+                    ti,
+                    cj: j,
+                });
+            }
         }
         {
             strip.clear();
@@ -604,15 +645,19 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             return Ok(Some(self.write_exact(strip, &ranges, s0, base)?));
         }
         let id = self.write_grid(strip, &ranges, r, n)?;
+        // PLAN_FIX4 H1: split in two, along the axis on which this tile's grid merges
+        // the most data. time_merge = scans per grid row; mz_merge = points per scan
+        // per grid column. Each level therefore doubles the resolution of the coarser
+        // axis: many gentle levels of detail instead of a few 4x4 jumps.
         let count = s1 - s0;
-        let st = if count >= 32 {
-            4
-        } else if count >= 8 {
-            2
+        let rows = (self.options.grid_h as usize).min(count).max(1);
+        let time_merge = count as f64 / rows as f64;
+        let mz_merge = (n as f64 / count as f64) / self.options.grid_w as f64;
+        let (st, sm): (usize, usize) = if count >= 2 && time_merge > mz_merge {
+            (2, 1)
         } else {
-            1
+            (1, 2)
         };
-        let sm = 16 / st;
         let mut children = Vec::new();
         for t in 0..st {
             let a = s0 + (count * t) / st;
@@ -699,6 +744,8 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         let mut scans = Vec::new();
         let mut mz = Vec::new();
         let mut intensity = Vec::new();
+        let mut ghost_mz = Vec::new();
+        let mut ghost_intensity = Vec::new();
         for (i, (a, b)) in ranges.iter().enumerate() {
             if a == b {
                 continue;
@@ -711,11 +758,21 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             let ss = &strip[s0 + i];
             mz.extend_from_slice(&ss.mz[*a..*b]);
             intensity.extend_from_slice(&ss.intensity[*a..*b]);
+            // E3 ghost: the next point of this scan beyond the tile, if any
+            if *b < ss.mz.len() {
+                ghost_mz.push(ss.mz[*b]);
+                ghost_intensity.push(ss.intensity[*b]);
+            } else {
+                ghost_mz.push(f64::NAN);
+                ghost_intensity.push(0.0);
+            }
         }
         let tile = ExactTile {
             scans,
             mz,
             intensity,
+            ghost_mz,
+            ghost_intensity,
         };
         let (offset, length, raw_length) = self.put_payload(&tile.encode())?;
         let max_intensity = tile.intensity.iter().copied().fold(0.0f32, f32::max);
@@ -762,10 +819,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
 
     /// Grid rows for a strip root (used by the root pyramid). Recomputed from the
     /// strip; only one row set per strip is ever in memory (B5 step 5).
-    fn grid_rows(&self, strip: &[StripScan], id: usize) -> Vec<GridRow> {
-        let n = &self.nodes[id];
-        let lo = n.mz_min;
-        let hi = n.mz_max;
+    fn grid_rows(&self, strip: &[StripScan], _id: usize, lo: f64, hi: f64) -> Vec<GridRow> {
         let w = self.options.grid_w as usize;
         let count = strip.len();
         let h = (self.options.grid_h as usize).min(count).max(1);
@@ -798,108 +852,173 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         rows
     }
 
-    /// Root pyramid (B5 step 5).
+    /// Root pyramid (B5 step 5, PLAN_FIX5). The roots form a table: one row per strip
+    /// (time index `ti`), one column per m/z slice (`cj`). Each round halves the table
+    /// along ONE axis by merging neighbouring pairs into a new parent tile:
+    ///   time round: (ti, cj) and (ti ^ 1, cj) -> (ti / 2, cj)
+    ///   m/z round:  (ti, cj) and (ti, cj ^ 1) -> (ti, cj / 2)
+    /// The axis is the one whose grid cells are currently the smaller on the ground
+    /// plane (which is 16/9 wide in m/z and 1 deep in time), so the cells of every level
+    /// stay roughly square on screen and each level is one gentle step coarser.
     fn merge_roots(&mut self) -> Result<(), BuildError> {
-        while self.roots.len() > self.options.root_max {
-            let chunk_size = self.options.root_fanout.max(2);
+        let mz_span = (self.mz_max - self.mz_min).max(1e-12);
+        let rt_span = (self.last_rt_end - self.rt_min).max(1e-12);
+        let w = self.options.grid_w as f64;
+        while self.roots.len() > self.options.root_max.max(1) {
             let old = std::mem::take(&mut self.roots);
-            let mut new_roots = Vec::new();
-            for chunk in old.chunks(chunk_size) {
-                if chunk.len() == 1 {
-                    new_roots.push(chunk[0].clone());
-                    continue;
-                }
-                let mz_min = chunk.iter().map(|r| r.mz_min).fold(f64::INFINITY, f64::min);
-                let mz_max = chunk
-                    .iter()
-                    .map(|r| r.mz_max)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let rt_min = chunk.iter().map(|r| r.rt_min).fold(f64::INFINITY, f64::min);
-                let rt_max = chunk
-                    .iter()
-                    .map(|r| r.rt_max)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let n_points: u64 = chunk.iter().map(|r| r.n_points).sum();
-                let max_intensity = chunk.iter().map(|r| r.max_intensity).fold(0.0f32, f32::max);
-
-                let all_rows: Vec<GridRow> = chunk.iter().flat_map(|r| r.rows.clone()).collect();
-                let total = all_rows.len();
-                let w = self.options.grid_w as usize;
-                let h = (self.options.grid_h as usize).min(total).max(1);
-                // which chunk child owns each source row
-                let mut owner = Vec::with_capacity(total);
-                for (ci, r) in chunk.iter().enumerate() {
-                    for _ in &r.rows {
-                        owner.push(ci);
-                    }
-                }
-                // rows: concatenate children's rows in time order, then merge
-                // consecutive rows (max) down to at most grid_h, recomputing row_rt
-                // as the midpoint of the merged span (B5 step 5).
-                let mut row_rt = vec![0.0f32; h];
-                let mut values = vec![0.0f32; w * h];
-                let mut merged_rows = Vec::with_capacity(h);
-                let pd = (mz_max - mz_min) / (w as f64);
-                for g in 0..h {
-                    let a = (total * g) / h;
-                    let b = (total * (g + 1)) / h;
-                    for r in a..b {
-                        let child = &chunk[owner[r]];
-                        let cd = (child.mz_max - child.mz_min) / (w as f64);
-                        for c in 0..w {
-                            let v = all_rows[r].vals[c];
-                            if v == 0.0 {
-                                continue;
-                            }
-                            // map each child cell's centre m/z to a parent column, take max
-                            let center = child.mz_min + (c as f64 + 0.5) * cd;
-                            let col = (((center - mz_min) / pd) as usize).min(w - 1);
-                            if v > values[g * w + col] {
-                                values[g * w + col] = v;
-                            }
-                        }
-                    }
-                    let start = all_rows[a].start;
-                    let end = all_rows[b - 1].end;
-                    row_rt[g] = ((start + end) * 0.5 - rt_min) as f32;
-                    let mut vals = vec![0.0f32; w];
-                    vals.copy_from_slice(&values[g * w..g * w + w]);
-                    merged_rows.push(GridRow { start, end, vals });
-                }
-
-                let tile = GridTile::new(self.options.grid_w, h as u16, row_rt, values)?;
-                let (offset, length, raw_length) = self.put_payload(&tile.encode())?;
-                let children: Vec<usize> = chunk.iter().map(|r| r.node).collect();
-                self.nodes.push(NodeDraft {
-                    kind: TILE_KIND_GRID,
-                    mz_min,
-                    mz_max,
-                    rt_min,
-                    rt_max,
-                    max_intensity,
-                    n_points: n_points as u32,
-                    grid_w: self.options.grid_w,
-                    grid_h: h as u16,
-                    offset,
-                    length,
-                    raw_length,
-                    children,
-                    level: 0,
-                });
-                new_roots.push(RootRep {
-                    mz_min,
-                    mz_max,
-                    rt_min,
-                    rt_max,
-                    max_intensity,
-                    n_points,
-                    node: self.nodes.len() - 1,
-                    rows: merged_rows,
-                });
+            let mut tis: Vec<usize> = old.iter().map(|r| r.ti).collect();
+            tis.sort_unstable();
+            tis.dedup();
+            let mut cjs: Vec<i64> = old.iter().map(|r| r.cj).collect();
+            cjs.sort_unstable();
+            cjs.dedup();
+            // mean size of one grid cell on the ground plane, per axis
+            let mut cell_w = 0.0f64;
+            let mut cell_d = 0.0f64;
+            for r in &old {
+                cell_w += (r.mz_max - r.mz_min) / mz_span * (16.0 / 9.0) / w;
+                cell_d += (r.rt_max - r.rt_min) / rt_span / (r.rows.len().max(1) as f64);
+            }
+            let merge_time = if tis.len() <= 1 {
+                false
+            } else if cjs.len() <= 1 {
+                true
+            } else {
+                cell_d <= cell_w
+            };
+            // group the pairs; BTreeMap keeps the result in (column, time) order
+            let mut groups: std::collections::BTreeMap<(i64, usize), Vec<RootRep>> =
+                std::collections::BTreeMap::new();
+            for r in old {
+                let key = if merge_time {
+                    (r.cj, r.ti / 2)
+                } else {
+                    (r.cj.div_euclid(2), r.ti)
+                };
+                groups.entry(key).or_default().push(r);
+            }
+            let mut new_roots = Vec::with_capacity(groups.len());
+            for ((cj, ti), chunk) in groups {
+                let mut rep = if chunk.len() == 1 {
+                    chunk.into_iter().next().unwrap() // no partner: carried up unchanged
+                } else {
+                    self.merge_reps(&chunk)?
+                };
+                rep.ti = ti;
+                rep.cj = cj;
+                new_roots.push(rep);
             }
             self.roots = new_roots;
         }
         Ok(())
+    }
+
+    /// One pyramid parent: a grid tile over the union of `chunk` (2 roots, side by side
+    /// in time or in m/z), computed from the children's grid rows by maximum.
+    fn merge_reps(&mut self, chunk: &[RootRep]) -> Result<RootRep, BuildError> {
+        let mz_min = chunk.iter().map(|r| r.mz_min).fold(f64::INFINITY, f64::min);
+        let mz_max = chunk
+            .iter()
+            .map(|r| r.mz_max)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let rt_min = chunk.iter().map(|r| r.rt_min).fold(f64::INFINITY, f64::min);
+        let rt_max = chunk
+            .iter()
+            .map(|r| r.rt_max)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let n_points: u64 = chunk.iter().map(|r| r.n_points).sum();
+        let max_intensity = chunk.iter().map(|r| r.max_intensity).fold(0.0f32, f32::max);
+
+        // every child row, tagged with its child, in time order
+        let mut src: Vec<(usize, &GridRow)> = Vec::new();
+        for (ci, r) in chunk.iter().enumerate() {
+            for row in &r.rows {
+                src.push((ci, row));
+            }
+        }
+        src.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+        // a slot = the child rows that start at the same time. Children side by side in
+        // time give one row per slot; children side by side in m/z give one row of each
+        // child per slot (they come from the same scans).
+        let mut slot_first: Vec<usize> = Vec::new();
+        for i in 0..src.len() {
+            if i == 0 || src[i].1.start != src[i - 1].1.start {
+                slot_first.push(i);
+            }
+        }
+        let total = slot_first.len();
+        let w = self.options.grid_w as usize;
+        let h = (self.options.grid_h as usize).min(total).max(1);
+        // consecutive slots are merged (max) down to at most grid_h rows; row_rt is the
+        // midpoint of the merged span (B5 step 5)
+        let mut row_rt = vec![0.0f32; h];
+        let mut values = vec![0.0f32; w * h];
+        let mut merged_rows = Vec::with_capacity(h);
+        let pd = (mz_max - mz_min) / (w as f64);
+        for g in 0..h {
+            let a = slot_first[(total * g) / h];
+            let b = if g + 1 == h {
+                src.len()
+            } else {
+                slot_first[(total * (g + 1)) / h]
+            };
+            let mut start = f64::INFINITY;
+            let mut end = f64::NEG_INFINITY;
+            for (ci, row) in &src[a..b] {
+                let child = &chunk[*ci];
+                let cd = (child.mz_max - child.mz_min) / (w as f64);
+                for c in 0..w {
+                    let v = row.vals[c];
+                    if v == 0.0 {
+                        continue;
+                    }
+                    // map each child cell's centre m/z to a parent column, take max
+                    let center = child.mz_min + (c as f64 + 0.5) * cd;
+                    let col = (((center - mz_min) / pd) as usize).min(w - 1);
+                    if v > values[g * w + col] {
+                        values[g * w + col] = v;
+                    }
+                }
+                start = start.min(row.start);
+                end = end.max(row.end);
+            }
+            row_rt[g] = ((start + end) * 0.5 - rt_min) as f32;
+            let mut vals = vec![0.0f32; w];
+            vals.copy_from_slice(&values[g * w..g * w + w]);
+            merged_rows.push(GridRow { start, end, vals });
+        }
+
+        let tile = GridTile::new(self.options.grid_w, h as u16, row_rt, values)?;
+        let (offset, length, raw_length) = self.put_payload(&tile.encode())?;
+        let children: Vec<usize> = chunk.iter().map(|r| r.node).collect();
+        self.nodes.push(NodeDraft {
+            kind: TILE_KIND_GRID,
+            mz_min,
+            mz_max,
+            rt_min,
+            rt_max,
+            max_intensity,
+            n_points: n_points as u32,
+            grid_w: self.options.grid_w,
+            grid_h: h as u16,
+            offset,
+            length,
+            raw_length,
+            children,
+            level: 0,
+        });
+        Ok(RootRep {
+            mz_min,
+            mz_max,
+            rt_min,
+            rt_max,
+            max_intensity,
+            n_points,
+            node: self.nodes.len() - 1,
+            rows: merged_rows,
+            ti: 0,
+            cj: 0,
+        })
     }
 
     /// Write the tail (META, TIDX, SCAN, Directory) and rewrite the header
@@ -1429,6 +1548,202 @@ mod tests {
     }
 
     #[test]
+    fn every_grid_tile_has_at_most_two_children() {
+        let opts = BuilderOptions {
+            strip_max_points: 100_000,
+            strip_max_scans: 8,
+            leaf_max_points: 512,
+            root_max: 2,
+            root_fanout: 2,
+            ..Default::default()
+        };
+        let (bytes, summary) = build_from_synth(
+            &synth::presets::small(),
+            &synth::WriteOptions::default(),
+            opts,
+        );
+        let d = decode_file(bytes);
+        check_invariants(&d, &summary);
+        let roots = summary.root_count as usize;
+        let mut mz_split = false;
+        let mut time_split = false;
+        for i in roots..d.tiles.len() {
+            let t = &d.tiles[i];
+            if t.kind != format::TILE_KIND_GRID || t.child_count == 0 {
+                continue;
+            }
+            assert!(
+                t.child_count == 1 || t.child_count == 2,
+                "grid tile {} has {} children",
+                i,
+                t.child_count
+            );
+            let kids =
+                &d.tiles[t.first_child as usize..t.first_child as usize + t.child_count as usize];
+            if kids.len() == 2 {
+                if kids[0].mz_min != kids[1].mz_min || kids[0].mz_max != kids[1].mz_max {
+                    mz_split = true;
+                }
+                if kids[0].rt_min != kids[1].rt_min || kids[0].rt_max != kids[1].rt_max {
+                    time_split = true;
+                }
+            }
+        }
+        assert!(mz_split, "no grid tile splits its children along m/z");
+        assert!(time_split, "no grid tile splits its children along time");
+    }
+
+    #[test]
+    fn strip_slices_line_up_across_strips() {
+        // PLAN_FIX5: no pyramid (root_max huge), so the roots ARE the strip slices
+        let opts = BuilderOptions {
+            strip_max_points: 100_000,
+            strip_max_scans: 8,
+            leaf_max_points: 512,
+            root_max: 1_000_000,
+            ..Default::default()
+        };
+        let (bytes, summary) = build_from_synth(
+            &synth::presets::small(),
+            &synth::WriteOptions::default(),
+            opts,
+        );
+        let d = decode_file(bytes);
+        check_invariants(&d, &summary);
+        let roots = &d.tiles[..summary.root_count as usize];
+        let strips = d.scans.len().div_ceil(8);
+        assert!(strips >= 4, "test needs several strips, got {strips}");
+        assert!(roots.len() > strips, "expected several slices per strip");
+        assert!(roots.len() <= strips * (consts::STRIP_MZ_SLICES + 1));
+        // every slice of every strip starts on the same few m/z edges
+        let mut edges: Vec<u64> = roots
+            .iter()
+            .filter(|t| t.kind == TILE_KIND_GRID)
+            .map(|t| t.mz_min.to_bits())
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        assert!(
+            edges.len() <= consts::STRIP_MZ_SLICES + 1,
+            "{} different slice edges",
+            edges.len()
+        );
+    }
+
+    #[test]
+    fn root_pyramid_merges_in_time_and_in_mz() {
+        // PLAN_FIX5: root_max = 1 forces the pyramid all the way up to one root
+        let opts = BuilderOptions {
+            strip_max_points: 100_000,
+            strip_max_scans: 8,
+            leaf_max_points: 512,
+            root_max: 1,
+            ..Default::default()
+        };
+        let (bytes, summary) = build_from_synth(
+            &synth::presets::small(),
+            &synth::WriteOptions::default(),
+            opts,
+        );
+        let d = decode_file(bytes);
+        check_invariants(&d, &summary);
+        assert_eq!(summary.root_count, 1);
+        let root = &d.tiles[0];
+        assert!(root.mz_min <= d.meta.mz_min && root.mz_max >= d.meta.mz_max);
+        assert!(root.rt_min <= d.meta.rt_min && root.rt_max >= d.meta.rt_max);
+        // walk the top 4 levels: they must contain a pair side by side in m/z and a
+        // pair side by side in time, and the pairs must tile exactly (no gap, no overlap)
+        let mut mz_pair = false;
+        let mut time_pair = false;
+        for t in d.tiles.iter().filter(|t| t.level < 4 && t.child_count == 2) {
+            let a = &d.tiles[t.first_child as usize];
+            let b = &d.tiles[t.first_child as usize + 1];
+            if a.kind != TILE_KIND_GRID || b.kind != TILE_KIND_GRID {
+                continue; // exact tiles have tight bounds
+            }
+            if a.rt_min == b.rt_min && a.rt_max == b.rt_max {
+                assert_eq!(a.mz_max, b.mz_min, "m/z pair does not tile");
+                mz_pair = true;
+            } else if a.mz_min == b.mz_min && a.mz_max == b.mz_max {
+                assert_eq!(a.rt_max, b.rt_min, "time pair does not tile");
+                time_pair = true;
+            }
+        }
+        assert!(mz_pair, "no m/z merge near the top of the tree");
+        assert!(time_pair, "no time merge near the top of the tree");
+    }
+
+    #[test]
+    fn ghosts_are_the_next_point_of_the_scan() {
+        let opts = BuilderOptions {
+            strip_max_points: 100_000,
+            strip_max_scans: 8,
+            leaf_max_points: 512,
+            root_max: 2,
+            root_fanout: 2,
+            ..Default::default()
+        };
+        let (bytes, _summary) = build_from_synth(
+            &synth::presets::small(),
+            &synth::WriteOptions::default(),
+            opts,
+        );
+        let d = decode_file(bytes);
+        let mut per_scan: std::collections::BTreeMap<u32, Vec<(f64, f32)>> = Default::default();
+        let mut exact_count = 0;
+        for t in &d.tiles {
+            if t.kind != TILE_KIND_EXACT {
+                continue;
+            }
+            exact_count += 1;
+            let e = ExactTile::decode(&tile_payload(&d, t)).expect("exact payload");
+            assert_eq!(e.ghost_mz.len(), e.scans.len());
+            assert_eq!(e.ghost_intensity.len(), e.scans.len());
+            for s in &e.scans {
+                let a = s.point_offset as usize;
+                let b = (s.point_offset + s.point_count) as usize;
+                per_scan.entry(s.scan_id).or_default().extend(
+                    e.mz[a..b]
+                        .iter()
+                        .copied()
+                        .zip(e.intensity[a..b].iter().copied()),
+                );
+            }
+        }
+        assert!(exact_count >= 2, "expected many exact tiles");
+        for v in per_scan.values_mut() {
+            v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        }
+        let mut any_ghost = false;
+        for t in &d.tiles {
+            if t.kind != TILE_KIND_EXACT {
+                continue;
+            }
+            let e = ExactTile::decode(&tile_payload(&d, t)).expect("exact payload");
+            for (si, s) in e.scans.iter().enumerate() {
+                let last = e.mz[(s.point_offset + s.point_count - 1) as usize];
+                let pts = &per_scan[&s.scan_id];
+                let expect = pts.iter().find(|(m, _)| *m > last);
+                let gmz = e.ghost_mz[si];
+                match expect {
+                    Some((m, i)) => {
+                        assert!(!gmz.is_nan(), "scan {} should have a ghost", s.scan_id);
+                        assert_eq!(gmz, *m, "ghost m/z for scan {}", s.scan_id);
+                        assert_eq!(
+                            e.ghost_intensity[si], *i,
+                            "ghost intensity for scan {}",
+                            s.scan_id
+                        );
+                        any_ghost = true;
+                    }
+                    None => assert!(gmz.is_nan(), "scan {} should have no ghost", s.scan_id),
+                }
+            }
+        }
+        assert!(any_ghost, "at least one non-NaN ghost expected");
+    }
+
+    #[test]
     fn single_scan_file() {
         let params = SynthParams {
             ms2_every: None,
@@ -1445,7 +1760,8 @@ mod tests {
         check_invariants(&d, &summary);
         assert_eq!(d.scans.len(), 1);
         // single scan: rt_end = rt + 1.0 is checked in check_invariants
-        assert_eq!(summary.root_count, 1);
+        // one strip = at most STRIP_MZ_SLICES roots (PLAN_FIX5)
+        assert!(summary.root_count >= 1 && summary.root_count as usize <= consts::STRIP_MZ_SLICES);
     }
 
     #[test]
@@ -1462,6 +1778,7 @@ mod tests {
             leaf_max_points: 8192,
             root_max: 1,
             root_fanout: 2,
+            strip_mz_slices: 1, // one full-width root per strip, as this test assumes
             ..Default::default()
         };
         let (bytes, summary) = build_from_synth(&p, &synth::WriteOptions::default(), opts);
