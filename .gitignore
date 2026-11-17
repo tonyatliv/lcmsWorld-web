@@ -12,3 +12,9 @@ viewer/public/fixtures/datasetA.lcms
 viewer/public/fixtures/small_c.lcms
 viewer/public/fixtures/small.mzML
 RawFileReader/
+
+# Thermo RawFileReader clone (their licence; never commit)
+RawFileReader/
+server-bundle/
+tools/raw2scans/bin/
+tools/raw2scans/obj/

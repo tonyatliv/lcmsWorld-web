@@ -1,0 +1,11 @@
+<IfModule mod_deflate.c>
+  SetEnvIfNoCase Request_URI "\.lcms$" no-gzip dont-vary
+</IfModule>
+<IfModule mod_mime.c>
+  AddType application/octet-stream .lcms
+</IfModule>
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^(inbox|jobs|bin)/ - [F,L]
+  RewriteRule ^config\.php$ - [F,L]
+</IfModule>

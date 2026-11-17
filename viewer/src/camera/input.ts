@@ -3,6 +3,7 @@ import type { OrbitCamera } from "./OrbitCamera.ts";
 import { clampTarget, worldToMz, worldToRt, type WorldTransform } from "../coords.ts";
 
 export interface InputHooks {
+  /** the current view meta: must stay fresh (a getter) - attach happens once (fixes.md F5) */
   meta: Meta;
   getTransform(): WorldTransform;
   getTarget(): { mz: number; rt: number };

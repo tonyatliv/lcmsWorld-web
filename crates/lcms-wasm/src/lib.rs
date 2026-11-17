@@ -7,7 +7,7 @@ use js_sys::{Date, Float64Array, Function, Uint8Array};
 use std::io::Read;
 
 use lcms_core::builder::{self, BuildError, BuilderOptions, Sink};
-use lcms_core::mzml::MzmlReader;
+use lcms_core::mzml::MzmlSource;
 use wasm_bindgen::{prelude::*, JsCast};
 
 #[derive(serde::Deserialize)]
@@ -134,7 +134,7 @@ pub fn build(
         total: input_len,
     };
     let reader =
-        MzmlReader::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
+        MzmlSource::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
     let sink = JsSink {
         write: write.clone(),
         // one-shot path: nothing is ever written past file_length
@@ -212,7 +212,7 @@ fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOption
 /// is still being written.
 #[wasm_bindgen]
 pub struct WasmBuild {
-    session: Option<builder::BuildSession<MzmlReader<ReadAdapter>, JsSink>>,
+    session: Option<builder::BuildSession<MzmlSource<ReadAdapter>, JsSink>>,
 }
 
 #[wasm_bindgen]
@@ -234,7 +234,7 @@ impl WasmBuild {
             total: input_len,
         };
         let reader =
-            MzmlReader::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
+            MzmlSource::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
         let sink = JsSink {
             write: write.clone(),
             truncate: truncate.clone(),
@@ -303,7 +303,7 @@ impl WasmBuild {
 impl WasmBuild {
     fn session(
         &mut self,
-    ) -> Result<&mut builder::BuildSession<MzmlReader<ReadAdapter>, JsSink>, JsValue> {
+    ) -> Result<&mut builder::BuildSession<MzmlSource<ReadAdapter>, JsSink>, JsValue> {
         self.session
             .as_mut()
             .ok_or_else(|| JsValue::from(JsError::new("build already finished")))

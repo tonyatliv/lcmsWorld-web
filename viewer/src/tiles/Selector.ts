@@ -1,4 +1,4 @@
-import type { TileIndex } from "../format/tidx.ts";
+import { tileUnknown, type TileIndex } from "../format/tidx.ts";
 import type { WorldTransform } from "../coords.ts";
 
 /**
@@ -228,7 +228,9 @@ export function select(input: SelectInput): Selection {
     heap.push(makeNode(idx, fallback));
   };
 
-  for (let i = 0; i < tidx.rootCount; i++) if (visible(i)) add(i, -1);
+  // K2b rule A4: tiles of unknown kind/encoding are never drawn or requested,
+  // and neither are their children (the subtree below one is never enqueued).
+  for (let i = 0; i < tidx.rootCount; i++) if (visible(i) && !tileUnknown(tidx, i)) add(i, -1);
 
   while (heap.length > 0) {
     const n = heap.pop();
@@ -265,7 +267,7 @@ export function select(input: SelectInput): Selection {
         let g = 0;
         let e = 0;
         for (let c = first; c < first + childCount; c++) {
-          if (!visible(c)) continue; // off-screen children are never requested
+          if (!visible(c) || tileUnknown(tidx, c)) continue; // off-screen and unknown tiles are never requested
           kids.push(c);
           const cc = tileCost(tidx, c);
           g += cc.grid;

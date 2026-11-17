@@ -21,6 +21,8 @@ pub enum FormatError {
     },
     #[error("bad magic: not an LCMSWEB file")]
     BadMagic,
+    #[error("this file needs a newer viewer (format {0})")]
+    NeedsNewerViewer(u32),
     #[error("unsupported format version {0}")]
     UnsupportedVersion(u32),
     #[error("bad header size {0} (expected {expected})", expected = consts::HEADER_SIZE)]
@@ -81,6 +83,8 @@ pub const FLAG_BUILD_COMPLETE: u32 = 1;
 pub const TAG_META: [u8; 4] = *b"META";
 pub const TAG_TIDX: [u8; 4] = *b"TIDX";
 pub const TAG_SCAN: [u8; 4] = *b"SCAN";
+/// K2b part C: source-metadata JSON section (final tail only).
+pub const TAG_SRCM: [u8; 4] = *b"SRCM";
 
 /// Cursor over a byte slice that turns every read into a bounds-checked fallible read.
 struct Cursor<'a> {
@@ -163,6 +167,7 @@ pub struct Header {
     pub file_length: u64,
     pub flags: u32,
     pub tail_offset: u64,
+    pub minor_version: u32,
 }
 
 impl Header {
@@ -177,7 +182,8 @@ impl Header {
         b.extend_from_slice(&self.file_length.to_le_bytes());
         b.extend_from_slice(&self.flags.to_le_bytes());
         b.extend_from_slice(&self.tail_offset.to_le_bytes());
-        b.extend_from_slice(&[0u8; 12]); // reserved
+        b.extend_from_slice(&self.minor_version.to_le_bytes());
+        b.extend_from_slice(&[0u8; 8]); // reserved
         debug_assert_eq!(b.len(), consts::HEADER_SIZE);
         b
     }
@@ -195,6 +201,11 @@ impl Header {
             return Err(FormatError::BadMagic);
         }
         let version = c.u32("version")?;
+        // K2b: a major version we know nothing about is refused; ANY minor version
+        // of a known major version is accepted (tolerant reader rule A1).
+        if version > consts::FORMAT_VERSION {
+            return Err(FormatError::NeedsNewerViewer(version));
+        }
         if version != consts::FORMAT_VERSION {
             return Err(FormatError::UnsupportedVersion(version));
         }
@@ -211,6 +222,7 @@ impl Header {
             file_length: c.u64("file_length")?,
             flags: c.u32("flags")?,
             tail_offset: c.u64("tail_offset")?,
+            minor_version: c.u32("minor_version")?,
         })
     }
 }
@@ -394,14 +406,11 @@ impl TileRecord {
         let offset = c.u64("offset")?;
         let length = c.u32("length")?;
         let raw_length = c.u32("raw_length")?;
+        // K2b rule A4: unknown kinds and encodings are kept in the record; the
+        // tile reader decides per tile (UnknownTileKind), so one future tile does
+        // not make the file unreadable.
         let kind = c.u8("kind")?;
-        if kind != TILE_KIND_GRID && kind != TILE_KIND_EXACT {
-            return Err(FormatError::BadTileKind(kind));
-        }
         let encoding = c.u8("encoding")?;
-        if encoding as u32 != ENCODING_RAW && encoding as u32 != ENCODING_ZLIB {
-            return Err(FormatError::BadEncoding(encoding as u32));
-        }
         let level = c.u16("level")?;
         let first_child = c.u32("first_child")?;
         let child_count = c.u16("child_count")?;
@@ -448,7 +457,9 @@ pub fn decode_tidx(buf: &[u8]) -> Result<(u32, Vec<TileRecord>), FormatError> {
     let tile_count = c.u32("tile_count")?;
     let root_count = c.u32("root_count")?;
     let record_size = c.u32("record_size")?;
-    if record_size != consts::TIDX_RECORD_SIZE {
+    // K2b: a LARGER record size means future fields; walk with the stored size
+    // and read only the first 80 bytes of each record (tolerant reader rule A2).
+    if record_size < consts::TIDX_RECORD_SIZE {
         return Err(FormatError::BadRecordSize {
             section: "TIDX",
             expected: consts::TIDX_RECORD_SIZE,
@@ -456,18 +467,19 @@ pub fn decode_tidx(buf: &[u8]) -> Result<(u32, Vec<TileRecord>), FormatError> {
         });
     }
     c.take(4, "reserved")?;
-    let want = (tile_count as u64)
-        .checked_mul(consts::TIDX_RECORD_SIZE as u64)
-        .ok_or(FormatError::CountMismatch {
-            what: "TIDX",
-            declared: u64::MAX,
-            actual: 0,
-        })?;
+    let want =
+        (tile_count as u64)
+            .checked_mul(record_size as u64)
+            .ok_or(FormatError::CountMismatch {
+                what: "TIDX",
+                declared: u64::MAX,
+                actual: 0,
+            })?;
     if c.remaining() as u64 != want {
         return Err(FormatError::CountMismatch {
             what: "TIDX",
             declared: tile_count as u64,
-            actual: c.remaining() as u64 / consts::TIDX_RECORD_SIZE as u64,
+            actual: c.remaining() as u64 / record_size as u64,
         });
     }
     if root_count > tile_count {
@@ -477,21 +489,10 @@ pub fn decode_tidx(buf: &[u8]) -> Result<(u32, Vec<TileRecord>), FormatError> {
             actual: tile_count as u64,
         });
     }
-    let records = {
-        const REC: usize = consts::TIDX_RECORD_SIZE as usize;
-        let (chunks, rest) = buf[c.pos..].as_chunks::<REC>();
-        if !rest.is_empty() {
-            return Err(FormatError::Truncated {
-                what: "TIDX",
-                need: REC,
-                have: rest.len(),
-            });
-        }
-        chunks
-            .iter()
-            .map(|r| TileRecord::decode(r))
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let records = buf[c.pos..]
+        .chunks(record_size as usize)
+        .map(|r| TileRecord::decode(&r[..consts::TIDX_RECORD_SIZE as usize]))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((root_count, records))
 }
 
@@ -504,6 +505,25 @@ pub struct ScanRecord {
     pub spectrum_index: u32,
     pub n_points: u32,
     pub tic: f32,
+    /// K2b part B. Bit 0: the flags are valid. Bit 1: the scan is centroid.
+    pub flags: u32,
+}
+
+/// K2b part B: which acquisition mode a scan used. Valid per-scan flags win;
+/// otherwise the file-level META mode applies, with `Mixed` read as profile.
+pub fn scan_mode(rec: &ScanRecord, file_mode: SpectrumMode) -> SpectrumMode {
+    if rec.flags & 1 != 0 {
+        if rec.flags & 2 != 0 {
+            SpectrumMode::Centroid
+        } else {
+            SpectrumMode::Profile
+        }
+    } else {
+        match file_mode {
+            SpectrumMode::Centroid => SpectrumMode::Centroid,
+            SpectrumMode::Profile | SpectrumMode::Mixed => SpectrumMode::Profile,
+        }
+    }
 }
 
 impl ScanRecord {
@@ -514,7 +534,7 @@ impl ScanRecord {
         b.extend_from_slice(&self.spectrum_index.to_le_bytes());
         b.extend_from_slice(&self.n_points.to_le_bytes());
         b.extend_from_slice(&self.tic.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        b.extend_from_slice(&self.flags.to_le_bytes());
         debug_assert_eq!(b.len(), consts::SCAN_RECORD_SIZE as usize);
         b
     }
@@ -527,6 +547,7 @@ impl ScanRecord {
             spectrum_index: c.u32("spectrum_index")?,
             n_points: c.u32("n_points")?,
             tic: c.f32("tic")?,
+            flags: c.u32("flags")?,
         })
     }
 }
@@ -547,42 +568,32 @@ pub fn decode_scans(buf: &[u8]) -> Result<Vec<ScanRecord>, FormatError> {
     let mut c = Cursor::new(buf);
     let scan_count = c.u32("scan_count")?;
     let record_size = c.u32("record_size")?;
-    if record_size != consts::SCAN_RECORD_SIZE {
+    if record_size < consts::SCAN_RECORD_SIZE {
         return Err(FormatError::BadRecordSize {
             section: "SCAN",
             expected: consts::SCAN_RECORD_SIZE,
             got: record_size,
         });
     }
-    let want = (scan_count as u64)
-        .checked_mul(consts::SCAN_RECORD_SIZE as u64)
-        .ok_or(FormatError::CountMismatch {
-            what: "SCAN",
-            declared: u64::MAX,
-            actual: 0,
-        })?;
+    let want =
+        (scan_count as u64)
+            .checked_mul(record_size as u64)
+            .ok_or(FormatError::CountMismatch {
+                what: "SCAN",
+                declared: u64::MAX,
+                actual: 0,
+            })?;
     if c.remaining() as u64 != want {
         return Err(FormatError::CountMismatch {
             what: "SCAN",
             declared: scan_count as u64,
-            actual: c.remaining() as u64 / consts::SCAN_RECORD_SIZE as u64,
+            actual: c.remaining() as u64 / record_size as u64,
         });
     }
-    {
-        const REC: usize = consts::SCAN_RECORD_SIZE as usize;
-        let (chunks, rest) = buf[c.pos..].as_chunks::<REC>();
-        if !rest.is_empty() {
-            return Err(FormatError::Truncated {
-                what: "SCAN",
-                need: REC,
-                have: rest.len(),
-            });
-        }
-        chunks
-            .iter()
-            .map(|r| ScanRecord::decode(r))
-            .collect::<Result<Vec<_>, _>>()
-    }
+    buf[c.pos..]
+        .chunks(record_size as usize)
+        .map(|r| ScanRecord::decode(&r[..consts::SCAN_RECORD_SIZE as usize]))
+        .collect::<Result<Vec<_>, _>>()
 }
 
 // --- Grid tile payload -----------------------------------------------------------
@@ -875,6 +886,7 @@ mod tests {
             file_length: 4128,
             flags: FLAG_BUILD_COMPLETE,
             tail_offset: 4096,
+            minor_version: 0, // K2b: a pre-K2b file has 0 here
         }
     }
 
@@ -917,8 +929,23 @@ mod tests {
         b[8] = 2;
         assert!(matches!(
             Header::decode(&b),
-            Err(FormatError::UnsupportedVersion(2))
+            Err(FormatError::NeedsNewerViewer(2))
         ));
+        assert_eq!(
+            format!("{}", FormatError::NeedsNewerViewer(2)),
+            "this file needs a newer viewer (format 2)"
+        );
+    }
+
+    #[test]
+    fn header_minor_version_any_is_accepted() {
+        // K2b rule A1: ANY minor version of a known major version opens.
+        let mut b = sample_header().encode();
+        let off = 52; // magic8 ver4 hdrsz4 dir8 dirlen4 sec4 flen8 flags4 tail8 = 52
+        b[off] = 7;
+        b[off + 1] = 0;
+        let d = Header::decode(&b).unwrap();
+        assert_eq!(d.minor_version, 7);
     }
 
     #[test]
@@ -1055,6 +1082,30 @@ mod tests {
     }
 
     #[test]
+    fn tidx_padded_record_size_decodes_the_same() {
+        // K2b rule A2: record_size 96 (16 extra padding bytes per record) must
+        // decode to exactly the same records as the unpadded section.
+        let records = vec![sample_tile_record(), {
+            let mut r = sample_tile_record();
+            r.kind = TILE_KIND_EXACT;
+            r.child_count = 0;
+            r.first_child = NO_CHILD;
+            r
+        }];
+        let plain = encode_tidx(1, &records);
+        let mut padded: Vec<u8> = plain[..16].to_vec();
+        padded[8] = 96; // record_size
+        padded[12] = 0;
+        for r in &records {
+            padded.extend_from_slice(&r.encode());
+            padded.extend_from_slice(&[0u8; 16]); // future fields
+        }
+        let (roots, decoded) = decode_tidx(&padded).unwrap();
+        assert_eq!(roots, 1);
+        assert_eq!(decoded, records);
+    }
+
+    #[test]
     fn tidx_round_trip() {
         let records = vec![
             sample_tile_record(),
@@ -1088,10 +1139,13 @@ mod tests {
             decode_tidx(&b),
             Err(FormatError::BadRecordSize { .. })
         ));
-        // bad kind byte
+        // K2b rule A4: an unknown kind byte is kept, not refused here;
+        // the tile reader decides per tile.
         let mut b = good.clone();
         b[16 + 16] = 5;
-        assert!(matches!(decode_tidx(&b), Err(FormatError::BadTileKind(5))));
+        let (roots, recs) = decode_tidx(&b).unwrap();
+        assert_eq!(roots, 1);
+        assert_eq!(recs[0].kind, 5);
         // root_count > tile_count
         let mut b = good.clone();
         b[4] = 2;
@@ -1107,6 +1161,7 @@ mod tests {
                 spectrum_index: 0,
                 n_points: 12_345,
                 tic: 1.5e6,
+                flags: 3,
             },
             ScanRecord {
                 rt: 12.85,
@@ -1114,6 +1169,7 @@ mod tests {
                 spectrum_index: 4,
                 n_points: 0,
                 tic: 0.0,
+                flags: 0, // an old file: flags not valid
             },
         ];
         let b = encode_scans(&records);
@@ -1126,6 +1182,52 @@ mod tests {
             decode_scans(&bad),
             Err(FormatError::BadRecordSize { .. })
         ));
+    }
+
+    #[test]
+    fn scans_padded_record_size_decodes_the_same() {
+        // K2b rule A2: record_size 40 (8 extra bytes per record) still decodes.
+        let records = vec![ScanRecord {
+            rt: 1.5,
+            rt_end: 2.5,
+            spectrum_index: 3,
+            n_points: 7,
+            tic: 2.0,
+            flags: 3,
+        }];
+        let plain = encode_scans(&records);
+        let mut padded = plain[..8].to_vec();
+        padded[4] = 40; // record_size
+        padded[5] = 0;
+        for r in &records {
+            padded.extend_from_slice(&r.encode());
+            padded.extend_from_slice(&[0u8; 8]); // future fields
+        }
+        assert_eq!(decode_scans(&padded).unwrap(), records);
+    }
+
+    #[test]
+    fn scan_mode_helper() {
+        // K2b part B: valid flags decide; otherwise the file mode, Mixed = profile.
+        let base = ScanRecord {
+            flags: 3,
+            rt: 0.0,
+            rt_end: 0.0,
+            spectrum_index: 0,
+            n_points: 0,
+            tic: 0.0,
+        };
+        let centroid = SpectrumMode::Centroid;
+        let profile = SpectrumMode::Profile;
+        let mixed = SpectrumMode::Mixed;
+        let mut r = base;
+        r.flags = 1; // valid, profile
+        assert_eq!(scan_mode(&r, centroid), profile);
+        r.flags = 3; // valid, centroid
+        assert_eq!(scan_mode(&r, profile), centroid);
+        r.flags = 0; // old file: fall back to the file mode
+        assert_eq!(scan_mode(&r, centroid), centroid);
+        assert_eq!(scan_mode(&r, mixed), profile);
     }
 
     #[test]
@@ -1369,6 +1471,7 @@ mod tests {
                 spectrum_index: 0,
                 n_points: 1,
                 tic: 1.0,
+                flags: 3,
             }]),
             GridTile::new(2, 2, vec![0.0, 1.0], vec![1.0, 2.0, 3.0, 4.0])
                 .unwrap()

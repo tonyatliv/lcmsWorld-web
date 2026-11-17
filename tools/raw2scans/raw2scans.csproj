@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>raw2scans</AssemblyName>
+    <RootNamespace>Raw2Scans</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ThermoFisher.CommonCore.RawFileReader" Version="8.0.42" />
+    <PackageReference Include="ThermoFisher.CommonCore.Data" Version="8.0.42" />
+  </ItemGroup>
+
+</Project>

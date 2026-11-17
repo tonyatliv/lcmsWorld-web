@@ -24,6 +24,9 @@ pub const TILE_ZLIB_LEVEL: u32 = 4;
 
 /// File format version (`.lcms` v1).
 pub const FORMAT_VERSION: u32 = 1;
+/// K2b: minor format version. Readers accept ANY minor version of a known major
+/// version; the builder writes this one. Old files have 0.
+pub const FORMAT_MINOR: u32 = 1;
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
 /// Directory entry size in bytes.

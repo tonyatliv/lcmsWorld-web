@@ -46,11 +46,11 @@ export const LIGHTING_CONFIG = {
   /** Height of the light above the ground plane, world units. Lower = a more local pool
    * of light with a stronger fall-off towards the far corners. (C++ original: 3.9) */
   height: 1.4,
-  /** Where the light hangs over the plane: 0 = lowest m/z edge, 1 = highest m/z edge. */
-  mzPosition: 0.25,
-  /** 0 = start-of-run edge, 1 = end-of-run edge (the edge nearest the opening camera).
-   * Off-centre, so side faces towards the light are brighter than those facing away. */
-  timePosition: 0.85,
+  /** Where the light hangs over the plane: 0 = lowest m/z edge, 1 = highest m/z edge.
+   * fixes.md F3: centred over the middle of the file. */
+  mzPosition: 0.5,
+  /** 0 = start-of-run edge, 1 = end-of-run edge (the edge nearest the opening camera). */
+  timePosition: 0.5,
   /** Strength of the white highlight. 0 = none. (C++ original: 0.28) */
   specular: 0.25,
   /** Tightness of the highlight: higher = smaller, sharper. (C++ original: 5) */

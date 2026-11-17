@@ -119,4 +119,44 @@ describe("layoutAxes", () => {
     const at = after.titles.find((t) => t.text === "m/z")!;
     expect(Math.hypot(at.x - bt.x, at.y - bt.y)).toBeGreaterThan(10);
   });
+
+  it("(e) at least 16 lines per axis across the whole file, whatever the view (fixes.md)", () => {
+    const cam = new OrbitCamera();
+    cam.setDistance(6); // far out: the 30 px rule alone picks a much sparser step
+    cam.setElevation(0.7);
+    const lay = layoutAxes(input(cam));
+    const stepOf = (lines: number[]): number => (lines.length > 1 ? lines[1] - lines[0] : Infinity);
+    expect(lay.mzLines.length).toBeGreaterThanOrEqual(16);
+    expect(stepOf(lay.mzLines)).toBeLessThanOrEqual((meta.mz_max - meta.mz_min) / 16 + 1e-6);
+    expect(lay.rtLines.length).toBeGreaterThanOrEqual(16);
+    expect(stepOf(lay.rtLines) / 60).toBeLessThanOrEqual((meta.rt_max - meta.rt_min) / 60 / 16 + 1e-6);
+  });
+
+  it("(f) a time title along the left edge is shifted 15 px left of the plain 26 px normal (fixes.md)", () => {
+    const cam = new OrbitCamera();
+    cam.setDistance(3);
+    cam.setElevation(0.7);
+    cam.setAzimuth(-0.5); // puts the time chain on the left, normal facing left
+    const lay = layoutAxes(input(cam));
+    const rt = lay.labels.filter((l) => l.axis === "rt");
+    expect(rt.length).toBeGreaterThanOrEqual(2);
+    const a = rt[0];
+    const b = rt[rt.length - 1];
+    let ux = b.x - a.x;
+    let uy = b.y - a.y;
+    const len = Math.hypot(ux, uy);
+    ux /= len;
+    uy /= len;
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    let nx = -uy;
+    let ny = ux;
+    if (nx * (mx - W / 2) + ny * (my - H / 2) < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const t = lay.titles.find((x) => x.text === "time (min)")!;
+    expect(t.x).toBeCloseTo(mx + 26 * nx - 15, 3);
+    expect(t.y).toBeCloseTo(my + 26 * ny, 3);
+  });
 });

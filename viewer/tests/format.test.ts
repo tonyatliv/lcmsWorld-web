@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { openFile, type LcmsFile } from "../src/format/open.ts";
+import { decodeTidx } from "../src/format/tidx.ts";
+import { decodeScans } from "../src/format/scans.ts";
 import { decodeGridTile, decodeExactTile } from "../src/format/payloads.ts";
 import { TILE_KIND_EXACT } from "../src/format/header.ts";
 import { TileTree } from "../src/tiles/TileTree.ts";
@@ -202,5 +204,111 @@ describe("ui/format (F1/R2)", () => {
   });
   it("fmtIntensity: sci notation", () => {
     expect(fmtIntensity(946910)).toBe("9.4691e+5");
+  });
+});
+
+describe("tolerant reader (PLAN_SERVER K2b A)", () => {
+  it("minor version 7 opens", async () => {
+    const b = tinyBytes();
+    new DataView(b.buffer).setUint32(52, 7, true); // minor_version (reserved -> K2b)
+    const f = await openFile(new BufferSource(b));
+    expect(f.header.version).toBe(1);
+    expect(f.header.minorVersion).toBe(7);
+    expect(f.scans.scanCount).toBe(f.meta.scan_count);
+  });
+
+  it("major version 2 is refused with the agreed message", async () => {
+    const b = tinyBytes();
+    new DataView(b.buffer).setUint32(8, 2, true); // major version
+    await expect(openFile(new BufferSource(b))).rejects.toThrow(
+      "this file needs a newer viewer (format 2)",
+    );
+  });
+
+  it("an extra XTRA directory section is skipped, not an error", async () => {
+    const b = tinyBytes();
+    const dv = new DataView(b.buffer);
+    const dirOff = Number(dv.getBigUint64(16, true));
+    const dirLen = dv.getUint32(24, true);
+    expect(dirOff + dirLen).toBe(b.length); // the directory is the last region
+    dv.setUint32(24, dirLen + 32, true); // directory_length
+    dv.setUint32(28, dv.getUint32(28, true) + 1, true); // section_count
+    dv.setBigUint64(32, BigInt(b.length + 32), true); // file_length
+    const entry = new Uint8Array(32);
+    entry.set(new TextEncoder().encode("XTRA"), 0);
+    const out = new Uint8Array(b.length + 32);
+    out.set(b, 0);
+    out.set(entry, b.length);
+    const f = await openFile(new BufferSource(out));
+    expect(f.dir.some((e) => e.tag === "XTRA")).toBe(true);
+    expect(f.scans.scanCount).toBe(f.meta.scan_count);
+  });
+});
+
+function writeTidxRecord(dv: DataView, b: number): void {
+  dv.setBigUint64(b + 0, 4096n, true);
+  dv.setUint32(b + 8, 128, true);
+  dv.setUint32(b + 12, 256, true);
+  dv.setUint8(b + 16, 0); // kind grid
+  dv.setUint8(b + 17, 1); // encoding zlib
+  dv.setUint16(b + 18, 2, true);
+  dv.setUint32(b + 20, 3, true);
+  dv.setUint16(b + 24, 4, true);
+  dv.setUint16(b + 26, 64, true);
+  dv.setUint16(b + 28, 40, true);
+  dv.setFloat64(b + 32, 100.5, true);
+  dv.setFloat64(b + 40, 999.75, true);
+  dv.setFloat64(b + 48, 12.25, true);
+  dv.setFloat64(b + 56, 60.5, true);
+  dv.setFloat32(b + 64, 1.5e7, true);
+  dv.setUint32(b + 68, 987654, true);
+}
+
+describe("tolerant section decoders (PLAN_SERVER K2b A2)", () => {
+  function tidxBuf(recordSize: number): ArrayBuffer {
+    const buf = new ArrayBuffer(16 + recordSize);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 1, true); // tile_count
+    dv.setUint32(4, 1, true); // root_count
+    dv.setUint32(8, recordSize, true);
+    writeTidxRecord(dv, 16);
+    return buf;
+  }
+
+  it("TIDX record_size 96 (padded) decodes the same as 80", () => {
+    const plain = decodeTidx(tidxBuf(80));
+    const padded = decodeTidx(tidxBuf(96)); // 16 extra future bytes per record
+    expect(Array.from(padded.offset)).toEqual(Array.from(plain.offset));
+    expect(Array.from(padded.mzMax)).toEqual(Array.from(plain.mzMax));
+    expect(Array.from(padded.nPoints)).toEqual(Array.from(plain.nPoints));
+    const small = new ArrayBuffer(16 + 64);
+    new DataView(small).setUint32(8, 64, true);
+    expect(() => decodeTidx(small)).toThrow(/record_size 64/);
+  });
+
+  function scansBuf(recordSize: number, flags: number): ArrayBuffer {
+    const buf = new ArrayBuffer(8 + recordSize);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 1, true); // scan_count
+    dv.setUint32(4, recordSize, true);
+    dv.setFloat64(8, 12.25, true); // rt
+    dv.setFloat64(16, 12.85, true); // rt_end
+    dv.setUint32(24, 3, true); // spectrum_index
+    dv.setUint32(28, 12345, true); // n_points
+    dv.setFloat32(32, 1.5e6, true); // tic
+    dv.setUint32(36, flags, true); // flags (K2b part B)
+    return buf;
+  }
+
+  it("SCAN record_size 40 decodes the same, and flags are exposed", () => {
+    const plain = decodeScans(scansBuf(32, 3));
+    const padded = decodeScans(scansBuf(40, 3)); // 8 extra future bytes
+    expect(Array.from(padded.rt)).toEqual(Array.from(plain.rt));
+    expect(Array.from(padded.nPoints)).toEqual(Array.from(plain.nPoints));
+    expect(padded.flags[0]).toBe(3); // valid + centroid
+    expect(decodeScans(scansBuf(32, 0)).flags[0]).toBe(0); // old file: no flags
+    const small = new ArrayBuffer(8 + 16);
+    new DataView(small).setUint32(4, 16, true);
+    expect(() => decodeScans(small)).toThrow(/record_size 16/);
   });
 });

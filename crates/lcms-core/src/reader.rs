@@ -19,6 +19,20 @@ pub enum ReadError {
     MissingSection(String),
     #[error("header file_length {declared} does not match actual file size {actual}")]
     BadFileLength { declared: u64, actual: u64 },
+    #[error("tile {index} has unknown kind {kind} or encoding {encoding} (newer writer?)")]
+    UnknownTileKind {
+        index: usize,
+        kind: u8,
+        encoding: u8,
+    },
+    #[error("scan {scan}: reassembly gave {got} points but the SCAN record declares {n_points}")]
+    ReindexPointsMismatch {
+        scan: usize,
+        n_points: u32,
+        got: usize,
+    },
+    #[error("scan {scan}: reassembled m/z values are not ascending")]
+    ReindexMZNotAscending { scan: usize },
     #[error("read {offset}..{end} is outside the file ({file_len} bytes)")]
     OutOfRange {
         offset: u64,
@@ -136,6 +150,8 @@ pub struct LcmsFile<S: ByteSource> {
     pub root_count: u32,
     pub tiles: Vec<TileRecord>,
     pub scans: Vec<ScanRecord>,
+    /// K2b part C: the `SRCM` section text (a JSON object), when present.
+    pub srcm: Option<String>,
     src: S,
 }
 
@@ -191,12 +207,19 @@ impl<S: ByteSource> LcmsFile<S> {
         let (root_count, tiles) = format::decode_tidx(&tidx_raw)?;
         let scans_raw = Self::read_section(&mut src, &dir, format::TAG_SCAN)?;
         let scans = format::decode_scans(&scans_raw)?;
+        let srcm = if dir.iter().any(|e| e.tag == format::TAG_SRCM) {
+            let raw = Self::read_section(&mut src, &dir, format::TAG_SRCM)?;
+            Some(String::from_utf8_lossy(&raw).into_owned())
+        } else {
+            None
+        };
         let provisional = meta.provisional;
         Ok(LcmsFile {
             header,
             dir,
             meta,
             provisional,
+            srcm,
             root_count,
             tiles,
             scans,
@@ -241,6 +264,24 @@ impl<S: ByteSource> LcmsFile<S> {
                 end: index as u64,
                 file_len: self.tiles.len() as u64,
             })?;
+        // K2b rule A4: a tile of unknown kind or encoding is a per-tile error;
+        // the rest of the file stays readable.
+        if record.kind != format::TILE_KIND_GRID && record.kind != format::TILE_KIND_EXACT {
+            return Err(ReadError::UnknownTileKind {
+                index,
+                kind: record.kind,
+                encoding: record.encoding,
+            });
+        }
+        if u32::from(record.encoding) != format::ENCODING_RAW
+            && u32::from(record.encoding) != format::ENCODING_ZLIB
+        {
+            return Err(ReadError::UnknownTileKind {
+                index,
+                kind: record.kind,
+                encoding: record.encoding,
+            });
+        }
         let payload = self.tile_payload(index)?;
         if record.kind == format::TILE_KIND_GRID {
             Ok(Tile::Grid {
@@ -253,6 +294,130 @@ impl<S: ByteSource> LcmsFile<S> {
                 tile: ExactTile::decode(&payload)?,
             })
         }
+    }
+}
+
+/// K2b part D: walk the SCAN table of a built file and hand back whole scans,
+/// reassembling each scan's points from the exact tiles that cover it. Used by
+/// `lcms export-stream` to re-index a `.lcms` file from itself.
+///
+/// Tiles are visited in `rt_min` order through a sliding window, so the decoded
+/// tiles in memory never cover more than about one strip.
+pub struct ScanReindex<'a, S: ByteSource> {
+    file: &'a mut LcmsFile<S>,
+    order: Vec<usize>,
+    next_tile: usize,
+    window: Vec<WindowTile>,
+    k: usize,
+    done: bool,
+}
+
+struct WindowTile {
+    rt_max: f64,
+    scan_ids: Vec<u32>,
+    tile: format::ExactTile,
+}
+
+impl<'a, S: ByteSource> ScanReindex<'a, S> {
+    pub fn new(file: &'a mut LcmsFile<S>) -> Self {
+        let mut order: Vec<usize> = (0..file.tiles.len())
+            .filter(|i| file.tiles[*i].kind == format::TILE_KIND_EXACT)
+            .collect();
+        order.sort_by(|a, b| {
+            file.tiles[*a]
+                .rt_min
+                .partial_cmp(&file.tiles[*b].rt_min)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Self {
+            file,
+            order,
+            next_tile: 0,
+            window: Vec::new(),
+            k: 0,
+            done: false,
+        }
+    }
+
+    pub fn next_scan(&mut self) -> Result<Option<crate::mzml::Scan>, ReadError> {
+        if self.done {
+            return Ok(None);
+        }
+        let k = self.k;
+        let Some(rec) = self.file.scans.get(k).copied() else {
+            self.done = true;
+            return Ok(None);
+        };
+        let rt = rec.rt;
+
+        // slide the window: every not-yet-added exact tile with rt_min <= rt
+        while self.next_tile < self.order.len()
+            && self.file.tiles[self.order[self.next_tile]].rt_min <= rt
+        {
+            let idx = self.order[self.next_tile];
+            let record = self.file.tiles[idx];
+            if record.kind != format::TILE_KIND_EXACT {
+                return Err(ReadError::UnknownTileKind {
+                    index: idx,
+                    kind: record.kind,
+                    encoding: record.encoding,
+                });
+            }
+            let payload = self.file.tile_payload(idx)?;
+            let tile = format::ExactTile::decode(&payload)?;
+            let scan_ids = tile.scans.iter().map(|s| s.scan_id).collect();
+            self.window.push(WindowTile {
+                rt_max: record.rt_max,
+                scan_ids,
+                tile,
+            });
+            self.next_tile += 1;
+        }
+        self.window.retain(|w| w.rt_max > rt);
+
+        // collect this scan's slices from every window tile that carries it
+        let mut slices: Vec<(f64, &[f64], &[f32])> = Vec::new();
+        for w in &self.window {
+            let pos = w.scan_ids.binary_search(&(k as u32));
+            let Ok(p) = pos else { continue };
+            let sc = &w.tile.scans[p];
+            let lo = sc.point_offset as usize;
+            let hi = lo + sc.point_count as usize;
+            let mz = &w.tile.mz[lo..hi];
+            let inten = &w.tile.intensity[lo..hi];
+            let first = mz.first().copied().unwrap_or(f64::NEG_INFINITY);
+            slices.push((first, mz, inten));
+        }
+        slices.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let total: usize = slices.iter().map(|(_, m, _)| m.len()).sum();
+        if total != rec.n_points as usize {
+            return Err(ReadError::ReindexPointsMismatch {
+                scan: k,
+                n_points: rec.n_points,
+                got: total,
+            });
+        }
+        let mut mz = Vec::with_capacity(total);
+        let mut intensity = Vec::with_capacity(total);
+        for (_, m, i) in &slices {
+            mz.extend_from_slice(m);
+            intensity.extend_from_slice(i);
+        }
+        if mz.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(ReadError::ReindexMZNotAscending { scan: k });
+        }
+        self.k += 1;
+        Ok(Some(crate::mzml::Scan {
+            spectrum_index: rec.spectrum_index,
+            rt_seconds: rec.rt,
+            mode: match format::scan_mode(&rec, self.file.meta.spectrum_mode) {
+                format::SpectrumMode::Centroid => crate::mzml::SpectrumMode::Centroid,
+                _ => crate::mzml::SpectrumMode::Profile,
+            },
+            mz,
+            intensity,
+        }))
     }
 }
 
@@ -363,5 +528,253 @@ mod tests {
         assert!(matches!(e, ReadError::OutOfRange { .. }), "{e}");
         // tile index beyond the table
         assert!(f.tile_payload(f.tiles.len()).is_err());
+    }
+
+    /// Rebuild the tail of a built file with optional per-section patches,
+    /// used by the tolerant-reader tests (K2b A).
+    fn rebuild_tail(
+        bytes: &[u8],
+        patch_tidx: Option<impl Fn(&mut Vec<u8>)>,
+        extra_dir: Option<([u8; 4], u32)>,
+    ) -> Vec<u8> {
+        let h = format::Header::decode(bytes).unwrap();
+        let dstart = h.directory_offset as usize;
+        let dend = dstart + h.directory_length as usize;
+        let dir = format::decode_dir(&bytes[dstart..dend]).unwrap();
+        let mut out = bytes[..h.tail_offset as usize].to_vec();
+        let mut entries: Vec<format::DirEntry> = Vec::new();
+        for e in &dir {
+            let stored = &bytes[e.offset as usize..(e.offset + e.length) as usize];
+            let (mut decoded, compressed) = if e.encoding == format::ENCODING_ZLIB {
+                (
+                    format::decompress(stored, e.raw_length as usize).unwrap(),
+                    true,
+                )
+            } else {
+                (stored.to_vec(), false)
+            };
+            if e.tag == format::TAG_TIDX {
+                if let Some(p) = &patch_tidx {
+                    p(&mut decoded);
+                }
+            }
+            let stored = if compressed {
+                format::compress(&decoded)
+            } else {
+                decoded.clone()
+            };
+            let ne = format::DirEntry {
+                tag: e.tag,
+                encoding: e.encoding,
+                offset: out.len() as u64,
+                length: stored.len() as u64,
+                raw_length: decoded.len() as u64,
+            };
+            out.extend_from_slice(&stored);
+            entries.push(ne);
+        }
+        if let Some((tag, encoding)) = extra_dir {
+            entries.push(format::DirEntry {
+                tag,
+                encoding,
+                offset: 0,
+                length: 0,
+                raw_length: 0,
+            });
+        }
+        let dir_bytes = format::encode_dir(&entries);
+        let dir_off = out.len() as u64;
+        out.extend_from_slice(&dir_bytes);
+        let nh = format::Header {
+            directory_offset: dir_off,
+            directory_length: dir_bytes.len() as u32,
+            section_count: entries.len() as u32,
+            file_length: out.len() as u64,
+            minor_version: h.minor_version,
+            ..h
+        };
+        out[..consts::HEADER_SIZE].copy_from_slice(&nh.encode());
+        out
+    }
+
+    #[test]
+    fn unknown_directory_sections_are_skipped() {
+        // K2b rule A3: an extra `XTRA` entry must not stop the file opening.
+        let bytes = rebuild_tail(
+            &tiny_file(),
+            None::<fn(&mut Vec<u8>)>,
+            Some((*b"XTRA", format::ENCODING_RAW)),
+        );
+        let f = LcmsFile::open(MemSource::new(bytes)).unwrap();
+        assert_eq!(f.scans.len() as u64, f.meta.scan_count);
+        assert!(f.dir.iter().any(|e| e.tag == *b"XTRA"));
+    }
+
+    #[test]
+    fn unknown_tile_kind_does_not_stop_the_file() {
+        // K2b rule A4: kind 9 on one tile: the file opens, that tile errors,
+        // verify counts it as a warning and stays clean otherwise.
+        let bytes = rebuild_tail(
+            &tiny_file(),
+            Some(|t: &mut Vec<u8>| {
+                let kind_at = 16 + 16; // header(16) + record offset(8) + length(4) + raw_length(4)
+                t[kind_at] = 9;
+            }),
+            None,
+        );
+        let mut f = LcmsFile::open(MemSource::new(bytes)).unwrap();
+        let e = match f.read_tile(0) {
+            Err(e) => e,
+            Ok(_) => panic!("kind 9 tile decoded"),
+        };
+        assert!(
+            matches!(e, ReadError::UnknownTileKind { kind: 9, .. }),
+            "{e}"
+        );
+        // the other tiles are unaffected
+        for i in 1..f.tiles.len() {
+            assert!(f.read_tile(i).is_ok(), "tile {i} unreadable");
+        }
+        let problems = crate::verify::verify_structure(&mut f);
+        assert_eq!(problems, Vec::<String>::new(), "{problems:?}");
+        assert_eq!(crate::verify::unknown_tile_count(&f), 1);
+    }
+
+    #[test]
+    fn per_scan_mode_flags_round_trip() {
+        // K2b part B: a file with both modes stores the right flag per scan.
+        let mut mzml_scans = synth::generate(&synth::presets::tiny());
+        for (i, s) in mzml_scans.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                s.mode = crate::mzml::SpectrumMode::Centroid;
+            }
+        }
+        let mut buf = Vec::new();
+        synth::write_mzml(&mzml_scans, &mut buf, &synth::WriteOptions::default()).unwrap();
+        let reader = MzmlReader::new(&buf[..]).unwrap();
+        let sink = VecSink::default();
+        let (_, sink) = builder::build(
+            reader,
+            sink,
+            &BuilderOptions {
+                source_name: "mixed.mzml".into(),
+                source_size_bytes: buf.len() as u64,
+                ..Default::default()
+            },
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        let f = LcmsFile::open(MemSource::new(sink.bytes)).unwrap();
+        assert!(
+            f.scans.iter().any(|r| r.flags & 2 != 0) && f.scans.iter().any(|r| r.flags & 2 == 0),
+            "expected both modes in the scan table"
+        );
+        for r in &f.scans {
+            assert_eq!(r.flags & 1, 1, "flags not marked valid");
+            let want = if r.flags & 2 != 0 {
+                format::SpectrumMode::Centroid
+            } else {
+                format::SpectrumMode::Profile
+            };
+            assert_eq!(format::scan_mode(r, f.meta.spectrum_mode), want);
+        }
+    }
+
+    // --- K2b part D: re-index a file from itself -----------------------------
+
+    #[test]
+    fn reindex_round_trip_preserves_every_scan() {
+        let mut mzml_scans = synth::generate(&synth::presets::small());
+        for (i, sc) in mzml_scans.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                sc.mode = crate::mzml::SpectrumMode::Centroid;
+            }
+        }
+        let mut buf = Vec::new();
+        synth::write_mzml(&mzml_scans, &mut buf, &synth::WriteOptions::default()).unwrap();
+        let src = crate::mzml::MzmlSource::new(&buf[..]).unwrap();
+        let opts = crate::builder::BuilderOptions {
+            source_name: "mixed.mzml".into(),
+            source_size_bytes: buf.len() as u64,
+            strip_max_scans: 4,
+            ..Default::default()
+        };
+        let (_, sink) = crate::builder::build(
+            src,
+            crate::builder::VecSink::default(),
+            &opts,
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+
+        let mut f = LcmsFile::open(MemSource::new(sink.bytes)).unwrap();
+        let expect = f.scans.clone();
+        let srcm = f.srcm.clone();
+        let mut out: Vec<crate::mzml::Scan> = Vec::new();
+        {
+            let mut ri = ScanReindex::new(&mut f);
+            while let Some(sc) = ri.next_scan().unwrap() {
+                out.push(sc);
+            }
+        }
+        let expect_ms1: Vec<crate::mzml::Scan> = {
+            let mut rd = crate::mzml::MzmlReader::new(&buf[..]).unwrap();
+            let mut v = Vec::new();
+            while let Some(sc) = rd.next_scan().unwrap() {
+                v.push(sc);
+            }
+            v
+        };
+        assert_eq!(out.len(), expect_ms1.len());
+        for (a, b) in expect_ms1.iter().zip(&out) {
+            assert_eq!(b.rt_seconds, a.rt_seconds);
+            assert_eq!(b.mz, a.mz);
+            assert_eq!(b.intensity, a.intensity);
+            assert_eq!(
+                b.mode == crate::mzml::SpectrumMode::Centroid,
+                a.mode == crate::mzml::SpectrumMode::Centroid,
+                "scan mode changed through re-index"
+            );
+        }
+        for (r, sc) in expect.iter().zip(&out) {
+            assert_eq!(sc.mz.len(), r.n_points as usize);
+        }
+
+        // ...and the stream (with the same SRCM text) builds an equal file
+        use crate::scanstream::{ScanStreamReader, ScanStreamWriter};
+        let mut stream: Vec<u8> = Vec::new();
+        {
+            let mut w = ScanStreamWriter::new(&mut stream, 0).unwrap();
+            if let Some(t) = &srcm {
+                w.write_metadata(t).unwrap();
+            }
+            for sc in &out {
+                w.write_scan(sc).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let reader = ScanStreamReader::new(&stream[..]).unwrap();
+        let opts2 = crate::builder::BuilderOptions {
+            source_name: "mixed.mzml".into(),
+            source_size_bytes: stream.len() as u64,
+            strip_max_scans: 4,
+            leaf_max_points: 400,
+            ..Default::default()
+        };
+        let (_, sink2) = crate::builder::build(
+            reader,
+            crate::builder::VecSink::default(),
+            &opts2,
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        let g = LcmsFile::open(MemSource::new(sink2.bytes)).unwrap();
+        assert_eq!(g.scans.len(), expect.len());
+        for (a, b) in expect.iter().zip(&g.scans) {
+            assert_eq!(a.n_points, b.n_points);
+            assert_eq!(a.flags, b.flags);
+            assert_eq!(a.rt, b.rt);
+        }
+        assert_eq!(g.srcm.as_deref(), srcm.as_deref());
     }
 }

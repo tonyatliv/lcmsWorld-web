@@ -30,6 +30,10 @@ test("defaults when nothing is stored", () => {
   expect(s.wireframe).toBe(true);
   expect(s.showSmallValues).toBe(false);
   expect(s.background).toBe("#e6e7e9");
+  expect(s.showAnnotations).toBe(true);
+  expect(s.annotationLabels).toBe(50);
+  expect(s.mergeIdents).toBe(false);
+  expect(s.autoAnnotations).toBe(true);
 });
 
 test("round trip: saved values are read back", () => {
@@ -38,12 +42,35 @@ test("round trip: saved values are read back", () => {
     showGridLines: false,
     wireframe: false,
     background: "#14161a",
+    showAnnotations: false,
+    annotationLabels: 120,
+    mergeIdents: true,
+    autoAnnotations: false,
   });
   const s = loadSettings();
   expect(s.showGridLines).toBe(false);
   expect(s.wireframe).toBe(false);
   expect(s.background).toBe("#14161a");
+  expect(s.showAnnotations).toBe(false);
+  expect(s.annotationLabels).toBe(120);
+  expect(s.mergeIdents).toBe(true);
+  expect(s.autoAnnotations).toBe(false);
   expect(s.showInfoPanel).toBe(true); // untouched default survives
+});
+
+test("annotationLabels: clamped, rounded, non-numbers fall back", () => {
+  for (const [stored, want] of [
+    [-5, 0],
+    [5000, 1000],
+    [1000, 1000],
+    ["x", 50],
+    [null, 50],
+    [40.4, 40],
+    [17.6, 18],
+  ] as [unknown, number][]) {
+    stubStorage({ [SETTINGS_KEY]: JSON.stringify({ annotationLabels: stored }) });
+    expect(loadSettings().annotationLabels).toBe(want);
+  }
 });
 
 test("corrupt stored value falls back to defaults", () => {

@@ -146,6 +146,93 @@ struct GroupParam {
     unit: Option<String>,
 }
 
+/// K2b part C: a `Read` passthrough that keeps a copy of the first 1 MiB that
+/// went through, so the mzML header (everything before `<spectrumList`) can be
+/// stored as source metadata without re-reading the input.
+pub const HEAD_CAPTURE_LIMIT: usize = 1 << 20;
+
+pub struct HeadCapture<R: Read> {
+    inner: R,
+    head: Vec<u8>,
+}
+
+impl<R: Read> HeadCapture<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            head: Vec::new(),
+        }
+    }
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+}
+
+impl<R: Read> Read for HeadCapture<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let room = HEAD_CAPTURE_LIMIT.saturating_sub(self.head.len());
+        let take = n.min(room);
+        if take > 0 {
+            self.head.extend_from_slice(&buf[..take]);
+        }
+        Ok(n)
+    }
+}
+
+impl<R: Read> MzmlReader<HeadCapture<R>> {
+    pub fn captured_head(&self) -> &[u8] {
+        self.xml.get_ref().get_ref().head()
+    }
+}
+
+/// K2b part C: mzML input plus header capture, the source used by `lcms build`
+/// and the browser builder when the source metadata should be recorded.
+pub struct MzmlSource<R: Read> {
+    pub reader: MzmlReader<HeadCapture<R>>,
+}
+
+impl<R: Read> MzmlSource<R> {
+    pub fn new(inner: R) -> Result<Self, MzmlError> {
+        Ok(Self {
+            reader: MzmlReader::new(HeadCapture::new(inner))?,
+        })
+    }
+
+    fn header_json(&self) -> String {
+        let head = self.reader.captured_head();
+        let needle = b"<spectrumList";
+        let cut = head
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap_or(head.len());
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "source_format".to_string(),
+            serde_json::Value::String("mzML".to_string()),
+        );
+        map.insert(
+            "mzml_header".to_string(),
+            serde_json::Value::String(String::from_utf8_lossy(&head[..cut]).into_owned()),
+        );
+        serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+impl<R: Read> crate::builder::ScanSource for MzmlSource<R> {
+    fn next_scan(&mut self) -> Result<Option<Scan>, crate::builder::SourceError> {
+        self.reader
+            .next_scan()
+            .map_err(|e| crate::builder::SourceError(Box::new(e)))
+    }
+    fn bytes_consumed(&self) -> u64 {
+        self.reader.bytes_consumed()
+    }
+    fn source_metadata(&mut self) -> Option<String> {
+        Some(self.header_json())
+    }
+}
+
 pub struct MzmlReader<R: Read> {
     xml: Reader<BufReader<R>>,
     buf: Vec<u8>,

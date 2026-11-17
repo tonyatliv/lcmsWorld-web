@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::io::Read;
+use std::time::Instant;
 
 use thiserror::Error;
 
@@ -14,6 +15,7 @@ use crate::format::{
     FLAG_BUILD_COMPLETE, TAG_META, TAG_SCAN, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
 };
 use crate::mzml::{MzmlReader, Scan, SpectrumMode};
+use crate::scanstream::ScanStreamReader;
 
 #[derive(Debug, Error)]
 pub enum BuildError {
@@ -39,6 +41,36 @@ pub struct SourceError(pub Box<dyn StdError + Send + Sync>);
 pub trait ScanSource {
     fn next_scan(&mut self) -> Result<Option<Scan>, SourceError>;
     fn bytes_consumed(&self) -> u64;
+    /// K2b part C: JSON object describing the original source file, called once
+    /// in `finish()`; `Some` text that parses as an object is stored as the
+    /// `SRCM` section. A build never fails because of this text.
+    fn source_metadata(&mut self) -> Option<String> {
+        None
+    }
+}
+
+impl ScanSource for Box<dyn ScanSource + Send + '_> {
+    fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
+        (**self).next_scan()
+    }
+    fn bytes_consumed(&self) -> u64 {
+        (**self).bytes_consumed()
+    }
+    fn source_metadata(&mut self) -> Option<String> {
+        (**self).source_metadata()
+    }
+}
+
+impl ScanSource for Box<dyn ScanSource + '_> {
+    fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
+        (**self).next_scan()
+    }
+    fn bytes_consumed(&self) -> u64 {
+        (**self).bytes_consumed()
+    }
+    fn source_metadata(&mut self) -> Option<String> {
+        (**self).source_metadata()
+    }
 }
 
 impl<R: Read> ScanSource for MzmlReader<R> {
@@ -47,6 +79,19 @@ impl<R: Read> ScanSource for MzmlReader<R> {
     }
     fn bytes_consumed(&self) -> u64 {
         self.bytes_consumed()
+    }
+}
+
+impl<R: Read> ScanSource for ScanStreamReader<R> {
+    fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
+        self.next_scan().map_err(|e| SourceError(Box::new(e)))
+    }
+    fn bytes_consumed(&self) -> u64 {
+        self.bytes_consumed()
+    }
+    // K2b part C: the stream's META record text is the source metadata verbatim.
+    fn source_metadata(&mut self) -> Option<String> {
+        self.metadata().map(|s| s.to_string())
     }
 }
 
@@ -156,6 +201,16 @@ impl Default for BuilderOptions {
     }
 }
 
+/// K3 step 1: wall-clock seconds spent in each phase of the build, for
+/// `lcms build --timing`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct BuildTiming {
+    pub read_s: f64,
+    pub tiles_s: f64,
+    pub compress_s: f64,
+    pub write_s: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct BuildSummary {
     pub scan_count: u64,
@@ -167,10 +222,16 @@ pub struct BuildSummary {
     pub max_level: u16,
     pub file_length: u64,
     pub faithful: bool,
+    /// K2b part C: true when the source supplied metadata text that is not a
+    /// JSON object; the SRCM section was skipped (never fails the build).
+    pub srcm_invalid: bool,
+    /// K3 step 1: phase timings.
+    pub timing: BuildTiming,
 }
 
 struct StripScan {
     spectrum_index: u32,
+    mode: SpectrumMode, // K2b part B: carried to the SCAN record's flags
     rt: f64,
     rt_end: f64,
     mz: Vec<f64>,
@@ -277,6 +338,14 @@ struct Builder<S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
     slice_lo: f64,
     slice_w: f64,
     strips_built: usize,
+    // K2b part C: source metadata for the final tail only (SRCM section)
+    srcm: Option<Vec<u8>>,
+    srcm_invalid: bool,
+    // K3 step 1: phase timings (wall-clock seconds)
+    t_read_s: f64,
+    t_tiles_s: f64,
+    t_compress_s: f64,
+    t_write_s: f64,
 }
 
 type BoxedProgress = Box<dyn FnMut(u64, u64)>;
@@ -387,6 +456,12 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             slice_lo: 0.0,
             slice_w: 0.0,
             strips_built: 0,
+            srcm: None,
+            srcm_invalid: false,
+            t_read_s: 0.0,
+            t_tiles_s: 0.0,
+            t_compress_s: 0.0,
+            t_write_s: 0.0,
         }
     }
 
@@ -395,10 +470,12 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     /// InputEnded) (D5).
     fn step(&mut self, max_scans: usize) -> Result<StepStatus, BuildError> {
         for _ in 0..max_scans {
+            let t0 = Instant::now();
             let next = self
                 .source
                 .next_scan()
                 .map_err(|e| BuildError::Source(e.0.to_string()))?;
+            self.t_read_s += t0.elapsed().as_secs_f64();
             let scan = match next {
                 None => {
                     if !self.strip.is_empty() {
@@ -496,6 +573,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
         StripScan {
             spectrum_index: scan.spectrum_index,
+            mode: scan.mode,
             rt: scan.rt_seconds,
             rt_end: scan.rt_seconds, // replaced at strip build
             mz,
@@ -515,6 +593,16 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     }
 
     fn build_strip(&mut self, next_rt: Option<f64>) -> Result<(), BuildError> {
+        let t_start = Instant::now();
+        let comp0 = self.t_compress_s;
+        let write0 = self.t_write_s;
+        let r = self.build_strip_inner(next_rt);
+        let el = t_start.elapsed().as_secs_f64();
+        self.t_tiles_s += el - (self.t_compress_s - comp0) - (self.t_write_s - write0);
+        r
+    }
+
+    fn build_strip_inner(&mut self, next_rt: Option<f64>) -> Result<(), BuildError> {
         let mut strip = std::mem::take(&mut self.strip);
         if strip.is_empty() {
             self.strip = strip;
@@ -546,12 +634,20 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         self.written_point_count += strip.iter().map(|s| s.mz.len() as u64).sum::<u64>();
         for s in strip.iter() {
             let tic: f64 = s.intensity.iter().map(|&i| i as f64).sum();
+            // K2b part B: record the per-scan mode; bit 0 says the flags are valid.
+            let flags = 1u32
+                | if s.mode == SpectrumMode::Centroid {
+                    2
+                } else {
+                    0
+                };
             self.scans.push(ScanRecord {
                 rt: s.rt,
                 rt_end: s.rt_end,
                 spectrum_index: s.spectrum_index,
                 n_points: s.mz.len() as u32,
                 tic: tic as f32,
+                flags,
             });
         }
         (self.progress)(self.source.bytes_consumed(), self.scans.len() as u64);
@@ -586,29 +682,62 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
         let ti = self.strips_built;
         self.strips_built += 1;
-        for j in j0..=j1 {
-            let range = NodeRange {
-                s0: 0,
-                s1: strip.len(),
-                lo: edge(j),
-                hi: edge(j + 1),
-            };
-            if let Some(id) = self.build_node(&strip, range, 0, base)? {
-                let rows = self.grid_rows(&strip, id, edge(j), edge(j + 1));
-                let n = &self.nodes[id];
-                self.roots.push(RootRep {
-                    mz_min: edge(j),
-                    mz_max: edge(j + 1),
-                    rt_min: n.rt_min,
-                    rt_max: n.rt_max,
-                    max_intensity: n.max_intensity,
-                    n_points: n.n_points as u64,
-                    node: id,
-                    rows,
-                    ti,
-                    cj: j,
-                });
+        // K3 step 3: the slices of a strip are independent. Build each one into a
+        // SliceOutput (binning, sorting and payload compression included) - with
+        // the `parallel` feature across rayon workers, in slice order - then
+        // merge them here with the existing sequential code. The merge order is
+        // the order the sequential builder used, so the file is identical.
+        let js: Vec<i64> = (j0..=j1).collect();
+        let ctx = SliceCtx {
+            options: &self.options,
+        };
+        #[cfg(feature = "parallel")]
+        let slice_outputs: Vec<SliceOutput> = {
+            use rayon::prelude::*;
+            js.into_par_iter()
+                .map(|j| build_slice(&ctx, &strip, base, edge(j), edge(j + 1)))
+                .collect::<Result<Vec<_>, BuildError>>()?
+        };
+        #[cfg(not(feature = "parallel"))]
+        let slice_outputs: Vec<SliceOutput> = {
+            let mut v = Vec::with_capacity(js.len());
+            for j in js {
+                v.push(build_slice(&ctx, &strip, base, edge(j), edge(j + 1))?);
             }
+            v
+        };
+        for (out, j) in slice_outputs.into_iter().zip(j0..=j1) {
+            let Some(root_local) = out.root else {
+                continue;
+            };
+            let node_base = self.nodes.len();
+            for (li, mut node) in out.nodes.into_iter().enumerate() {
+                for c in &mut node.children {
+                    *c += node_base;
+                }
+                let payload = &out.payloads[li];
+                let offset = self.payload_pos;
+                let tw = Instant::now();
+                self.sink.write_at(offset, payload)?;
+                self.t_write_s += tw.elapsed().as_secs_f64();
+                self.payload_pos += payload.len() as u64;
+                node.offset = offset;
+                self.nodes.push(node);
+            }
+            let id = node_base + root_local;
+            let n = &self.nodes[id];
+            self.roots.push(RootRep {
+                mz_min: edge(j),
+                mz_max: edge(j + 1),
+                rt_min: n.rt_min,
+                rt_max: n.rt_max,
+                max_intensity: n.max_intensity,
+                n_points: n.n_points as u64,
+                node: id,
+                rows: out.rows,
+                ti,
+                cj: j,
+            });
         }
         {
             strip.clear();
@@ -620,236 +749,16 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
     }
 
-    /// Node recursion (B5 step 3). `base` is the scan-table index of strip scan 0.
-    fn build_node(
-        &mut self,
-        strip: &[StripScan],
-        r: NodeRange,
-        depth: u16,
-        base: u32,
-    ) -> Result<Option<usize>, BuildError> {
-        let (s0, s1, lo, hi) = (r.s0, r.s1, r.lo, r.hi);
-        // point sub-ranges inside [lo, hi) by binary search
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(s1 - s0);
-        let mut n: usize = 0;
-        for ss in &strip[s0..s1] {
-            let a = ss.mz.partition_point(|x| *x < lo);
-            let b = ss.mz.partition_point(|x| *x < hi);
-            ranges.push((a, b));
-            n += b - a;
-        }
-        if n == 0 {
-            return Ok(None);
-        }
-        if n <= self.options.leaf_max_points || depth >= self.options.max_depth {
-            return Ok(Some(self.write_exact(strip, &ranges, s0, base)?));
-        }
-        let id = self.write_grid(strip, &ranges, r, n)?;
-        // PLAN_FIX4 H1: split in two, along the axis on which this tile's grid merges
-        // the most data. time_merge = scans per grid row; mz_merge = points per scan
-        // per grid column. Each level therefore doubles the resolution of the coarser
-        // axis: many gentle levels of detail instead of a few 4x4 jumps.
-        let count = s1 - s0;
-        let rows = (self.options.grid_h as usize).min(count).max(1);
-        let time_merge = count as f64 / rows as f64;
-        let mz_merge = (n as f64 / count as f64) / self.options.grid_w as f64;
-        let (st, sm): (usize, usize) = if count >= 2 && time_merge > mz_merge {
-            (2, 1)
-        } else {
-            (1, 2)
-        };
-        let mut children = Vec::new();
-        for t in 0..st {
-            let a = s0 + (count * t) / st;
-            let b = s0 + (count * (t + 1)) / st;
-            for m in 0..sm {
-                let mlo = lo + (hi - lo) * (m as f64) / (sm as f64);
-                let mhi = lo + (hi - lo) * ((m + 1) as f64) / (sm as f64);
-                let child = NodeRange {
-                    s0: a,
-                    s1: b,
-                    lo: mlo,
-                    hi: mhi,
-                };
-                if let Some(c) = self.build_node(strip, child, depth + 1, base)? {
-                    children.push(c);
-                }
-            }
-        }
-        self.nodes[id].children = children;
-        Ok(Some(id))
-    }
-
-    fn write_grid(
-        &mut self,
-        strip: &[StripScan],
-        ranges: &[(usize, usize)],
-        r: NodeRange,
-        n: usize,
-    ) -> Result<usize, BuildError> {
-        let (s0, s1, lo, hi) = (r.s0, r.s1, r.lo, r.hi);
-        let w = self.options.grid_w as usize;
-        let h = self.options.grid_h as usize;
-        let count = s1 - s0;
-        let h = h.min(count).max(1);
-        let mut values = vec![0.0f32; w * h];
-        let mut row_rt = vec![0.0f32; h];
-        let rt_min = strip[s0].rt;
-        let d = (hi - lo) / (w as f64);
-        for r in 0..h {
-            let a = s0 + (count * r) / h;
-            let b = s0 + (count * (r + 1)) / h;
-            for (i, ss) in strip[a..b].iter().enumerate() {
-                let gi = (a - s0) + i;
-                for p in ranges[gi].0..ranges[gi].1 {
-                    let col = (((ss.mz[p] - lo) / d) as usize).min(w - 1);
-                    let v = ss.intensity[p];
-                    let cell = &mut values[r * w + col];
-                    if v > *cell {
-                        *cell = v;
-                    }
-                }
-            }
-            row_rt[r] = ((strip[a].rt + strip[b - 1].rt_end) * 0.5 - rt_min) as f32;
-        }
-        let tile = GridTile::new(self.options.grid_w, h as u16, row_rt, values.clone())?;
-        let (offset, length, raw_length) = self.put_payload(&tile.encode())?;
-        let max_intensity = values.iter().fold(0.0f32, |a, &b| a.max(b));
-        self.nodes.push(NodeDraft {
-            kind: TILE_KIND_GRID,
-            mz_min: lo,
-            mz_max: hi,
-            rt_min,
-            rt_max: strip[s1 - 1].rt_end,
-            max_intensity,
-            n_points: n as u32,
-            grid_w: self.options.grid_w,
-            grid_h: h as u16,
-            offset,
-            length,
-            raw_length,
-            children: Vec::new(),
-            level: 0,
-        });
-        Ok(self.nodes.len() - 1)
-    }
-
-    fn write_exact(
-        &mut self,
-        strip: &[StripScan],
-        ranges: &[(usize, usize)],
-        s0: usize,
-        base: u32,
-    ) -> Result<usize, BuildError> {
-        let mut scans = Vec::new();
-        let mut mz = Vec::new();
-        let mut intensity = Vec::new();
-        let mut ghost_mz = Vec::new();
-        let mut ghost_intensity = Vec::new();
-        for (i, (a, b)) in ranges.iter().enumerate() {
-            if a == b {
-                continue;
-            }
-            scans.push(ExactScan {
-                scan_id: base + (s0 + i) as u32,
-                point_offset: mz.len() as u32,
-                point_count: (b - a) as u32,
-            });
-            let ss = &strip[s0 + i];
-            mz.extend_from_slice(&ss.mz[*a..*b]);
-            intensity.extend_from_slice(&ss.intensity[*a..*b]);
-            // E3 ghost: the next point of this scan beyond the tile, if any
-            if *b < ss.mz.len() {
-                ghost_mz.push(ss.mz[*b]);
-                ghost_intensity.push(ss.intensity[*b]);
-            } else {
-                ghost_mz.push(f64::NAN);
-                ghost_intensity.push(0.0);
-            }
-        }
-        let tile = ExactTile {
-            scans,
-            mz,
-            intensity,
-            ghost_mz,
-            ghost_intensity,
-        };
-        let (offset, length, raw_length) = self.put_payload(&tile.encode())?;
-        let max_intensity = tile.intensity.iter().copied().fold(0.0f32, f32::max);
-        let first_scan = s0
-            + ranges
-                .iter()
-                .position(|(a, b)| a != b)
-                .expect("points exist");
-        let last_scan = s0
-            + ranges
-                .iter()
-                .rposition(|(a, b)| a != b)
-                .expect("points exist");
-        // bbox m/z spans every point in the tile (scans may cover different
-        // sub-ranges, so the arrays are not globally sorted)
-        let mz_lo = tile.mz.iter().copied().fold(f64::INFINITY, f64::min);
-        let mz_hi = tile.mz.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        self.nodes.push(NodeDraft {
-            kind: TILE_KIND_EXACT,
-            mz_min: mz_lo,
-            mz_max: mz_hi,
-            rt_min: strip[first_scan].rt,
-            rt_max: strip[last_scan].rt_end,
-            max_intensity,
-            n_points: tile.scans.iter().map(|s| s.point_count).sum(),
-            grid_w: 0,
-            grid_h: 0,
-            offset,
-            length,
-            raw_length,
-            children: Vec::new(),
-            level: 0,
-        });
-        Ok(self.nodes.len() - 1)
-    }
-
     fn put_payload(&mut self, raw: &[u8]) -> Result<(u64, u32, u32), BuildError> {
+        let tc = Instant::now();
         let z = format::compress(raw);
+        self.t_compress_s += tc.elapsed().as_secs_f64();
         let offset = self.payload_pos;
+        let tw = Instant::now();
         self.sink.write_at(offset, &z)?;
+        self.t_write_s += tw.elapsed().as_secs_f64();
         self.payload_pos += z.len() as u64;
         Ok((offset, z.len() as u32, raw.len() as u32))
-    }
-
-    /// Grid rows for a strip root (used by the root pyramid). Recomputed from the
-    /// strip; only one row set per strip is ever in memory (B5 step 5).
-    fn grid_rows(&self, strip: &[StripScan], _id: usize, lo: f64, hi: f64) -> Vec<GridRow> {
-        let w = self.options.grid_w as usize;
-        let count = strip.len();
-        let h = (self.options.grid_h as usize).min(count).max(1);
-        let d = (hi - lo) / (w as f64);
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(count);
-        for ss in strip {
-            let a = ss.mz.partition_point(|x| *x < lo);
-            let b = ss.mz.partition_point(|x| *x < hi);
-            ranges.push((a, b));
-        }
-        let mut rows = Vec::with_capacity(h);
-        for r in 0..h {
-            let a = (count * r) / h;
-            let b = (count * (r + 1)) / h;
-            let mut vals = vec![0.0f32; w];
-            for i in a..b {
-                for p in ranges[i].0..ranges[i].1 {
-                    let col = (((strip[i].mz[p] - lo) / d) as usize).min(w - 1);
-                    if strip[i].intensity[p] > vals[col] {
-                        vals[col] = strip[i].intensity[p];
-                    }
-                }
-            }
-            rows.push(GridRow {
-                start: strip[a].rt,
-                end: strip[b - 1].rt_end,
-                vals,
-            });
-        }
-        rows
     }
 
     /// Root pyramid (B5 step 5, PLAN_FIX5). The roots form a table: one row per strip
@@ -1132,12 +1041,15 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         // tail sections
         let meta_bytes = meta.encode()?;
         let tidx_raw = format::encode_tidx(roots.len() as u32, &records);
+        let tc = Instant::now();
         let tidx_z = format::compress(&tidx_raw);
         let scan_raw = format::encode_scans(&self.scans);
         let scan_z = format::compress(&scan_raw);
+        self.t_compress_s += tc.elapsed().as_secs_f64();
 
         let tail_offset = self.payload_pos;
         let mut pos = tail_offset;
+        let tw = Instant::now();
         self.sink.write_at(pos, &meta_bytes)?;
         let dir = vec![
             DirEntry {
@@ -1166,7 +1078,24 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         self.sink.write_at(pos, &tidx_z)?;
         pos += tidx_z.len() as u64;
         self.sink.write_at(pos, &scan_z)?;
+        self.t_write_s += tw.elapsed().as_secs_f64();
         pos += scan_z.len() as u64;
+        let mut dir = dir;
+        // K2b part C: SRCM is written only in the final (complete) tail.
+        if complete {
+            if let Some(srcm) = &self.srcm {
+                let entry = DirEntry {
+                    tag: format::TAG_SRCM,
+                    encoding: ENCODING_RAW,
+                    offset: pos,
+                    length: srcm.len() as u64,
+                    raw_length: srcm.len() as u64,
+                };
+                self.sink.write_at(pos, srcm)?;
+                pos += srcm.len() as u64;
+                dir.push(entry);
+            }
+        }
         let dir_bytes = format::encode_dir(&dir);
         let directory_offset = pos;
         self.sink.write_at(directory_offset, &dir_bytes)?;
@@ -1174,6 +1103,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
 
         let header = Header {
             version: consts::FORMAT_VERSION,
+            minor_version: consts::FORMAT_MINOR,
             header_size: consts::HEADER_SIZE as u32,
             directory_offset,
             directory_length: dir_bytes.len() as u32,
@@ -1207,6 +1137,19 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         if self.scans.is_empty() || self.point_count == 0 {
             return Err(BuildError::NoMs1Data);
         }
+        // K2b part C: ask the source for its metadata once. Never fail the
+        // build over it: text that is not a JSON object is skipped.
+        self.srcm = None;
+        if let Some(md) = self.source.source_metadata() {
+            let ok = serde_json::from_str::<serde_json::Value>(&md)
+                .map(|v| v.is_object())
+                .unwrap_or(false);
+            if ok {
+                self.srcm = Some(md.into_bytes());
+            } else {
+                self.srcm_invalid = true;
+            }
+        }
         self.merge_roots()?;
         let root_ids: Vec<usize> = self.roots.iter().map(|r| r.node).collect();
         let grid_tiles = self
@@ -1228,6 +1171,13 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             max_level: self.nodes.iter().map(|n| n.level).max().unwrap_or(0),
             file_length,
             faithful: !self.dropped_points,
+            srcm_invalid: self.srcm_invalid,
+            timing: BuildTiming {
+                read_s: self.t_read_s,
+                tiles_s: self.t_tiles_s,
+                compress_s: self.t_compress_s,
+                write_s: self.t_write_s,
+            },
         })
     }
 
@@ -1239,6 +1189,281 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         s.sort_by(|a, b| a.total_cmp(b));
         let median = s[s.len() / 2] as f64;
         5.0 * median
+    }
+}
+/// K3 step 3: the context for building one strip slice without touching the
+/// builder's shared state (only `&BuilderOptions`).
+#[derive(Clone, Copy)]
+struct SliceCtx<'a> {
+    options: &'a BuilderOptions,
+}
+
+/// K3 step 3: the result of building one slice. Node indices (and child
+/// indices) are local to the slice; `payloads[i]` is the already-compressed
+/// payload of local node `i`; `offset` is left 0 for the merge step.
+#[derive(Default)]
+struct SliceOutput {
+    nodes: Vec<NodeDraft>,
+    payloads: Vec<Vec<u8>>,
+    root: Option<usize>,
+    rows: Vec<GridRow>,
+}
+
+fn build_slice(
+    ctx: &SliceCtx<'_>,
+    strip: &[StripScan],
+    base: u32,
+    lo: f64,
+    hi: f64,
+) -> Result<SliceOutput, BuildError> {
+    let mut out = SliceOutput::default();
+    let range = NodeRange {
+        s0: 0,
+        s1: strip.len(),
+        lo,
+        hi,
+    };
+    out.root = ctx.build_node(strip, range, 0, base, &mut out)?;
+    if out.root.is_some() {
+        out.rows = ctx.grid_rows(strip, lo, hi);
+    }
+    Ok(out)
+}
+
+impl SliceCtx<'_> {
+    /// Node recursion (B5 step 3). `base` is the scan-table index of strip scan 0.
+    fn build_node(
+        &self,
+        strip: &[StripScan],
+        r: NodeRange,
+        depth: u16,
+        base: u32,
+        out: &mut SliceOutput,
+    ) -> Result<Option<usize>, BuildError> {
+        let (s0, s1, lo, hi) = (r.s0, r.s1, r.lo, r.hi);
+        // point sub-ranges inside [lo, hi) by binary search
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(s1 - s0);
+        let mut n: usize = 0;
+        for ss in &strip[s0..s1] {
+            let a = ss.mz.partition_point(|x| *x < lo);
+            let b = ss.mz.partition_point(|x| *x < hi);
+            ranges.push((a, b));
+            n += b - a;
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        if n <= self.options.leaf_max_points || depth >= self.options.max_depth {
+            return Ok(Some(self.write_exact(strip, &ranges, s0, base, out)?));
+        }
+        let id = self.write_grid(strip, &ranges, r, n, out)?;
+        // PLAN_FIX4 H1: split in two, along the axis on which this tile's grid merges
+        // the most data. time_merge = scans per grid row; mz_merge = points per scan
+        // per grid column. Each level therefore doubles the resolution of the coarser
+        // axis: many gentle levels of detail instead of a few 4x4 jumps.
+        let count = s1 - s0;
+        let rows = (self.options.grid_h as usize).min(count).max(1);
+        let time_merge = count as f64 / rows as f64;
+        let mz_merge = (n as f64 / count as f64) / self.options.grid_w as f64;
+        let (st, sm): (usize, usize) = if count >= 2 && time_merge > mz_merge {
+            (2, 1)
+        } else {
+            (1, 2)
+        };
+        let mut children = Vec::new();
+        for t in 0..st {
+            let a = s0 + (count * t) / st;
+            let b = s0 + (count * (t + 1)) / st;
+            for m in 0..sm {
+                let mlo = lo + (hi - lo) * (m as f64) / (sm as f64);
+                let mhi = lo + (hi - lo) * ((m + 1) as f64) / (sm as f64);
+                let child = NodeRange {
+                    s0: a,
+                    s1: b,
+                    lo: mlo,
+                    hi: mhi,
+                };
+                if let Some(c) = self.build_node(strip, child, depth + 1, base, out)? {
+                    children.push(c);
+                }
+            }
+        }
+        out.nodes[id].children = children;
+        Ok(Some(id))
+    }
+
+    fn write_grid(
+        &self,
+        strip: &[StripScan],
+        ranges: &[(usize, usize)],
+        r: NodeRange,
+        n: usize,
+        out: &mut SliceOutput,
+    ) -> Result<usize, BuildError> {
+        let (s0, s1, lo, hi) = (r.s0, r.s1, r.lo, r.hi);
+        let w = self.options.grid_w as usize;
+        let h = self.options.grid_h as usize;
+        let count = s1 - s0;
+        let h = h.min(count).max(1);
+        let mut values = vec![0.0f32; w * h];
+        let mut row_rt = vec![0.0f32; h];
+        let rt_min = strip[s0].rt;
+        let d = (hi - lo) / (w as f64);
+        for r in 0..h {
+            let a = s0 + (count * r) / h;
+            let b = s0 + (count * (r + 1)) / h;
+            for (i, ss) in strip[a..b].iter().enumerate() {
+                let gi = (a - s0) + i;
+                for p in ranges[gi].0..ranges[gi].1 {
+                    let col = (((ss.mz[p] - lo) / d) as usize).min(w - 1);
+                    let v = ss.intensity[p];
+                    let cell = &mut values[r * w + col];
+                    if v > *cell {
+                        *cell = v;
+                    }
+                }
+            }
+            row_rt[r] = ((strip[a].rt + strip[b - 1].rt_end) * 0.5 - rt_min) as f32;
+        }
+        let tile = GridTile::new(self.options.grid_w, h as u16, row_rt, values.clone())?;
+        let raw = tile.encode();
+        let z = format::compress(&raw);
+        let length = z.len() as u32;
+        let raw_length = raw.len() as u32;
+        out.payloads.push(z);
+        let max_intensity = values.iter().fold(0.0f32, |a, &b| a.max(b));
+        out.nodes.push(NodeDraft {
+            kind: TILE_KIND_GRID,
+            mz_min: lo,
+            mz_max: hi,
+            rt_min,
+            rt_max: strip[s1 - 1].rt_end,
+            max_intensity,
+            n_points: n as u32,
+            grid_w: self.options.grid_w,
+            grid_h: h as u16,
+            offset: 0, // assigned at merge time
+            length,
+            raw_length,
+            children: Vec::new(),
+            level: 0,
+        });
+        Ok(out.nodes.len() - 1)
+    }
+
+    fn write_exact(
+        &self,
+        strip: &[StripScan],
+        ranges: &[(usize, usize)],
+        s0: usize,
+        base: u32,
+        out: &mut SliceOutput,
+    ) -> Result<usize, BuildError> {
+        let mut scans = Vec::new();
+        let mut mz = Vec::new();
+        let mut intensity = Vec::new();
+        let mut ghost_mz = Vec::new();
+        let mut ghost_intensity = Vec::new();
+        for (i, (a, b)) in ranges.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            scans.push(ExactScan {
+                scan_id: base + (s0 + i) as u32,
+                point_offset: mz.len() as u32,
+                point_count: (b - a) as u32,
+            });
+            let ss = &strip[s0 + i];
+            mz.extend_from_slice(&ss.mz[*a..*b]);
+            intensity.extend_from_slice(&ss.intensity[*a..*b]);
+            // E3 ghost: the next point of this scan beyond the tile, if any
+            if *b < ss.mz.len() {
+                ghost_mz.push(ss.mz[*b]);
+                ghost_intensity.push(ss.intensity[*b]);
+            } else {
+                ghost_mz.push(f64::NAN);
+                ghost_intensity.push(0.0);
+            }
+        }
+        let tile = ExactTile {
+            scans,
+            mz,
+            intensity,
+            ghost_mz,
+            ghost_intensity,
+        };
+        let raw = tile.encode();
+        let z = format::compress(&raw);
+        let length = z.len() as u32;
+        let raw_length = raw.len() as u32;
+        out.payloads.push(z);
+        let max_intensity = tile.intensity.iter().copied().fold(0.0f32, f32::max);
+        let first_scan = s0
+            + ranges
+                .iter()
+                .position(|(a, b)| a != b)
+                .expect("points exist");
+        let last_scan = s0
+            + ranges
+                .iter()
+                .rposition(|(a, b)| a != b)
+                .expect("points exist");
+        // bbox m/z spans every point in the tile (scans may cover different
+        // sub-ranges, so the arrays are not globally sorted)
+        let mz_lo = tile.mz.iter().copied().fold(f64::INFINITY, f64::min);
+        let mz_hi = tile.mz.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        out.nodes.push(NodeDraft {
+            kind: TILE_KIND_EXACT,
+            mz_min: mz_lo,
+            mz_max: mz_hi,
+            rt_min: strip[first_scan].rt,
+            rt_max: strip[last_scan].rt_end,
+            max_intensity,
+            n_points: tile.scans.iter().map(|s| s.point_count).sum(),
+            grid_w: 0,
+            grid_h: 0,
+            offset: 0, // assigned at merge time
+            length,
+            raw_length,
+            children: Vec::new(),
+            level: 0,
+        });
+        Ok(out.nodes.len() - 1)
+    }
+
+    /// Grid rows for a strip root (used by the root pyramid). Recomputed from the
+    /// strip; only one row set per strip is ever in memory (B5 step 5).
+    fn grid_rows(&self, strip: &[StripScan], lo: f64, hi: f64) -> Vec<GridRow> {
+        let w = self.options.grid_w as usize;
+        let count = strip.len();
+        let h = (self.options.grid_h as usize).min(count).max(1);
+        let d = (hi - lo) / (w as f64);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(count);
+        for ss in strip {
+            let a = ss.mz.partition_point(|x| *x < lo);
+            let b = ss.mz.partition_point(|x| *x < hi);
+            ranges.push((a, b));
+        }
+        let mut rows = Vec::with_capacity(h);
+        for r in 0..h {
+            let a = (count * r) / h;
+            let b = (count * (r + 1)) / h;
+            let mut vals = vec![0.0f32; w];
+            for i in a..b {
+                for p in ranges[i].0..ranges[i].1 {
+                    let col = (((strip[i].mz[p] - lo) / d) as usize).min(w - 1);
+                    if strip[i].intensity[p] > vals[col] {
+                        vals[col] = strip[i].intensity[p];
+                    }
+                }
+            }
+            rows.push(GridRow {
+                start: strip[a].rt,
+                end: strip[b - 1].rt_end,
+                vals,
+            });
+        }
+        rows
     }
 }
 
@@ -2136,6 +2361,11 @@ mod tests {
             &synth::WriteOptions::default(),
             BuilderOptions::default(),
         );
+        // K3 step 1: the phase timings are not deterministic; the rest must be
+        let mut sa = sa;
+        let mut sb = sb;
+        sa.timing = BuildTiming::default();
+        sb.timing = BuildTiming::default();
         assert_eq!(a, b);
         assert_eq!(sa, sb);
     }
@@ -2154,5 +2384,146 @@ mod tests {
         let d = decode_file(bytes);
         check_invariants(&d, &summary);
         assert_eq!(summary.scan_count, 1000);
+    }
+
+    // --- K2b part C: source metadata (SRCM) ---------------------------------
+
+    #[test]
+    fn mzml_build_stores_the_header_as_srcm() {
+        let buf = synth_buf(&synth::presets::tiny());
+        let src = crate::mzml::MzmlSource::new(&buf[..]).unwrap();
+        let (_, sink) = build(
+            src,
+            VecSink::default(),
+            &opts_with_strips(buf.len(), 10),
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        let f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink.bytes)).unwrap();
+        let srcm = f.srcm.clone().expect("SRCM section present");
+        let v: serde_json::Value = serde_json::from_str(&srcm).unwrap();
+        assert_eq!(v["source_format"], "mzML");
+        let head = v["mzml_header"].as_str().unwrap();
+        assert!(
+            head.starts_with("<?xml")
+                || head.starts_with("<mzML")
+                || head.starts_with("<indexedmzML"),
+            "mzml_header starts with {head:.60}"
+        );
+        assert!(!head.contains("<spectrumList"));
+    }
+
+    #[test]
+    fn checkpoint_tails_have_no_srcm() {
+        let buf = synth_buf(&synth::presets::tiny());
+        let src = crate::mzml::MzmlSource::new(&buf[..]).unwrap();
+        let mut session =
+            BuildSession::new(src, VecSink::default(), opts_with_strips(buf.len(), 10));
+        session.step(usize::MAX).unwrap();
+        let ck = session.checkpoint().unwrap();
+        let snap = session.b.sink.bytes[..ck.file_length as usize].to_vec();
+        let f =
+            crate::reader::LcmsFile::open_with(crate::reader::MemSource::new(snap), true).unwrap();
+        assert!(
+            f.srcm.is_none(),
+            "SRCM must not appear in a provisional tail"
+        );
+    }
+
+    #[test]
+    fn stream_meta_record_becomes_srcm_verbatim() {
+        use crate::scanstream::ScanStreamWriter;
+        let scans = mzml_scans();
+        let meta_text = r#"{"source_format":"ThermoRaw","raw_file":"a.raw"}"#;
+        let mut stream: Vec<u8> = Vec::new();
+        {
+            let mut w = ScanStreamWriter::new(&mut stream, 0).unwrap();
+            w.write_metadata(meta_text).unwrap();
+            for s in &scans {
+                w.write_scan(s).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let reader = crate::scanstream::ScanStreamReader::new(&stream[..]).unwrap();
+        let (_, sink) = build(
+            reader,
+            VecSink::default(),
+            &opts_with_strips(stream.len(), 10),
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        let f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink.bytes)).unwrap();
+        assert_eq!(f.srcm.as_deref(), Some(meta_text));
+    }
+
+    #[test]
+    fn stream_without_meta_has_no_srcm_and_opens() {
+        use crate::scanstream::ScanStreamWriter;
+        let scans = mzml_scans();
+        let mut stream: Vec<u8> = Vec::new();
+        {
+            let mut w = ScanStreamWriter::new(&mut stream, 0).unwrap();
+            for s in &scans {
+                w.write_scan(s).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let reader = crate::scanstream::ScanStreamReader::new(&stream[..]).unwrap();
+        let (_, sink) = build(
+            reader,
+            VecSink::default(),
+            &opts_with_strips(stream.len(), 10),
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        let mut f =
+            crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink.bytes)).unwrap();
+        assert!(f.srcm.is_none());
+        assert!(crate::verify::verify_structure(&mut f).is_empty());
+    }
+
+    /// tiny synth scans as `mzml::Scan`, RT ascending.
+    fn mzml_scans() -> Vec<Scan> {
+        synth::generate(&synth::presets::tiny())
+            .into_iter()
+            .enumerate()
+            .map(|(i, sc)| Scan {
+                spectrum_index: i as u32,
+                rt_seconds: sc.rt_seconds,
+                mode: sc.mode,
+                mz: sc.mz,
+                intensity: sc.intensity,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn invalid_source_metadata_is_skipped_not_fatal() {
+        struct Bad {
+            scans: Vec<Scan>,
+        }
+        impl ScanSource for Bad {
+            fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
+                Ok(self.scans.pop())
+            }
+            fn bytes_consumed(&self) -> u64 {
+                0
+            }
+            fn source_metadata(&mut self) -> Option<String> {
+                Some("not json".to_string())
+            }
+        }
+        let mut scans = mzml_scans();
+        scans.reverse(); // pop hands them back in ascending RT
+        let (summary, sink) = build(
+            Bad { scans },
+            VecSink::default(),
+            &BuilderOptions::default(),
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        assert!(summary.srcm_invalid, "the build must flag the bad text");
+        let f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink.bytes)).unwrap();
+        assert!(f.srcm.is_none(), "no SRCM section for invalid metadata");
     }
 }

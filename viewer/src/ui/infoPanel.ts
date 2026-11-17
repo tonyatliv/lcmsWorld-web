@@ -16,6 +16,7 @@ export interface InfoPanelCtx {
   getPick(): PickResult | null;
   getView(): { sx: number; sz: number; sy: number; detail: number; mode: number };
   getDiagnostics(): string;
+  getAnnotations(): { count: number; format: string } | null;
 }
 
 const TRANSFORM_NAMES = ["Linear", "Square root", "Log"];
@@ -80,6 +81,8 @@ export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void
       line(sections.file, "points", String(f.meta.point_count));
       line(sections.file, "m/z", `${fmtMz(f.meta.mz_min)} – ${fmtMz(f.meta.mz_max)}`);
       line(sections.file, "time", `${fmtRtMin(f.meta.rt_min)} – ${fmtRtMin(f.meta.rt_max)} min`);
+      const ann = ctx.getAnnotations();
+      line(sections.file, "annotations", ann ? `${ann.count} (${ann.format})` : "—");
     } else {
       line(sections.file, "name", "—");
     }

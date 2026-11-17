@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>lcms convert</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; }
+    #log { white-space: pre-wrap; font-size: 0.95rem; }
+    table { border-collapse: collapse; width: 100%; margin-top: 1rem; }
+    th, td { text-align: left; padding: 0.25rem 0.5rem; border-bottom: 1px solid #ccc; font-size: 0.9rem; }
+    input[type="password"], input[type="file"] { margin: 0.25rem 0; }
+    button { margin: 0.5rem 0; }
+    .done { color: #060; } .failed { color: #a00; } .running { color: #06a; }
+  </style>
+</head>
+<body>
+  <h1>lcms convert</h1>
+  <p>Upload an mzML or Thermo .raw file and build it into a viewable <code>.lcms</code>.
+     <a href="./">Back to the viewer</a></p>
+  <label>Server token <input id="token" type="password" size="24" /></label><br />
+  <input id="file" type="file" /><br />
+  <button id="go" type="button">Upload and convert</button>
+  <p id="progress"></p>
+  <h2>Jobs</h2>
+  <table id="jobs"><tr><th>input</th><th>state</th><th>progress</th><th></th></tr></table>
+  <div id="log"></div>
+  <script src="convert.js"></script>
+</body>
+</html>

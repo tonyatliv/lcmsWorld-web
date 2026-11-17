@@ -27,6 +27,8 @@ export interface LcmsFile {
   tilePayload(index: number): Promise<Uint8Array>;
   /** D5: the META `provisional` key when this file is a checkpoint build. */
   provisional?: { bytes_consumed: number; source_size_bytes: number };
+  /** K2b part C: the parsed SRCM JSON object, null when absent or invalid. */
+  sourceMetadata: Record<string, unknown> | null;
 }
 
 export interface OpenOptions {
@@ -63,6 +65,18 @@ export async function openFile(source: ByteSource, opts: OpenOptions = {}): Prom
   if (scans.scanCount !== meta.scan_count) {
     throw new FormatError(`SCAN table ${scans.scanCount} != META scan_count ${meta.scan_count}`);
   }
+  // K2b part C: optional SRCM section (source metadata JSON).
+  let sourceMetadata: Record<string, unknown> | null = null;
+  if (dir.some((e) => e.tag === "SRCM")) {
+    try {
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(new Uint8Array(await section("SRCM"))));
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        sourceMetadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      sourceMetadata = null;
+    }
+  }
   const file: LcmsFile = {
     header,
     dir,
@@ -71,6 +85,7 @@ export async function openFile(source: ByteSource, opts: OpenOptions = {}): Prom
     tidx,
     scans,
     source,
+    sourceMetadata,
     section,
     tilePayload: async (index: number): Promise<Uint8Array> => {
       if (index < 0 || index >= tidx.tileCount) {

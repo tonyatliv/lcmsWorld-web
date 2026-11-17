@@ -44,6 +44,19 @@ pub fn point_hash(mz: f64, intensity: f32) -> u64 {
     m.rotate_left(11).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q.rotate_left(29)
 }
 
+/// K2b rule A4: how many tile records have a kind or encoding this reader does
+/// not understand (never decoded, reported as a warning by `lcms verify`).
+pub fn unknown_tile_count(file: &crate::reader::LcmsFile<impl crate::reader::ByteSource>) -> usize {
+    file.tiles
+        .iter()
+        .filter(|t| {
+            (t.kind != format::TILE_KIND_GRID && t.kind != format::TILE_KIND_EXACT)
+                || (u32::from(t.encoding) != format::ENCODING_RAW
+                    && u32::from(t.encoding) != format::ENCODING_ZLIB)
+        })
+        .count()
+}
+
 /// All structural checks from S5, collected rather than short-circuited.
 /// Returns the list of problems (empty means the file is structurally sound).
 pub fn verify_structure<S: ByteSource>(file: &mut LcmsFile<S>) -> Vec<String> {
@@ -201,6 +214,9 @@ pub fn verify_structure<S: ByteSource>(file: &mut LcmsFile<S>) -> Vec<String> {
                     }
                 }
             }
+            // K2b rule A4: unknown-kind tiles are counted by `unknown_tile_count`
+            // and reported as a warning; they are not structural problems.
+            Err(crate::reader::ReadError::UnknownTileKind { .. }) => {}
             Err(e) => problems.push(format!("tile {i}: payload unreadable: {e}")),
         }
     }

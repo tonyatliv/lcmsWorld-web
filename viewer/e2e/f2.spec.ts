@@ -81,10 +81,13 @@ test("background presets paint the empty canvas and persist across reload", asyn
     await page.click('.menu-top:has-text("View")');
     await page.click('.menu-row:has-text("Background colour")');
     await page.locator(".menu-popup").last().locator(`.menu-row:has-text("${label}")`).click();
+    // close the menu first: the popup overlaps the sampled canvas centre, and its
+    // hovered row would colour the pixel (an added View-menu row shifted the submenu
+    // geometry; M4). The assertions - the canvas itself painted, then persisted - are unchanged.
+    await page.keyboard.press("Escape");
     await page.waitForTimeout(350); // at least one cleared frame
     const px = await centerPixel(page);
     expect(near(hex, px), `${hex} -> ${px}`).toBe(true);
-    await page.keyboard.press("Escape");
   }
   await page.reload();
   await page.waitForTimeout(350);

@@ -21,6 +21,7 @@ export interface Header {
   fileLength: number;
   flags: number;
   tailOffset: number;
+  minorVersion: number;
 }
 
 export class FormatError extends Error {}
@@ -34,7 +35,14 @@ export function decodeHeader(buf: ArrayBuffer): Header {
   for (let i = 0; i < 8; i++) magic += String.fromCharCode(v.getUint8(i));
   if (magic !== MAGIC) throw new FormatError("bad magic: not an LCMSWEB file");
   const version = v.getUint32(8, true);
-  if (version !== FORMAT_VERSION) throw new FormatError(`unsupported format version ${version}`);
+  // K2b: a major version we know nothing about is refused; ANY minor version of
+  // a known major version is accepted (tolerant reader rule A1).
+  if (version > FORMAT_VERSION) {
+    throw new FormatError(`this file needs a newer viewer (format ${version})`);
+  }
+  if (version < FORMAT_VERSION) {
+    throw new FormatError(`unsupported format version ${version}`);
+  }
   const headerSize = v.getUint32(12, true);
   if (headerSize !== HEADER_SIZE) throw new FormatError(`bad header size ${headerSize}`);
   return {
@@ -46,6 +54,7 @@ export function decodeHeader(buf: ArrayBuffer): Header {
     fileLength: Number(v.getBigUint64(32, true)),
     flags: v.getUint32(40, true),
     tailOffset: Number(v.getBigUint64(48, true)),
+    minorVersion: v.getUint32(52, true),
   };
 }
 

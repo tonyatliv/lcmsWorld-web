@@ -3,9 +3,18 @@ import { attachCameraInput } from "./camera/input.ts";
 import { layoutAxes, renderAxesDom, type AxesLayout } from "./ui/axes.ts";
 import { loadView, saveView } from "./ui/store.ts";
 import { attachBuildUi } from "./ui/build.ts";
-import { loadSettings, saveSettings, settings, subscribe } from "./ui/settings.ts";
+import { attachAnnotationPanel } from "./ui/annotationPanel.ts";
+import {
+  allCompanions,
+  companionStoreName,
+  companionUrls,
+  looksLikeHtml,
+  MAX_COMPANION_BYTES,
+  pickCompanion,
+} from "./annotations/companion.ts";
+import { loadSettings, saveSettings, settings, subscribe, type AppSettings } from "./ui/settings.ts";
 import { buildMenuBar, type MenuItem } from "./ui/menu.ts";
-import { showDialog } from "./ui/dialog.ts";
+import { showDialog, type DialogButton } from "./ui/dialog.ts";
 import {
   applyTheme,
   groundOutlineColor,
@@ -28,6 +37,7 @@ import { metaText } from "./format/meta.ts";
 import { openFile, type LcmsFile, type OpenOptions } from "./format/open.ts";
 import type { Meta } from "./format/meta.ts";
 import { BlobSource, HttpRangeSource, PortSource, type ByteSource } from "./io/ByteSource.ts";
+import { parseServerConfig, serverReadUrl, type ServerConfig } from "./server/link.ts";
 import { ExactRenderer, type TileBuffers } from "./render/ExactRenderer.ts";
 import { GridRenderer, tOf, type GridUniforms } from "./render/GridRenderer.ts";
 import { rampBase } from "./render/rampData.ts";
@@ -42,12 +52,24 @@ import { nearest, type PickResult } from "./pick/nearest.ts";
 import type { SurfaceCtx } from "./pick/surface.ts";
 import { heightAt } from "./pick/surface.ts";
 import { select, type DrawItem } from "./tiles/Selector.ts";
+import { parseAnnotations, type Annotation } from "./annotations/parse.ts";
+import { layoutLabels, LABEL_GAP } from "./annotations/layout.ts";
+import {
+  makeAnnotationSet,
+  drawList,
+  filteredEntries,
+  setShown,
+  nearestStep,
+  SHOWN_STEPS,
+  type AnnotationSet,
+} from "./annotations/selection.ts";
 import type { FetchReply } from "./workers/tileWorker.ts";
 
 const bannerEl = document.querySelector<HTMLDivElement>("#banner");
 const bannerText = document.querySelector<HTMLSpanElement>("#banner-text");
 const canvas = document.querySelector<HTMLCanvasElement>("#gl");
 const fileInput = document.querySelector<HTMLInputElement>("#file");
+const annInput = document.querySelector<HTMLInputElement>("#annotation-input");
 const landingEl = document.querySelector<HTMLDivElement>("#landing");
 
 const VS = `#version 300 es
@@ -125,7 +147,7 @@ const state = {
     sy: 0,
     gain: 1,
     clampN: 1,
-    mode: 1, // 0 linear, 1 sqrt, 2 log
+    mode: 0, // 0 linear, 1 sqrt, 2 log (linear is the default)
     flatLighting: LIGHTING_CONFIG.uniformByDefault,
     zeroGap: 0.5,
   },
@@ -139,6 +161,16 @@ const state = {
   pick: null as PickResult | null,
   pickDirty: false,
   camSig: "",
+  // M2/N2: identification annotations for the open file (PLAN_ANNOTATIONS2)
+  annotations: null as null | {
+    name: string; // file name shown to the user
+    format: string;
+    rtUnit: string;
+    skipped: number;
+    outside: number; // dropped because outside the file's range
+    set: AnnotationSet;
+    filter: string; // the panel's filter text, as typed
+  },
   // F12/D5: an in-browser build being viewed while it is written
   build: null as null | {
     worker: Worker;
@@ -160,6 +192,29 @@ function showBanner(message: string): void {
   if (!bannerEl || !bannerText) return;
   bannerText.textContent = message;
   bannerEl.hidden = false;
+}
+
+// K6: server.json tells us a server bundle sits next to the viewer; null = none.
+let serverCfg: ServerConfig | null = null;
+let serverCfgPromise: Promise<void> | null = null;
+// K6.3: the file was opened via ?url= or ?file=, so the address links to it.
+let openedFromLink = false;
+
+function loadServerConfig(): Promise<void> {
+  if (!serverCfgPromise) {
+    serverCfgPromise = (async () => {
+      try {
+        const resp = await fetch(new URL("server.json", window.location.href).href, {
+          cache: "no-store",
+        });
+        if (!resp.ok) return;
+        serverCfg = parseServerConfig(await resp.text());
+      } catch {
+        // no server.json (or invalid JSON): the viewer behaves exactly as before
+      }
+    })();
+  }
+  return serverCfgPromise;
 }
 
 function diagnosticsLine(): string {
@@ -365,6 +420,7 @@ function render(): void {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   if (!state.file) {
     state.lastGroundCorners = null;
+    drawAnnotations(); // clears the annotation overlay when there is no file (M3)
     if (state.probeOn && canvas && state.gpu) {
       const pw = canvas.width;
       const ph = canvas.height;
@@ -586,6 +642,8 @@ function render(): void {
     renderAxesDom(axesEl, shown);
   }
 
+  drawAnnotations(); // M3: labels ride every render that the axes overlay rides
+
   if (state.probeOn && canvas && state.gpu) {
     const w = canvas.width;
     const h = canvas.height;
@@ -618,10 +676,152 @@ function render(): void {
   if (state.loader && (state.loader.inFlight > 0 || state.loader.pending > 0)) requestRender();
 }
 
+/** M3: rebuild the DOM overlay of annotation dots, stems and labels. */
+let annCharW: number | null = null; // cached width of one monospace character at 11px
+
+function drawAnnotations(): void {
+  const el = document.querySelector<HTMLElement>("#annotations");
+  if (!el) return;
+  const a = state.annotations;
+  if (!state.file || !a || !settings().showAnnotations) {
+    hideAnnPool();
+    annKey = "";
+    return;
+  }
+  // N3: skip the whole overlay when nothing it depends on has changed
+  const s = settings();
+  const cache = state.cache;
+  const key = [
+    state.camSig,
+    a.set.version,
+    s.mergeIdents ? 1 : 0,
+    s.annotationLabels,
+    canvas?.clientWidth ?? 0,
+    canvas?.clientHeight ?? 0,
+    cache ? cache.gridResident + cache.exactResident : 0, // label heights change as tiles arrive
+  ].join("|");
+  if (key === annKey) return;
+  annKey = key;
+  if (annCharW === null) {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return;
+    ctx.font = "11px monospace";
+    annCharW = ctx.measureText("M").width;
+  }
+  const charW = annCharW;
+  const idx = drawList(a.set, s.mergeIdents, s.annotationLabels);
+  const drawn = idx.map((i) => a.set.list[i]);
+  const proj = makeProjector();
+  const top = makeSurfaceTop();
+  if (!proj) {
+    hideAnnPool();
+    annKey = "";
+    return;
+  }
+  const placed = layoutLabels({
+    annotations: drawn,
+    filter: "", // the filter no longer affects drawing (N3)
+    maxLabels: idx.length,
+    viewW: canvas?.clientWidth ?? 0,
+    viewH: canvas?.clientHeight ?? 0,
+    projectGround: (mz, rt) => proj(mz, rt, 0),
+    projectTop: (mz, rt) => proj(mz, rt, top?.(mz, rt) ?? 0),
+    textWidth: (str) => str.length * charW,
+  });
+  for (let k = 0; k < placed.length; k++) {
+    const p = placed[k];
+    let entry = annPool[k];
+    if (!entry) {
+      const dot = document.createElement("div");
+      dot.className = "ann-dot";
+      const stem = document.createElement("div");
+      stem.className = "ann-stem";
+      const lab = document.createElement("div");
+      lab.className = "ann-label";
+      el.append(dot, stem, lab);
+      const e: (typeof annPool)[number] = { dot, stem, lab, ann: null };
+      annPool.push(e);
+      entry = e;
+      lab.addEventListener("click", () => {
+        if (entry.ann) flyTo(entry.ann);
+      });
+    }
+    const annotation = drawn[p.index];
+    entry.dot.style.left = `${p.x}px`;
+    entry.dot.style.top = `${p.y}px`;
+    entry.stem.style.left = `${p.x}px`;
+    entry.stem.style.top = `${p.y - LABEL_GAP}px`;
+    entry.stem.style.height = `${LABEL_GAP}px`;
+    entry.lab.style.left = `${p.bx}px`;
+    entry.lab.style.top = `${p.by}px`;
+    entry.lab.style.width = `${p.bw}px`;
+    if (entry.ann !== annotation) {
+      let title = `${annotation.label}\nm/z ${annotation.mz.toFixed(4)}  RT ${(annotation.rt / 60).toFixed(2)} min`;
+      if (annotation.score !== null) title += `\nscore ${annotation.score}`;
+      if (annotation.accession !== "") title += `\n${annotation.accession}`;
+      if (annotation.mods !== "") title += `\n${annotation.mods}`;
+      if (s.mergeIdents) {
+        const g = a.set.groups[a.set.groupOf[idx[p.index]]];
+        if (g.length > 1) title += `\n${g.length} identifications of this peptide`;
+      }
+      entry.lab.textContent = annotation.label;
+      entry.lab.title = title;
+      entry.ann = annotation;
+    }
+    entry.dot.style.display = "";
+    entry.stem.style.display = "";
+    entry.lab.style.display = "";
+  }
+  for (let k = placed.length; k < annPool.length; k++) {
+    const e = annPool[k];
+    e.dot.style.display = "none";
+    e.stem.style.display = "none";
+    e.lab.style.display = "none";
+    e.ann = null;
+  }
+}
+
+/** N3: reuse the overlay DOM elements instead of rebuilding them every frame. */
+const annPool: { dot: HTMLDivElement; stem: HTMLDivElement; lab: HTMLDivElement; ann: Annotation | null }[] = [];
+let annKey = "";
+
+function hideAnnPool(): void {
+  for (const e of annPool) {
+    e.dot.style.display = "none";
+    e.stem.style.display = "none";
+    e.lab.style.display = "none";
+    e.ann = null;
+  }
+}
+
+/** World-space rect of the file's m/z x time window (camera-relative), fixes.md F4. */
+function dataWindowClip(t: WorldTransform): [number, number, number, number] {
+  const vm = viewMeta();
+  return [
+    mzToWorld(vm.mz_min, state.target.mz, t),
+    mzToWorld(vm.mz_max, state.target.mz, t),
+    rtToWorld(vm.rt_min, state.target.rt, t),
+    rtToWorld(vm.rt_max, state.target.rt, t),
+  ];
+}
+
+/** Intersection of two world clip rects; a degenerate rect discards the whole tile. */
+function intersectClip(
+  clip: [number, number, number, number] | null,
+  b: [number, number, number, number],
+): [number, number, number, number] {
+  if (!clip) return b;
+  return [Math.max(clip[0], b[0]), Math.min(clip[1], b[1]), Math.max(clip[2], b[2]), Math.min(clip[3], b[3])];
+}
+
 /** Draw resident grid tiles from the selection; exact tiles wait for S10. */
 function drawGrid(vp: Float32Array, t: WorldTransform): void {
   const m = state.file!.meta;
   const tidx = state.file!.tidx;
+  // fixes.md: root grid tiles may span slightly past the data window (the
+  // builder slices m/z at grid edges); clip every grid draw to the file's m/z
+  // and time rect so their zero-value borders cannot paint outside it
+  const win = dataWindowClip(t);
   const worldPerSec = t.kz * t.sz;
   const ui: GridUniforms = {
     gain: state.ui.gain,
@@ -675,7 +875,7 @@ function drawGrid(vp: Float32Array, t: WorldTransform): void {
       mzToWorld(tidx.mzMin[idx], state.target.mz, t),
       rtToWorld(tidx.rtMin[idx], state.target.rt, t),
       ui,
-      clip,
+      intersectClip(clip, win),
     );
   }
 }
@@ -685,6 +885,7 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
   if (!settings().wireframe || !state.cache || !canvas) return 0;
   const m = state.file!.meta;
   const tidx = state.file!.tidx;
+  const win = dataWindowClip(t); // fixes.md F4: same window clip as the fills
   const worldPerSec = t.kz * t.sz;
   const worldPerMz = t.kx * t.sx;
   const pxScale = canvas.clientHeight > 0 ? (2 * Math.tan((45 * Math.PI) / 360)) / canvas.clientHeight : 0;
@@ -759,7 +960,7 @@ function drawWire(vp: Float32Array, t: WorldTransform): number {
       ui,
       fade,
       showSmall,
-      clip,
+      intersectClip(clip, win),
     );
     draws++;
   }
@@ -1013,6 +1214,8 @@ async function installFile(
       state.loader = null;
     }
     state.file = file;
+    state.annotations = null; // a new .lcms file: its annotations are not carried over (M2)
+    annKey = ""; // N3: stale overlay key
     state.prevRefined = new Set();
     state.drawItems = [];
     state.label = label;
@@ -1062,12 +1265,18 @@ async function installFile(
       state.target = clampTarget(saved.target.mz, saved.target.rt, file.meta);
     }
     infoRefresh?.();
+    annotationPanelRefresh();
     requestRender();
 }
 
 function cameraHooks() {
   return {
-    meta: viewMeta(),
+    // fixes.md F5: a getter, not a snapshot: attachCameraInput binds once and the
+    // pan/keyboard clamp uses h.meta - a stale meta stopped pans reaching the
+    // full m/z range of a larger file opened later.
+    get meta() {
+      return viewMeta();
+    },
     getTransform: () => makeTransform(viewMeta(), state.ui.sx, state.ui.sz),
     getTarget: () => state.target,
     setTarget: (mz: number, rt: number) => {
@@ -1103,6 +1312,7 @@ async function openStored(name: string): Promise<void> {
   const handle = await dir.getFileHandle(name);
   const file = await handle.getFile();
   await showFile(new BlobSource(file), name, name);
+  await loadCompanionFromStore(name);
 }
 
 function closeFile(): void {
@@ -1113,6 +1323,8 @@ function closeFile(): void {
   state.cache?.clear(freedGpu);
   state.cache = null;
   state.file = null;
+  state.annotations = null;
+  annKey = "";
   state.storedName = null;
   state.lastGroundCorners = null;
   state.lastDraw = [];
@@ -1122,12 +1334,155 @@ function closeFile(): void {
   state.hover = null;
   state.camSig = "";
   infoRefresh?.();
+  annotationPanelRefresh();
   updateLanding();
   requestRender();
 }
 
 function updateLanding(): void {
   if (landingEl) landingEl.hidden = state.file !== null;
+}
+
+/** M2/N6: parse an identification file for the open .lcms file and keep it in state.
+ * Returns true only when annotations were loaded. `auto` = a file found next to the
+ * .lcms automatically (N6): any failure is a banner plus false, never an exception. */
+async function loadAnnotations(name: string, bytes: Uint8Array<ArrayBuffer>, auto = false): Promise<boolean> {
+  if (!state.file) {
+    if (!auto) showBanner("Open an .lcms file first, then load its annotations.");
+    return false;
+  }
+  try {
+    showBanner(`Loading annotations from ${name}\u2026`);
+    await new Promise((r) => requestAnimationFrame(() => r(null))); // let the banner paint before the blocking parse
+    const parsed = parseAnnotations(name, bytes, state.file.meta.rt_max);
+    const m = state.file.meta;
+    const n = parsed.annotations.length;
+    const insideList = parsed.annotations.filter((a) => a.mz >= m.mz_min && a.mz <= m.mz_max && a.rt >= m.rt_min && a.rt <= m.rt_max);
+    const inside = insideList.length;
+    if (inside === 0) {
+      if (auto) showBanner(`Annotations: found ${name} next to the file but did not load it: none of its ${n} entries fall inside this file's range`);
+      else showBanner(`Annotations: none of the ${n} entries fall inside this file's m/z and time range (RT read as ${parsed.rtUnit}).`);
+      return false;
+    }
+    const outside = n - inside;
+    annKey = "";
+    state.annotations = {
+      name,
+      format: parsed.format,
+      rtUnit: parsed.rtUnit,
+      skipped: parsed.skipped,
+      outside,
+      set: makeAnnotationSet(insideList),
+      filter: "",
+    };
+    let msg =
+      `Annotations: ${n} ${auto ? `loaded automatically from ${name}` : `loaded from ${name}`} (${parsed.format}, RT in ${parsed.rtUnit}); ` +
+      `${parsed.skipped} skipped; ${outside} outside this file's range.`;
+    if (parsed.warnings.length > 0) msg += " " + parsed.warnings.join("; ");
+    if (!auto && state.storedName !== null) {
+      // N6: keep a copy next to the stored .lcms so it loads again next time
+      const keep = companionStoreName(state.storedName, name, parsed.format);
+      if (keep !== null) {
+        try {
+          const dir = await navigator.storage.getDirectory();
+          const names: string[] = [];
+          for await (const [nm] of dir.entries()) names.push(nm);
+          for (const old of allCompanions(state.storedName, names)) await dir.removeEntry(old);
+          const fh = await dir.getFileHandle(keep, { create: true });
+          const w = await fh.createWritable();
+          await w.write(new Blob([bytes]));
+          await w.close();
+        } catch {
+          msg += " (could not keep a copy with the stored file)";
+        }
+      }
+    }
+    showBanner(msg);
+    infoRefresh?.();
+    annotationPanelRefresh();
+    requestRender();
+    return true;
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    showBanner(auto ? `Annotations: found ${name} next to the file but did not load it: ${reason}` : `Annotations: ${reason}`);
+    return false;
+  }
+}
+
+/** M2: read a dropped/picked annotation file and load it. */
+function loadAnnotationFile(f: File): void {
+  void f.arrayBuffer().then((buf) => void loadAnnotations(f.name, new Uint8Array(buf)));
+}
+
+/** N6: look for an annotation file with the same root name next to a .lcms URL. */
+async function loadCompanionFromUrl(lcmsUrl: string, label: string): Promise<void> {
+  if (!settings().autoAnnotations) return;
+  const file = state.file;
+  if (!file || state.label !== label) return; // the open failed: do not attach to another file
+  for (const c of companionUrls(lcmsUrl)) {
+    try {
+      const resp = await fetch(c.url, { cache: "no-cache" });
+      if (state.file !== file || state.annotations) return; // another file, or loaded by hand meanwhile
+      if (!resp.ok) continue;
+      const len = Number(resp.headers.get("content-length") ?? "0");
+      if (len > MAX_COMPANION_BYTES) {
+        void resp.body?.cancel();
+        showBanner(`Annotations: ${c.name} is larger than ${MAX_COMPANION_BYTES / 2 ** 20} MB; load it with Annotations > Load annotations\u2026.`);
+        continue;
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (state.file !== file || state.annotations) return;
+      if (bytes.length === 0 || bytes.length > MAX_COMPANION_BYTES || looksLikeHtml(bytes)) continue;
+      if (await loadAnnotations(c.name, bytes, true)) return;
+    } catch {
+      // network error, CORS refusal, aborted: try the next name
+    }
+  }
+}
+
+/** N6: look for an annotation file with the same root name in the browser's stored files. */
+async function loadCompanionFromStore(storedName: string): Promise<void> {
+  if (!settings().autoAnnotations) return;
+  const file = state.file;
+  if (!file || state.storedName !== storedName) return;
+  try {
+    const dir = await navigator.storage.getDirectory();
+    let names: string[] = [];
+    for await (const [n] of dir.entries()) names.push(n);
+    for (;;) {
+      const pick = pickCompanion(storedName, names);
+      if (pick === null) return;
+      names = names.filter((n) => n !== pick);
+      const f = await (await dir.getFileHandle(pick)).getFile();
+      if (state.file !== file || state.annotations) return;
+      if (f.size === 0 || f.size > MAX_COMPANION_BYTES) continue;
+      if (await loadAnnotations(pick, new Uint8Array(await f.arrayBuffer()), true)) return;
+    }
+  } catch {
+    // storage unavailable: nothing to load
+  }
+}
+
+/** N6: drop the stored companions of a stored .lcms (Clear annotations must not resurrect them). */
+async function removeStoredCompanions(storedName: string): Promise<void> {
+  try {
+    const dir = await navigator.storage.getDirectory();
+    const names: string[] = [];
+    for await (const [n] of dir.entries()) names.push(n);
+    for (const c of allCompanions(storedName, names)) await dir.removeEntry(c);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** M4: aim the view at an annotation (the double-click's target path) and zoom in. */
+function flyTo(a: Annotation): void {
+  if (!state.file) return;
+  const c = clampTarget(a.mz, a.rt, viewMeta());
+  cameraHooks().setTarget(c.mz, c.rt);
+  const wanted = Math.min(state.camera.distance, 0.15);
+  state.camera.zoomToward(wanted / state.camera.distance); // animates (stepZoom)
+  requestRender();
 }
 
 const buildUi = attachBuildUi({
@@ -1150,9 +1505,34 @@ const buildUi = attachBuildUi({
   },
 });
 
+/** N5: the non-modal Annotations panel, created once. */
+const annPanel = attachAnnotationPanel(
+  document.querySelector<HTMLElement>("#stage") ?? document.body,
+  {
+    get: () => (state.annotations ? { set: state.annotations.set, filter: state.annotations.filter } : null),
+    setFilter: (text) => {
+      if (state.annotations) state.annotations.filter = text;
+    },
+    merge: () => settings().mergeIdents,
+    limit: () => settings().annotationLabels,
+    changed: () => {
+      annKey = "";
+      requestRender();
+    },
+    flyTo,
+  },
+);
+
+/** N5: refresh the panel after annotations load / change / clear. */
+function annotationPanelRefresh(): void {
+  annPanel.refresh();
+}
+
 /* ---------- F2: application menus (PLAN_FINISH D4) ---------- */
 
-function setting(key: "showGridLines" | "showAxisNumbers" | "showInfoPanel" | "showOrientation" | "wireframe" | "showSmallValues") {
+function setting(
+  key: "showGridLines" | "showAxisNumbers" | "showInfoPanel" | "showOrientation" | "wireframe" | "showSmallValues" | "showAnnotations" | "mergeIdents" | "autoAnnotations",
+) {
   return (v: boolean): void => {
     saveSettings({ ...settings(), [key]: v });
   };
@@ -1173,7 +1553,7 @@ function openUrlDialog(): void {
         const v = inp.value.trim();
         if (!v) return;
         const abs = new URL(v, window.location.href).href;
-        void showFile(new HttpRangeSource(abs), abs, null);
+        void showFile(new HttpRangeSource(abs), abs, null).then(() => loadCompanionFromUrl(abs, abs));
       },
     },
   ]);
@@ -1187,11 +1567,37 @@ function showProperties(): void {
   const f = state.file;
   if (!f) return;
   const pre = document.createElement("pre");
-  pre.textContent =
+  let text =
     `${state.label}\n${headerText(f.header)}\n` +
     `tiles ${f.tidx.tileCount} (roots ${f.tidx.rootCount})  scans ${f.scans.scanCount}\n` +
     metaText(f.meta);
-  showDialog(`Properties - ${state.label}`, pre);
+  // K2b part C: a "Source" block for the SRCM metadata, if present.
+  const sm = f.sourceMetadata;
+  if (sm !== null) {
+    const cut = (v: unknown): string => {
+      const s = String(v);
+      return s.length > 200 ? s.slice(0, 200) + "\u2026" : s;
+    };
+    const lines = ["", "Source"];
+    const fmt = sm["source_format"];
+    if (typeof fmt === "string" || typeof fmt === "number") {
+      lines.push(`source_format: ${cut(fmt)}`);
+    }
+    for (const [k, v] of Object.entries(sm)) {
+      if (k === "source_format") continue;
+      if (typeof v === "string" || typeof v === "number") lines.push(`${k}: ${cut(v)}`);
+    }
+    text += "\n" + lines.join("\n");
+  }
+  pre.textContent = text;
+  const buttons: DialogButton[] = [{ label: "Close", primary: true }];
+  if (sm !== null) {
+    buttons.push({
+      label: "Copy all",
+      run: () => void navigator.clipboard.writeText(JSON.stringify(sm, null, 1)),
+    });
+  }
+  showDialog(`Properties - ${state.label}`, pre, buttons);
 }
 
 function pickCustomColour(): void {
@@ -1220,11 +1626,61 @@ function storedItems(): MenuItem[] {
   }));
 }
 
+/** K6.3: dialog listing the server's .lcms files, newest first. */
+function openServerDialog(): void {
+  const cfg = serverCfg;
+  if (!cfg) return;
+  const body = document.createElement("div");
+  body.textContent = "Loading\u2026";
+  const handle = showDialog("Open from server", body, []);
+  void (async () => {
+    try {
+      const listUrl = new URL(cfg.api, window.location.href).href + "?action=list";
+      const resp = await fetch(listUrl, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as { files?: { name: string; size: number; mtime: number }[] };
+      const files = (data.files ?? []).slice().sort((a, b) => b.mtime - a.mtime);
+      body.textContent = "";
+      if (files.length === 0) {
+        body.textContent = "The server has no files yet.";
+        return;
+      }
+      for (const f of files) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.style.display = "block";
+        row.style.margin = "2px 0";
+        row.textContent = `${f.name} \u2014 ${(f.size / 2 ** 20).toFixed(1)} MB \u2014 ${new Date(
+          f.mtime * 1000,
+        ).toLocaleString()}`;
+        row.addEventListener("click", () => {
+          handle.close();
+          window.location.href = new URL(`?file=${encodeURIComponent(f.name)}`, window.location.href).href;
+        });
+        body.appendChild(row);
+      }
+    } catch (e) {
+      body.textContent = `The server file list failed: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  })();
+}
+
 function fileItems(): MenuItem[] {
   return [
     { kind: "action", label: "Open\u2026", shortcut: "Ctrl+O", run: () => fileInput?.click() },
     { kind: "action", label: "Open from URL\u2026", run: openUrlDialog },
     { kind: "action", label: "Open demo", run: openDemo },
+    ...(serverCfg
+      ? [
+          { kind: "action" as const, label: "Open from server\u2026", run: openServerDialog },
+          {
+            kind: "action" as const,
+            label: "Copy link to this view",
+            run: () => void navigator.clipboard?.writeText(window.location.href),
+            enabled: () => openedFromLink,
+          },
+        ]
+      : []),
     { kind: "submenu", label: "Stored files", items: storedItems },
     {
       kind: "action",
@@ -1351,6 +1807,81 @@ function viewItems(): MenuItem[] {
   ];
 }
 
+/** N4: the top-level Annotations menu (replaces the M4 File items and View submenu). */
+function annotationItems(): MenuItem[] {
+  return [
+    { kind: "action", label: "Load annotations\u2026", run: () => annInput?.click(), enabled: () => state.file !== null },
+    {
+      kind: "action",
+      label: "Clear annotations",
+      run: () => {
+        state.annotations = null;
+        annKey = "";
+        infoRefresh?.();
+        annotationPanelRefresh();
+        requestRender();
+        if (state.storedName) void removeStoredCompanions(state.storedName);
+      },
+      enabled: () => state.annotations !== null,
+    },
+    { kind: "separator" },
+    { kind: "check", label: "Show annotations", get: () => settings().showAnnotations, set: setting("showAnnotations") },
+    {
+      kind: "slider",
+      label: "Show best",
+      min: 0,
+      max: SHOWN_STEPS.length - 1,
+      step: 1,
+      get: () => nearestStep(settings().annotationLabels),
+      set: (k) => saveSettings({ ...settings(), annotationLabels: SHOWN_STEPS[k] }),
+      format: (k) => String(SHOWN_STEPS[k]),
+    },
+    {
+      kind: "check",
+      label: "Merge same idents",
+      get: () => settings().mergeIdents,
+      set: (v) => {
+        saveSettings({ ...settings(), mergeIdents: v });
+        annotationPanelRefresh();
+      },
+    },
+    { kind: "check", label: "Load matching annotation files", get: () => settings().autoAnnotations, set: setting("autoAnnotations") },
+    { kind: "separator" },
+    {
+      kind: "action",
+      label: "Show all",
+      run: () => {
+        const a = state.annotations;
+        if (!a) return;
+        setShown(a.set, filteredEntries(a.set, "", false), false, true);
+        requestRender();
+      },
+      enabled: () => state.annotations !== null,
+    },
+    {
+      kind: "action",
+      label: "Hide all",
+      run: () => {
+        const a = state.annotations;
+        if (!a) return;
+        setShown(a.set, filteredEntries(a.set, "", false), false, false);
+        requestRender();
+      },
+      enabled: () => state.annotations !== null,
+    },
+    {
+      kind: "check",
+      label: "Annotation panel",
+      get: () => annPanel.isOpen(),
+      set: (open) => {
+        if (open) annPanel.open();
+        else annPanel.close();
+      },
+      enabled: () => state.annotations !== null,
+    },
+  ];
+}
+
 function helpItems(): MenuItem[] {
   return [
     {
@@ -1392,6 +1923,7 @@ function wireMenus(): void {
   buildMenuBar(menuRoot, [
     { label: "File", items: fileItems },
     { label: "View", items: viewItems },
+    { label: "Annotations", items: annotationItems },
     { label: "Help", items: helpItems },
   ]);
 }
@@ -1406,12 +1938,23 @@ function wireUi(): void {
     if (f) acceptFile(f);
     fileInput.value = ""; // allow re-opening the same file
   });
+  annInput?.addEventListener("change", () => {
+    const f = annInput.files?.[0];
+    if (f) loadAnnotationFile(f);
+    annInput.value = ""; // allow re-loading the same file
+  });
   document.querySelector("#landing-open")?.addEventListener("click", () => fileInput?.click());
   document.addEventListener("dragover", (e) => e.preventDefault());
   document.addEventListener("drop", (e) => {
     e.preventDefault();
     const f = e.dataTransfer?.files[0];
-    if (f) acceptFile(f);
+    if (!f) return;
+    // M2: with a file open, identification files load as annotations
+    if (state.file && /\.(csv|tsv|txt|mztab|mzid)(\.gz)?$/i.test(f.name)) {
+      loadAnnotationFile(f);
+      return;
+    }
+    acceptFile(f);
   });
   // F2: Ctrl+O opens the file picker (skip while typing in a field)
   window.addEventListener("keydown", (e) => {
@@ -1467,6 +2010,7 @@ function applyPanelVisibility(): void {
 }
 
 function boot(): void {
+  void loadServerConfig(); // K6: fetch server.json up front so menus/links are ready
   loadSettings();
   applyTheme();
   subscribe(() => {
@@ -1499,6 +2043,7 @@ function boot(): void {
         mode: state.ui.mode,
       }),
       getDiagnostics: diagnosticsLine,
+      getAnnotations: () => (state.annotations ? { count: state.annotations.set.list.length, format: state.annotations.format } : null),
     });
   }
   document.querySelector("#banner-close")?.addEventListener("click", () => {
@@ -1510,12 +2055,51 @@ function boot(): void {
   updateLanding();
   infoRefresh?.();
   requestRender();
-  const url = new URL(window.location.href).searchParams.get("url");
+  const params = new URL(window.location.href).searchParams;
+  const url = params.get("url");
+  const fileParam = params.get("file");
   if (url) {
     // resolve against the page, not the (bundled) worker location, so relative
     // ?url= paths and ?url=http://host/file both work from any sub-directory (S14)
     const abs = new URL(url, window.location.href).href;
-    void showFile(new HttpRangeSource(abs), abs);
+    openedFromLink = true;
+    void showFile(new HttpRangeSource(abs), abs).then(() => {
+      const ann = params.get("ann");
+      if (ann) return loadAnnotationUrlParam(ann);
+      return loadCompanionFromUrl(abs, abs); // label: the value showFile stores in state.label
+    });
+  } else if (fileParam) {
+    // K6.2: ?file=NAME reads from the server bundle (?url= wins if both are present)
+    void loadServerConfig().then(() => {
+      if (!serverCfg) {
+        showBanner("This copy of the viewer has no server files.");
+        return;
+      }
+      const readUrl = serverReadUrl(serverCfg, window.location.href, fileParam);
+      if (readUrl === null) {
+        showBanner(`Bad file name: ${fileParam}`);
+        return;
+      }
+      openedFromLink = true;
+      void showFile(new HttpRangeSource(readUrl), fileParam).then(() => {
+        const ann = params.get("ann");
+        if (ann) return loadAnnotationUrlParam(ann);
+        return loadCompanionFromUrl(readUrl, fileParam);
+      });
+    });
+  }
+}
+
+/** M2: ?url=x.lcms&ann=x.mzid opens the annotations after the .lcms file has opened. */
+async function loadAnnotationUrlParam(ann: string | null): Promise<void> {
+  if (!ann) return;
+  try {
+    const abs = new URL(ann, window.location.href).href;
+    const resp = await fetch(abs);
+    if (!resp.ok) throw new Error(`fetch of ${abs} failed: HTTP ${resp.status}`);
+    await loadAnnotations(ann, new Uint8Array(await resp.arrayBuffer()));
+  } catch (e) {
+    showBanner(`Annotations: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
@@ -1557,6 +2141,7 @@ declare global {
     lcmsGridFreeLayers: () => number;
     lcmsAxesLayout: () => { mzLines: number[]; rtLines: number[]; labels: unknown[]; titles: unknown[] } | null;
     lcmsSaveCopy: () => boolean;
+    lcmsSaveSettings: (partial: Partial<AppSettings>) => void;
   }
 }
 window.lcmsState = state; // e2e/debug hook
@@ -1841,26 +2426,44 @@ window.lcmsGroundCorners = () =>
 window.lcmsGridFreeLayers = () => state.grid?.freeLayers ?? -1;
 // F12 e2e: trigger the File > Save a copy path without the menu UI
 window.lcmsSaveCopy = () => buildUi.saveCopy();
+// M3 e2e: change application settings without opening the menus
+window.lcmsSaveSettings = (partial: Partial<AppSettings>) => saveSettings({ ...settings(), ...partial });
 // F3: CPU surface height the ray-march would report at (mz, rt), for e2e probes
-window.lcmsSurfaceAt = (mz: number, rt: number) => {
+/** N3: surface height query with the transform and pick context built once. */
+function makeSurfaceTop(): ((mz: number, rt: number) => number | null) | null {
   const t = state.file ? makeTransform(viewMeta(), state.ui.sx, state.ui.sz) : null;
   const ctx = t ? pickSurfaceCtx(t.kx * t.sx) : null;
   if (!ctx) return null;
-  return heightAt(ctx, mz, rt)?.y ?? null;
-};
+  return (mz, rt) => heightAt(ctx, mz, rt)?.y ?? null;
+}
+function surfaceTopY(mz: number, rt: number): number | null {
+  return makeSurfaceTop()?.(mz, rt) ?? null;
+}
+window.lcmsSurfaceAt = (mz: number, rt: number) => surfaceTopY(mz, rt);
 // F7: project a data position (mz, rt, world height y) to stage pixels (e2e probes)
-window.lcmsProject = (mz: number, rt: number, y: number): [number, number] | null => {
+/** N3: projection of data positions to stage pixels, with the transform and matrix built once. */
+function makeProjector(): ((mz: number, rt: number, y: number) => [number, number] | null) | null {
   if (!canvas || !state.file) return null;
   const t = makeTransform(viewMeta(), state.ui.sx, state.ui.sz);
-  const x = mzToWorld(mz, state.target.mz, t);
-  const z = rtToWorld(rt, state.target.rt, t);
-  const vp = state.camera.viewProjection(canvas.clientWidth, canvas.clientHeight);
-  const px = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
-  const py = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
-  const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-  if (!(w > 0)) return null;
-  return [((px / w) * 0.5 + 0.5) * canvas.clientWidth, (1 - ((py / w) * 0.5 + 0.5)) * canvas.clientHeight];
-};
+  const cw = canvas.clientWidth;
+  const ch = canvas.clientHeight;
+  const vp = state.camera.viewProjection(cw, ch);
+  const tmz = state.target.mz;
+  const trt = state.target.rt;
+  return (mz, rt, y) => {
+    const x = mzToWorld(mz, tmz, t);
+    const z = rtToWorld(rt, trt, t);
+    const px = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+    const py = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+    if (!(w > 0)) return null;
+    return [((px / w) * 0.5 + 0.5) * cw, (1 - ((py / w) * 0.5 + 0.5)) * ch];
+  };
+}
+function projectData(mz: number, rt: number, y: number): [number, number] | null {
+  return makeProjector()?.(mz, rt, y) ?? null;
+}
+window.lcmsProject = (mz: number, rt: number, y: number) => projectData(mz, rt, y);
 // F3: push a synthetic pick into state + the information panel (e2e hook)
 window.lcmsHoverPick = (mz: number, rt: number, y: number) => {
   const yy = Number.isFinite(y) ? y : window.lcmsSurfaceAt(mz, rt) ?? 0;

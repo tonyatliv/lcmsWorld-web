@@ -5,6 +5,8 @@
  * corrupt stored value falls back to the default for that key only.
  */
 
+import { MAX_SHOWN } from "../annotations/selection.ts";
+
 export interface AppSettings {
   showGridLines: boolean;
   showAxisNumbers: boolean;
@@ -13,6 +15,10 @@ export interface AppSettings {
   wireframe: boolean;
   showSmallValues: boolean;
   background: string;
+  showAnnotations: boolean;
+  annotationLabels: number;
+  mergeIdents: boolean;
+  autoAnnotations: boolean;
 }
 
 export const SETTINGS_KEY = "lcmsworld.settings";
@@ -25,6 +31,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wireframe: true,
   showSmallValues: false,
   background: "#e6e7e9",
+  showAnnotations: true,
+  annotationLabels: 50,
+  mergeIdents: false,
+  autoAnnotations: true,
 };
 
 export const BACKGROUND_PRESETS: { label: string; value: string }[] = [
@@ -54,8 +64,14 @@ function sanitize(raw: unknown): AppSettings {
     "showOrientation",
     "wireframe",
     "showSmallValues",
+    "showAnnotations",
+    "mergeIdents",
+    "autoAnnotations",
   ] as const) {
     if (typeof src[key] === "boolean") out[key] = src[key] as boolean;
+  }
+  if (typeof src.annotationLabels === "number" && Number.isFinite(src.annotationLabels)) {
+    out.annotationLabels = Math.min(MAX_SHOWN, Math.max(0, Math.round(src.annotationLabels)));
   }
   if (typeof src.background === "string" && /^#[0-9a-fA-F]{6}$/.test(src.background)) {
     out.background = src.background.toLowerCase();

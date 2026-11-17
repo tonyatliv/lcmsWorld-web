@@ -529,6 +529,14 @@ $THREADS   = 0;                      // 0 = all cores
 | `status` | GET | `job` | the job object |
 | `delete` | POST | `file` | deletes a `.lcms` from `$DATA_DIR` |
 
+**Annotation files (from PLAN_ANNOTATIONS2 N6).** An annotation file with the same root name
+as a `.lcms` (`run1.mzid`, `run1.mzid.gz`, `run1.mzTab`, `run1.mztab`, `run1.csv`, `run1.tsv`,
+`run1.csv.gz`, also `run1.mzML.<ext>` for `run1.mzML.lcms`) may sit next to it in `$DATA_DIR`.
+`read` serves it like any other file whose name passes the name rule (a plain GET without
+`Range` returns the whole file). A missing file answers 404 with the JSON error; the viewer
+treats that as "no such file". `list` still lists only `*.lcms`. `delete` of a `.lcms` also
+deletes its annotation files (same root names, those extensions).
+
 `read` — required behaviour:
 - No `Range` header: status 200, whole file, `Accept-Ranges: bytes`, `Content-Length`.
 - `Range: bytes=A-B` (also `A-` and `-N`): status 206, `Content-Range: bytes A-B/SIZE`,
@@ -621,6 +629,13 @@ Commit `K5: PHP server stub (range reads, upload, convert jobs)`.
    the network log contains only `Range` requests for it, none without a `Range` header and
    none larger than 4 MB; the File menu shows "Open from server…"; without `server.json`
    the item is absent.
+
+6. Annotation files (PLAN_ANNOTATIONS2 N6). After a `?file=` open, and after opening from
+   "Open from server…", call `loadCompanionFromUrl(readUrl, <label>)` exactly as the `?url=`
+   path does, unless `&ann=` is given. `companionUrls` already handles both read URL forms
+   (`data/run1.lcms` and `api.php?action=read&file=run1.lcms`). Add a case to the k6 e2e
+   test: route `small.csv` next to the served `small.lcms` and check that labels appear,
+   once with `useApiRead` false and once true.
 
 Commit `K6: viewer server links, server file list, convert page`.
 

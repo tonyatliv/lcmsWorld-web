@@ -6,5 +6,6 @@ pub mod consts;
 pub mod format;
 pub mod mzml;
 pub mod reader;
+pub mod scanstream;
 pub mod synth;
 pub mod verify;

@@ -190,21 +190,30 @@ export function layoutAxes(input: AxesInput): AxesLayout {
   /**
    * Smallest 1/2/5*10^k step whose lines are >= 30 px apart at the camera
    * target (C++ rule). Hard cap: never below span/99 (max 100 lines per axis).
+   * fixes.md F1: and never sparser than one line per sixteenth of the whole
+   * file's extent - at least 16 grid lines across the file in each direction,
+   * whatever the current view window.
    */
+  const MIN_FILE_LINES = 16;
   const pickStep = (lo: number, hi: number, axis: "mz" | "rt"): number | null => {
     const prev = lastStep[axis];
     if (prev !== undefined && performance.now() - (prev.time ?? 0) < 250) return prev.step;
     const minStep = (hi - lo) / 99;
     const inMin = axis === "rt";
+    const fileSpan = inMin ? (meta.rt_max - meta.rt_min) / 60 : meta.mz_max - meta.mz_min;
+    const maxStep = fileSpan > 0 ? fileSpan / MIN_FILE_LINES : Infinity;
     let chosen: number | null = null;
+    let widestWithinCap: number | null = null;
     for (const step of stepCandidates()) {
-      if (step > (hi - lo) * 4) break;
+      if (step > (hi - lo) * 4 || step > maxStep) break;
+      if (step >= minStep) widestWithinCap = step;
       const gap = stepGapAtTarget(axis, inMin ? step * 60 : step);
       if (gap >= MIN_STEP_PX && step >= minStep) {
         chosen = step;
         break;
       }
     }
+    if (chosen === null) chosen = widestWithinCap;
     lastStep[axis] = { step: chosen, time: performance.now() };
     return chosen;
   };
@@ -372,7 +381,13 @@ export function layoutAxes(input: AxesInput): AxesLayout {
       nx = -nx;
       ny = -ny;
     }
-    const px = mx + 26 * nx;
+    // fixes.md F2: numbers running down the LEFT edge overlap a title pushed
+    // only along the normal (the rotated text grows back over them); the right
+    // edge is fine. Shift a left-facing title 15 px further left. The chain
+    // can sit on the screen's left edge or on a data edge that projects to the
+    // left, so decide from the outward normal, not the chain key.
+    let px = mx + 26 * nx;
+    if (nx < -0.5) px -= 15;
     const py = my + 26 * ny;
     let deg = (Math.atan2(uy, ux) * 180) / Math.PI;
     if (deg > 90) deg -= 180;

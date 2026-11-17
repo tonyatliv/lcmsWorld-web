@@ -13,3 +13,11 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+
+[features]
+# K3: multi-threaded strip slices (native only; wasm never enables this)
+parallel = ["dep:rayon"]
+
+[dependencies.rayon]
+version = "1.10"
+optional = true

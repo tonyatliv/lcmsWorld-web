@@ -8,6 +8,7 @@ declare global {
 }
 
 import type { CheckpointInfo } from "../workers/buildWorker.ts";
+import { allCompanions } from "../annotations/companion.ts";
 
 export interface BuildHost {
   openStored(name: string): Promise<void>;
@@ -181,6 +182,10 @@ export function attachBuildUi(host: BuildHost): BuildUi {
     try {
       const dir = await navigator.storage.getDirectory();
       await dir.removeEntry(name);
+      // N6: annotation companions go with the file
+      const names: string[] = [];
+      for await (const [n] of dir.entries()) names.push(n);
+      for (const c of allCompanions(name, names)) await dir.removeEntry(c);
     } catch {
       /* already gone */
     }

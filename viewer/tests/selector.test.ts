@@ -318,3 +318,71 @@ describe("Selector (PLAN_FIX2 E1, PLAN_FIX4 H2)", () => {
     expect(shown, "no distance where hysteresis made a difference: test is not exercising it").toBe(true);
   });
 });
+
+describe("unknown tiles (PLAN_SERVER K2b A4)", () => {
+  it("a tile of unknown kind/encoding is never drawn or requested, nor are its children", () => {
+    // BFS order, roots first: [0 root grid kind 9 (unknown), 1 root grid,
+    // 2 child of 0 (grid), 3 child of 1 (exact)]
+    const t = {
+      tileCount: 4,
+      rootCount: 2,
+      offset: Float64Array.from([0, 100, 200, 300]),
+      length: Uint32Array.from([10, 10, 10, 10]),
+      rawLength: Uint32Array.from([10, 10, 10, 10]),
+      kind: Uint8Array.from([9, 0, 0, 1]),
+      encoding: Uint8Array.from([1, 1, 1, 1]),
+      level: new Uint16Array(4),
+      firstChild: Uint32Array.from([2, 3, 0, 0]),
+      childCount: Uint16Array.from([1, 1, 0, 0]),
+      gridW: Uint16Array.from([128, 128, 128, 0]),
+      gridH: Uint16Array.from([64, 64, 64, 0]),
+      mzMin: Float64Array.from([MZ0, MZ0, MZ0, MZ0]),
+      mzMax: Float64Array.from([MZ1, MZ1, MZ1, MZ1]),
+      rtMin: Float64Array.from([RT0, RT0, RT0, RT0]),
+      rtMax: Float64Array.from([RT1, RT1, RT1, RT1]),
+      maxIntensity: new Float32Array(4).fill(1),
+      nPoints: Uint32Array.from([1280000, 1280000, 11000, 11000]),
+    } as unknown as TileIndex;
+    for (const d of [3, 1, 0.2]) {
+      const s = select({
+        tidx: t,
+        transform,
+        target,
+        vp: vpAt(d),
+        viewW: W,
+        viewH: H,
+        detail: 5,
+        maxHeight: 0.35,
+        isResident: () => true,
+        prevRefined: new Set(),
+        budgets: DEFAULT,
+      });
+      const seen = new Set<number>([...s.used, ...s.want.map((w) => w.idx), ...s.draw.map((x) => x.idx)]);
+      expect(seen.has(0)).toBe(false); // unknown root
+      expect(seen.has(2)).toBe(false); // child of the unknown root
+      expect(seen.has(1)).toBe(true); // known root
+      expect(seen.has(3)).toBe(true); // its child
+    }
+    // an unknown encoding is treated the same way
+    const t2 = { ...t, kind: Uint8Array.from([0, 0, 0, 1]), encoding: Uint8Array.from([7, 1, 1, 1]) };
+    // now tile 0 has a known kind but an unknown encoding (7); its child is 2
+    const s2 = select({
+      tidx: t2 as unknown as TileIndex,
+      transform,
+      target,
+      vp: vpAt(1),
+      viewW: W,
+      viewH: H,
+      detail: 5,
+      maxHeight: 0.35,
+      isResident: () => true,
+      prevRefined: new Set(),
+      budgets: DEFAULT,
+    });
+    const seen2 = new Set<number>([...s2.used, ...s2.want.map((w) => w.idx), ...s2.draw.map((x) => x.idx)]);
+    expect(seen2.has(0)).toBe(false); // root with unknown encoding
+    expect(seen2.has(2)).toBe(false); // its child
+    expect(seen2.has(1)).toBe(true);
+    expect(seen2.has(3)).toBe(true);
+  });
+});

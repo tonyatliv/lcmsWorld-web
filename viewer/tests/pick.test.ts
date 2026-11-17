@@ -59,7 +59,7 @@ function fakeGridCtx(peakCol: number): { ctx: SurfaceCtx; cache: TileCache; tidx
   });
   const scans: ScanTable = {
     scanCount: 0, rt: new Float64Array(0), rtEnd: new Float64Array(0),
-    spectrumIndex: new Uint32Array(0), nPoints: new Uint32Array(0), tic: new Float32Array(0),
+    spectrumIndex: new Uint32Array(0), nPoints: new Uint32Array(0), tic: new Float32Array(0), flags: new Uint32Array(0),
   };
   const ctx: SurfaceCtx = {
     tidx, scans, meta, cache,
@@ -144,7 +144,7 @@ function fakeExactCtx(mz: number[], inten: number[]): SurfaceCtx {
   });
   const scans: ScanTable = {
     scanCount: 1, rt: Float64Array.from([300]), rtEnd: Float64Array.from([304]),
-    spectrumIndex: Uint32Array.from([0]), nPoints: Uint32Array.from([mz.length]), tic: new Float32Array(1),
+    spectrumIndex: Uint32Array.from([0]), nPoints: Uint32Array.from([mz.length]), tic: new Float32Array(1), flags: new Uint32Array(1),
   };
   return {
     tidx, scans, meta, cache,
@@ -214,7 +214,7 @@ describe("nearest on a hand-built exact tile (D2)", () => {
     });
     const scans: ScanTable = {
       scanCount: 1, rt: Float64Array.from([300]), rtEnd: Float64Array.from([304]),
-      spectrumIndex: Uint32Array.from([7]), nPoints: Uint32Array.from([3]), tic: new Float32Array(1),
+      spectrumIndex: Uint32Array.from([7]), nPoints: Uint32Array.from([3]), tic: new Float32Array(1), flags: new Uint32Array(1),
     };
     const cam = new OrbitCamera();
     cam.elevation = 1.0;
@@ -266,7 +266,7 @@ describe("nearest on a hand-built exact tile (D2)", () => {
     });
     const scans: ScanTable = {
       scanCount: 1, rt: Float64Array.from([300]), rtEnd: Float64Array.from([304]),
-      spectrumIndex: Uint32Array.from([7]), nPoints: Uint32Array.from([3]), tic: new Float32Array(1),
+      spectrumIndex: Uint32Array.from([7]), nPoints: Uint32Array.from([3]), tic: new Float32Array(1), flags: new Uint32Array(1),
     };
     const cam = new OrbitCamera();
     cam.elevation = 1.0;
@@ -351,7 +351,7 @@ describe("row_rt is tile-relative (B5)", () => {
     });
     const scans: ScanTable = {
       scanCount: 0, rt: new Float64Array(0), rtEnd: new Float64Array(0),
-      spectrumIndex: new Uint32Array(0), nPoints: new Uint32Array(0), tic: new Float32Array(0),
+      spectrumIndex: new Uint32Array(0), nPoints: new Uint32Array(0), tic: new Float32Array(0), flags: new Uint32Array(0),
     };
     const ctx: SurfaceCtx = {
       tidx, scans, meta: metaOff, cache,
