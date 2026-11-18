@@ -17,6 +17,30 @@ pub struct SynthScan {
     pub mode: SpectrumMode,
     pub mz: Vec<f64>,
     pub intensity: Vec<f32>,
+    /// Native spectrum ID written as the mzML `id` attribute
+    /// (`controllerType=0 controllerNumber=1 scan=N`).
+    pub native_id: Option<String>,
+    /// Polarity cvParam: true = MS:1000130 positive, false = MS:1000129 negative.
+    pub polarity: Option<bool>,
+    /// MS2 precursor metadata (written as precursorList / isolationWindow / selectedIonList).
+    pub ms2: Option<SynthMs2>,
+    /// Writes an `MS:1002476` (ion mobility drift time) cvParam (PLAN_MS2_CONVERT 1.9).
+    pub ion_mobility: bool,
+}
+
+/// MS2 precursor metadata for the synthetic writer (PLAN_MS2_CONVERT C1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SynthMs2 {
+    pub iso_target: f64,
+    pub iso_lo_offset: f64,
+    pub iso_hi_offset: f64,
+    /// Selected ion m/z (MS:1000744); None = no selected ion (DIA target + offsets only).
+    pub selected_mz: Option<f64>,
+    pub charge: Option<u8>,
+    /// Native ID of the precursor MS1 spectrum (written as `<spectrumRef spectrumID=..>`).
+    pub spectrum_ref: Option<String>,
+    pub collision_energy: Option<f64>,
+    pub precursor_intensity: Option<f64>,
 }
 
 /// A gaussian feature in both m/z and RT (the ground truth of the data set).
@@ -48,8 +72,25 @@ pub struct SynthParams {
     /// Scan spacing in seconds and relative jitter (±30 % when set).
     pub scan_spacing_seconds: f64,
     pub jitter: bool,
-    /// When Some(n), insert one MS2 spectrum after every n-th MS1 spectrum.
+    /// When Some(n), insert one bare MS2 spectrum after every n-th MS1 spectrum.
     pub ms2_every: Option<usize>,
+    /// Full MS2 metadata layout (PLAN_MS2_CONVERT C1); Ms2Kind::None keeps MS1 only.
+    pub ms2_kind: Ms2Kind,
+    /// MS1 scans alternate polarity, positive first (small_mixed).
+    pub polarity_alternate: bool,
+    /// Every spectrum carries an `MS:1002476` cvParam (small_im).
+    pub ion_mobility: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ms2Kind {
+    None,
+    /// 5 MS2 spectra after every MS1 scan: selected ion, ±1.0 isolation, charge 2,
+    /// spectrumRef, collision energy 30.
+    Dda,
+    /// 20 MS2 spectra after every MS1 scan: fixed windows 400–420 … 780–800,
+    /// target + offsets only (no selected ion).
+    Dia,
 }
 
 struct Rng(u64);
@@ -72,8 +113,9 @@ impl Rng {
 
 pub fn generate(params: &SynthParams) -> Vec<SynthScan> {
     let mut rng = Rng(params.seed | 1); // xorshift must never be 0
-    let mut scans = Vec::new();
+    let mut scans: Vec<SynthScan> = Vec::new();
     let mut rt = 0.0f64;
+    let mut native_n: u64 = 0;
     for i in 0..params.n_scans {
         if i > 0 {
             let mut step = params.scan_spacing_seconds;
@@ -84,17 +126,127 @@ pub fn generate(params: &SynthParams) -> Vec<SynthScan> {
             }
             rt += step;
         }
-        scans.push(match params.mode {
+        let mut ms1 = match params.mode {
             Mode::Profile => profile_scan(params, &mut rng, rt),
             Mode::Centroid => centroid_scan(params, &mut rng, rt),
-        });
+        };
+        native_n += 1;
+        ms1.native_id = Some(native_id(native_n));
+        if params.polarity_alternate {
+            ms1.polarity = Some(i % 2 == 0); // positive first
+        }
+        ms1.ion_mobility = params.ion_mobility;
+        scans.push(ms1);
         if let Some(every) = params.ms2_every {
             if every > 0 && (i + 1) % every == 0 {
-                scans.push(ms2_scan(params, &mut rng, rt));
+                native_n += 1;
+                let mut m = ms2_scan(params, &mut rng, rt);
+                m.native_id = Some(native_id(native_n));
+                scans.push(m);
+            }
+        }
+        let n_ms2 = match params.ms2_kind {
+            Ms2Kind::None => 0,
+            Ms2Kind::Dda => 5,
+            Ms2Kind::Dia => 20,
+        };
+        if n_ms2 > 0 {
+            let ms1_id = scans[scans.len() - 1].native_id.clone();
+            let strong = strongest_peak(&scans[scans.len() - 1]);
+            for j in 0..n_ms2 {
+                native_n += 1;
+                let (lo, hi) = params.mz_range;
+                let mut s = match params.ms2_kind {
+                    Ms2Kind::None => unreachable!(),
+                    Ms2Kind::Dda => {
+                        let off = dda_window_offset(i, j) as f64 / 1e4;
+                        let precursor = round_mz(strong.0 + off);
+                        let n = 30 + (rng.next_f64() * 170.0) as usize;
+                        let mut s = ms2_peaks(&mut rng, rt, n, lo, hi);
+                        s.ms2 = Some(SynthMs2 {
+                            iso_target: precursor,
+                            iso_lo_offset: 1.0,
+                            iso_hi_offset: 1.0,
+                            selected_mz: Some(precursor),
+                            charge: Some(2),
+                            spectrum_ref: ms1_id.clone(),
+                            collision_energy: Some(30.0),
+                            precursor_intensity: Some(strong.1 as f64),
+                        });
+                        s
+                    }
+                    Ms2Kind::Dia => {
+                        let wlo = 400.0 + 20.0 * j as f64;
+                        let whi = wlo + 20.0;
+                        let n = 100 + (rng.next_f64() * 300.0) as usize;
+                        let mut s = ms2_peaks(&mut rng, rt, n, wlo, whi);
+                        s.ms2 = Some(SynthMs2 {
+                            iso_target: wlo + 10.0,
+                            iso_lo_offset: 10.0,
+                            iso_hi_offset: 10.0,
+                            selected_mz: None,
+                            charge: None,
+                            spectrum_ref: ms1_id.clone(),
+                            collision_energy: None,
+                            precursor_intensity: None,
+                        });
+                        s
+                    }
+                };
+                s.native_id = Some(native_id(native_n));
+                scans.push(s);
             }
         }
     }
     scans
+}
+
+/// Thermo-style native spectrum ID; N counts all spectra from 1.
+fn native_id(n: u64) -> String {
+    format!("controllerType=0 controllerNumber=1 scan={n}")
+}
+
+/// Deterministic 0..2 m/z offset so every DDA isolation window differs: the
+/// DDA/DIA decision in PLAN_MS2_CONVERT 1.6 rounds windows to 0.01 m/z and
+/// needs >100 distinct pairs among the first 500 spectra.
+fn dda_window_offset(i: usize, j: usize) -> u64 {
+    let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    (h >> 32) % 20001
+}
+
+/// The strongest peak (m/z, intensity) of a synthetic MS1 scan.
+fn strongest_peak(s: &SynthScan) -> (f64, f32) {
+    let mut best = (0.0, f32::MIN);
+    for (&m, &i) in s.mz.iter().zip(s.intensity.iter()) {
+        if i > best.1 {
+            best = (m, i);
+        }
+    }
+    best
+}
+
+/// One MS2 spectrum (n peaks uniform in [lo, hi]), centroid, no metadata yet.
+fn ms2_peaks(rng: &mut Rng, rt: f64, n: usize, lo: f64, hi: f64) -> SynthScan {
+    let mut points: Vec<(f64, f32)> = Vec::new();
+    for _ in 0..n {
+        let x = lo + rng.next_f64() * (hi - lo);
+        points.push((round_mz(x), (10.0 + rng.next_f64() * 1000.0) as f32));
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    points.dedup_by(|a, b| a.0 == b.0);
+    let (mz, intensity) = unzip(points);
+    SynthScan {
+        ms_level: 2,
+        rt_seconds: rt,
+        mode: SpectrumMode::Centroid,
+        mz,
+        intensity,
+        native_id: None,
+        polarity: None,
+        ms2: None,
+        ion_mobility: false,
+    }
 }
 
 fn feature_intensity(params: &SynthParams, mz: f64, rt: f64) -> f64 {
@@ -131,6 +283,10 @@ fn profile_scan(params: &SynthParams, rng: &mut Rng, rt: f64) -> SynthScan {
         mode: SpectrumMode::Profile,
         mz,
         intensity,
+        native_id: None,
+        polarity: None,
+        ms2: None,
+        ion_mobility: false,
     }
 }
 
@@ -160,6 +316,10 @@ fn centroid_scan(params: &SynthParams, rng: &mut Rng, rt: f64) -> SynthScan {
         mode: SpectrumMode::Centroid,
         mz,
         intensity,
+        native_id: None,
+        polarity: None,
+        ms2: None,
+        ion_mobility: false,
     }
 }
 
@@ -180,11 +340,22 @@ fn ms2_scan(params: &SynthParams, rng: &mut Rng, rt: f64) -> SynthScan {
         mode: SpectrumMode::Centroid,
         mz,
         intensity,
+        native_id: None,
+        polarity: None,
+        ms2: None,
+        ion_mobility: false,
     }
 }
 
 fn round_mz(x: f64) -> f64 {
     (x * 10000.0).round() / 10000.0
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn unzip(points: Vec<(f64, f32)>) -> (Vec<f64>, Vec<f32>) {
@@ -251,14 +422,79 @@ pub fn write_mzml<W: Write>(scans: &[SynthScan], mut w: W, options: &WriteOption
         "MS:1000576"
     };
     for (i, s) in scans.iter().enumerate() {
+        let id = s.native_id.clone().unwrap_or_else(|| format!("S{i}"));
+        let polarity = match s.polarity {
+            Some(true) => "<cvParam accession=\"MS:1000130\" name=\"positive scan\"/>\n",
+            Some(false) => "<cvParam accession=\"MS:1000129\" name=\"negative scan\"/>\n",
+            None => "",
+        };
+        let search = match &s.ms2 {
+            Some(m) => match &m.spectrum_ref {
+                Some(r) => format!(
+                    "<searchList count=\"1\"><spectrumRef spectrumID=\"{}\"/></searchList>",
+                    xml_escape(r)
+                ),
+                None => String::new(),
+            },
+            None => String::new(),
+        };
+        let drift = if s.ion_mobility {
+            format!(
+                "<cvParam accession=\"MS:1002476\" name=\"ion mobility drift time\" \
+                 value=\"{}\" unitAccession=\"MS:1000015\"/>",
+                s.rt_seconds % 1.0
+            )
+        } else {
+            String::new()
+        };
+        let precursor = match &s.ms2 {
+            Some(m) => {
+                let act = match m.collision_energy {
+                    Some(ce) => format!(
+                        "<activation><cvParam accession=\"MS:1000045\" name=\"collision energy\" \
+                         value=\"{ce}\"/></activation>"
+                    ),
+                    None => String::new(),
+                };
+                let iso = format!(
+                    "<isolationWindow>\
+                     <cvParam accession=\"MS:1000827\" name=\"isolation window target m/z\" value=\"{}\"/>\
+                     <cvParam accession=\"MS:1000828\" name=\"isolation window lower offset\" value=\"{}\"/>\
+                     <cvParam accession=\"MS:1000829\" name=\"isolation window upper offset\" value=\"{}\"/>\
+                     </isolationWindow>",
+                    m.iso_target, m.iso_lo_offset, m.iso_hi_offset
+                );
+                let sel = match m.selected_mz {
+                    Some(mz) => {
+                        let charge = match m.charge {
+                            Some(c) => format!(
+                                "<cvParam accession=\"MS:1000041\" name=\"charge state\" value=\"{c}\"/>"
+                            ),
+                            None => String::new(),
+                        };
+                        format!(
+                            "<selectedIonList count=\"1\"><selectedIon>\
+                             <cvParam accession=\"MS:1000744\" name=\"selected ion m/z\" value=\"{mz}\"/>\
+                             {charge}</selectedIon></selectedIonList>"
+                        )
+                    }
+                    None => String::new(),
+                };
+                format!("<precursorList count=\"1\"><precursor>{act}{iso}{sel}</precursor></precursorList>\n")
+            }
+            None => String::new(),
+        };
         w.write_all(
             format!(
-                "<spectrum index=\"{i}\" id=\"S{i}\">\n\
+                "<spectrum index=\"{i}\" id=\"{id}\">\n\
                  <cvParam accession=\"MS:1000511\" name=\"ms level\" value=\"{}\"/>\n\
                  <cvParam accession=\"{}\"/>\n\
+                 {polarity}\
                  <scanList count=\"1\"><scan>\
                  <cvParam accession=\"MS:1000016\" name=\"scan start time\" value=\"{}\" unitAccession=\"{rt_unit_acc}\"/>\
+                 {drift}{search}\
                  </scan></scanList>\n\
+                 {precursor}\
                  <binaryDataArrayList count=\"2\">\n",
                 s.ms_level,
                 mode_acc(s.mode),
@@ -395,6 +631,9 @@ pub mod presets {
             scan_spacing_seconds: 60.0,
             jitter: false,
             ms2_every: None,
+            ms2_kind: Ms2Kind::None,
+            polarity_alternate: false,
+            ion_mobility: false,
         }
     }
 
@@ -410,10 +649,49 @@ pub mod presets {
             scan_spacing_seconds: 4.0,
             jitter: true,
             ms2_every: Some(25),
+            ms2_kind: Ms2Kind::None,
+            polarity_alternate: false,
+            ion_mobility: false,
         };
         SynthParams {
             features: features(100.0, 500.0, 300.0 * 4.0),
             ..p
+        }
+    }
+
+    /// `small` MS1 layout + 5 full-metadata DDA MS2 spectra after every MS1 scan.
+    pub fn small_dda() -> SynthParams {
+        SynthParams {
+            ms2_every: None,
+            ms2_kind: Ms2Kind::Dda,
+            ..small()
+        }
+    }
+
+    /// `small` MS1 layout + 20 fixed-window DIA MS2 spectra after every MS1 scan.
+    pub fn small_dia() -> SynthParams {
+        SynthParams {
+            ms2_every: None,
+            ms2_kind: Ms2Kind::Dia,
+            ..small()
+        }
+    }
+
+    /// `small` MS1 layout, alternating +/- polarity, no MS2.
+    pub fn small_mixed() -> SynthParams {
+        SynthParams {
+            ms2_every: None,
+            polarity_alternate: true,
+            ..small()
+        }
+    }
+
+    /// Two spectra, each with an ion-mobility cvParam (PLAN_MS2_CONVERT 1.9 refusal).
+    pub fn small_im() -> SynthParams {
+        SynthParams {
+            n_scans: 2,
+            ion_mobility: true,
+            ..tiny()
         }
     }
 
@@ -436,6 +714,9 @@ pub mod presets {
             scan_spacing_seconds: 2.0,
             jitter: true,
             ms2_every: None,
+            ms2_kind: Ms2Kind::None,
+            polarity_alternate: false,
+            ion_mobility: false,
         }
     }
 }
@@ -595,6 +876,122 @@ mod tests {
             baseline < 1.0e5,
             "baseline too high at end of run: {baseline}"
         );
+    }
+
+    #[test]
+    fn dda_ms2_metadata() {
+        let mut p = presets::small_dda();
+        p.n_scans = 4;
+        let g = generate(&p);
+        assert_eq!(g.len(), 4 + 4 * 5);
+        let mut n = 0;
+        for (i, s) in g.iter().enumerate() {
+            n += 1;
+            assert_eq!(
+                s.native_id.as_deref(),
+                Some(&format!("controllerType=0 controllerNumber=1 scan={n}")[..])
+            );
+            if s.ms_level == 1 {
+                let strong = strongest_peak(s);
+                for j in 0..5 {
+                    let m = &g[i + 1 + j];
+                    assert_eq!(m.ms_level, 2);
+                    let m2 = m.ms2.as_ref().unwrap();
+                    let (lo, hi) = p.mz_range;
+                    assert!(m.mz.len() >= 30 && m.mz.len() <= 200);
+                    assert!(m.mz.windows(2).all(|w| w[0] < w[1]));
+                    assert!((m.mz[0] >= lo - 1e-9) && (*m.mz.last().unwrap() <= hi + 1e-9));
+                    let prec = m2.selected_mz.unwrap();
+                    assert!(
+                        (prec - strong.0).abs() < 2.0,
+                        "precursor {prec} far from {strong:?}"
+                    );
+                    assert_eq!(m2.iso_target, prec);
+                    assert_eq!(m2.iso_lo_offset, 1.0);
+                    assert_eq!(m2.iso_hi_offset, 1.0);
+                    assert_eq!(m2.charge, Some(2));
+                    assert_eq!(m2.collision_energy, Some(30.0));
+                    assert_eq!(m2.spectrum_ref.as_deref(), s.native_id.as_deref());
+                }
+            }
+        }
+        // DDA detection (PLAN_MS2_CONVERT 1.6): windows are distinct in the first 500
+        let full = generate(&presets::small_dda());
+        let pairs: std::collections::HashSet<(i64, i64)> = full
+            .iter()
+            .filter(|s| s.ms_level == 2)
+            .map(|s| {
+                let m = s.ms2.as_ref().unwrap();
+                (
+                    ((m.iso_target - m.iso_lo_offset) * 100.0).round() as i64,
+                    ((m.iso_target + m.iso_hi_offset) * 100.0).round() as i64,
+                )
+            })
+            .collect();
+        assert!(pairs.len() > 100, "only {} distinct windows", pairs.len());
+    }
+
+    #[test]
+    fn dia_ms2_windows() {
+        let mut p = presets::small_dia();
+        p.n_scans = 3;
+        let g = generate(&p);
+        assert_eq!(g.len(), 3 + 3 * 20);
+        let mut j = 0usize;
+        for s in g.iter().filter(|s| s.ms_level == 2) {
+            let m2 = s.ms2.as_ref().unwrap();
+            let wlo = 400.0 + 20.0 * j as f64;
+            assert_eq!(m2.iso_target, wlo + 10.0);
+            assert_eq!(m2.iso_lo_offset, 10.0);
+            assert_eq!(m2.iso_hi_offset, 10.0);
+            assert_eq!(m2.selected_mz, None);
+            assert_eq!(m2.charge, None);
+            assert!(s.mz.len() >= 100 && s.mz.len() <= 400);
+            assert!(s.mz.windows(2).all(|w| w[0] < w[1]));
+            assert!(s.mz[0] >= wlo - 1e-9 && *s.mz.last().unwrap() <= wlo + 20.0 + 1e-9);
+            j = (j + 1) % 20;
+        }
+    }
+
+    #[test]
+    fn mixed_polarity_alternates_positive_first() {
+        let mut p = presets::small_mixed();
+        p.n_scans = 6;
+        let g = generate(&p);
+        assert!(g.iter().all(|s| s.ms_level == 1));
+        for (i, s) in g.iter().enumerate() {
+            assert_eq!(s.polarity, Some(i % 2 == 0));
+        }
+    }
+
+    #[test]
+    fn im_preset_has_two_spectra_with_drift_time() {
+        let g = generate(&presets::small_im());
+        assert_eq!(g.len(), 2);
+        assert!(g.iter().all(|s| s.ion_mobility));
+    }
+
+    #[test]
+    fn writer_emits_ms2_polarity_and_drift_time_xml() {
+        let opts = WriteOptions::default();
+        let dda = collect_mzml(&generate(&presets::small_dda()), &opts);
+        let dda = String::from_utf8(dda).unwrap();
+        assert!(dda.contains("<cvParam accession=\"MS:1000827\""));
+        assert!(dda.contains("<cvParam accession=\"MS:1000744\""));
+        assert!(dda.contains("<cvParam accession=\"MS:1000045\""));
+        assert!(
+            dda.contains("<spectrumRef spectrumID=\"controllerType=0 controllerNumber=1 scan=1\"")
+        );
+        assert!(dda.contains("id=\"controllerType=0 controllerNumber=1 scan=2\""));
+        let dia = String::from_utf8(collect_mzml(&generate(&presets::small_dia()), &opts)).unwrap();
+        assert!(dia.contains("<cvParam accession=\"MS:1000827\""));
+        assert!(!dia.contains("MS:1000744")); // no selected ion
+        let mixed =
+            String::from_utf8(collect_mzml(&generate(&presets::small_mixed()), &opts)).unwrap();
+        assert!(mixed.contains("<cvParam accession=\"MS:1000130\""));
+        assert!(mixed.contains("<cvParam accession=\"MS:1000129\""));
+        let im = String::from_utf8(collect_mzml(&generate(&presets::small_im()), &opts)).unwrap();
+        assert!(im.contains("<cvParam accession=\"MS:1002476\""));
     }
 
     #[test]

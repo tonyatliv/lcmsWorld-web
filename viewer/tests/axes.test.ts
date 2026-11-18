@@ -159,4 +159,32 @@ describe("layoutAxes", () => {
     expect(t.x).toBeCloseTo(mx + 26 * nx - 15, 3);
     expect(t.y).toBeCloseTo(my + 26 * ny, 3);
   });
+
+  it("(g) zoomed in, looking roughly along time: m/z numbers stay at the bottom, never on a side", () => {
+    let checked = 0;
+    for (const dist of [0.05, 0.08, 0.12, 0.2, 0.35]) {
+      for (const elev of [0.25, 0.4, 0.6, 0.9]) {
+        for (const az of [-0.5, -0.25, 0, 0.25, 0.5]) {
+          for (const target of [{ mz: 300, rt: 600 }, { mz: 120, rt: 100 }, { mz: 480, rt: 1100 }]) {
+            resetAxesState();
+            const cam = new OrbitCamera();
+            cam.setDistance(dist);
+            cam.setElevation(elev);
+            cam.setAzimuth(az);
+            const lay = layoutAxes(input(cam, target));
+            const mz = lay.labels.filter((l) => l.axis === "mz");
+            const rt = lay.labels.filter((l) => l.axis === "rt");
+            for (const l of mz) expect(["left", "right", "top"]).not.toContain(l.edge);
+            for (const l of rt) expect(["bottom", "top"]).not.toContain(l.edge);
+            if (mz.length > 0) {
+              const meanY = mz.reduce((a, l) => a + l.y, 0) / mz.length;
+              expect(meanY).toBeGreaterThan(H / 2);
+            }
+            checked++;
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(100);
+  });
 });

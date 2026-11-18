@@ -13,6 +13,10 @@ export interface InputHooks {
   pickData?(px: number, py: number): { mz: number; rt: number } | null;
   /** F6 (D3): stretch sliders by keyboard/wheel, slider units per event */
   adjustStretch?(axis: "sx" | "sy" | "sz", delta: number): void;
+  /** MS2 view 1.8: a click (< 4 px, < 400 ms, not the first half of a double click) */
+  onClick?(px: number, py: number, shift: boolean): void;
+  /** MS2 view 1.8: Shift+left-drag rectangle on the ground (canvas CSS pixels) */
+  onBoxSelect?(x0: number, y0: number, x1: number, y1: number): void;
 }
 
 const ROTATE_SPEED = 0.006; // radians per pixel (C++ Globals::mouseSpeed equivalent)
@@ -99,10 +103,65 @@ export function attachCameraInput(
   // (while dragging) keeps the cursor inside the window.
   let grabBelow = true;
 
+  // Touch: one finger drags (rotate, or move when swapped), two fingers pinch to zoom.
+  // The mode button (bottom right of the view) swaps what the left button / one finger does.
+  let swapped = false;
+  const touches = new Map<number, { x: number; y: number }>();
+  let pinchDist = 0;
+  canvas.style.touchAction = "none";
+  const modeBtn = document.createElement("button");
+  modeBtn.id = "drag-mode";
+  modeBtn.type = "button";
+  modeBtn.title = "Swap what dragging does: rotate or move";
+  const modeLabel = (): void => {
+    modeBtn.textContent = swapped ? "Drag: move" : "Drag: rotate";
+  };
+  modeLabel();
+  modeBtn.addEventListener("click", () => {
+    swapped = !swapped;
+    modeLabel();
+  });
+  canvas.parentElement?.append(modeBtn);
+  const pinchSpan = (): number => {
+    const p = [...touches.values()];
+    return p.length < 2 ? 0 : Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+  };
+  const oneFinger = (): "rotate" | "pan" => (swapped ? "pan" : "rotate");
+
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  // MS2 view 1.8: click (with the double-click window respected) and Shift+drag
+  // box selection. A click is down+up with < 4 px movement and < 400 ms,
+  // delivered after 250 ms so a double click (retarget above) does not also pick.
+  let downPt: { x: number; y: number; t: number; shift: boolean } | null = null;
+  let clickTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressClick = false; // second press of a double click: never pick
+  let boxMode = false;
+  let boxEl: HTMLElement | null = null;
+  const boxStart = { x: 0, y: 0 };
+  const clearBox = (): void => {
+    if (boxEl) {
+      boxEl.remove();
+      boxEl = null;
+    }
+  };
 
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
+    if (e.pointerType === "touch") {
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size >= 2) {
+        dragging = null;
+        pinchDist = pinchSpan();
+        return;
+      }
+      const r = canvas.getBoundingClientRect();
+      grabBelow = e.clientY - r.top > canvas.clientHeight / 2;
+      dragging = oneFinger();
+      lastX = e.clientX;
+      lastY = e.clientY;
+      return;
+    }
     const rect = canvas.getBoundingClientRect();
     grabBelow = e.clientY - rect.top > canvas.clientHeight / 2;
     // Pointer lock keeps the cursor inside the window while dragging (the C++
@@ -116,12 +175,66 @@ export function attachCameraInput(
         /* refused; capture alone still works */
       }
     }
-    dragging = e.button === 2 ? "pan" : e.button === 0 ? "rotate" : null;
+    if (e.button === 0 && e.shiftKey && (h.onBoxSelect || h.onClick)) {
+      // Shift+left-drag: box selection instead of rotating. A press-release
+      // under 4 px is a Shift+click (toggle add), not a box.
+      boxMode = true;
+      downPt = { x: e.clientX, y: e.clientY, t: Date.now(), shift: true };
+      const rect = canvas.getBoundingClientRect();
+      boxStart.x = e.clientX - rect.left;
+      boxStart.y = e.clientY - rect.top;
+      boxEl = document.createElement("div");
+      boxEl.className = "ms2-box";
+      canvas.parentElement?.append(boxEl);
+      updateBox(e.clientX - rect.left, e.clientY - rect.top);
+      return;
+    }
+    if (clickTimer !== null) {
+      clearTimeout(clickTimer); // a second press inside the window: a double click, not a pick
+      clickTimer = null;
+      suppressClick = true;
+    }
+    downPt = { x: e.clientX, y: e.clientY, t: Date.now(), shift: e.shiftKey };
+    const left: "rotate" | "pan" = swapped ? "pan" : "rotate";
+    const right: "rotate" | "pan" = swapped ? "rotate" : "pan";
+    dragging = e.button === 2 ? right : e.button === 0 ? left : null;
     lastX = e.clientX;
     lastY = e.clientY;
   });
 
+  const updateBox = (x: number, y: number): void => {
+    if (!boxEl) return;
+    const x0 = Math.min(boxStart.x, x);
+    const x1 = Math.max(boxStart.x, x);
+    const y0 = Math.min(boxStart.y, y);
+    const y1 = Math.max(boxStart.y, y);
+    boxEl.style.left = `${x0}px`;
+    boxEl.style.top = `${y0}px`;
+    boxEl.style.width = `${x1 - x0}px`;
+    boxEl.style.height = `${y1 - y0}px`;
+  };
+
   canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "touch") {
+      const t = touches.get(e.pointerId);
+      if (!t) return;
+      t.x = e.clientX;
+      t.y = e.clientY;
+      if (touches.size >= 2) {
+        const d = pinchSpan();
+        if (pinchDist > 0 && d > 0) {
+          cam.zoomToward(pinchDist / d);
+          h.requestRender();
+        }
+        pinchDist = d;
+        return;
+      }
+    }
+    if (boxMode) {
+      const rect = canvas.getBoundingClientRect();
+      updateBox(e.clientX - rect.left, e.clientY - rect.top);
+      return;
+    }
     if (!dragging) return;
     let dx: number;
     let dy: number;
@@ -148,6 +261,59 @@ export function attachCameraInput(
   const endDrag = (e: PointerEvent) => {
     if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
     if (document.pointerLockElement === canvas) document.exitPointerLock();
+    if (boxMode) {
+      boxMode = false;
+      const rect = canvas.getBoundingClientRect();
+      const x1 = e.clientX - rect.left;
+      const y1 = e.clientY - rect.top;
+      clearBox();
+      if (Math.abs(x1 - boxStart.x) >= 4 && Math.abs(y1 - boxStart.y) >= 4) {
+        h.onBoxSelect?.(boxStart.x, boxStart.y, x1, y1);
+      } else if (downPt && h.onClick) {
+        // Shift+click: toggle the nearest spectrum in the selection
+        const dur = Date.now() - downPt.t;
+        const shift = downPt.shift;
+        downPt = null;
+        if (dur < 400) {
+          if (clickTimer !== null) clearTimeout(clickTimer);
+          clickTimer = setTimeout(() => {
+            clickTimer = null;
+            h.onClick?.(x1, y1, shift);
+          }, 250);
+        }
+      }
+      return;
+    }
+    if (downPt && h.onClick) {
+      const moved = Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y);
+      const dur = Date.now() - downPt.t;
+      const shift = downPt.shift;
+      const px = e.clientX;
+      const py = e.clientY;
+      downPt = null;
+      if (moved < 4 && dur < 400 && !suppressClick) {
+        const rect = canvas.getBoundingClientRect();
+        clickTimer = setTimeout(() => {
+          clickTimer = null;
+          h.onClick?.(px - rect.left, py - rect.top, shift);
+        }, 250);
+      }
+    } else {
+      downPt = null;
+    }
+    suppressClick = false;
+    if (e.pointerType === "touch") {
+      touches.delete(e.pointerId);
+      pinchDist = 0;
+      const rest = [...touches.values()];
+      if (rest.length === 1) {
+        // back to a one-finger drag from where the remaining finger is
+        dragging = oneFinger();
+        lastX = rest[0].x;
+        lastY = rest[0].y;
+        return;
+      }
+    }
     dragging = null;
   };
   canvas.addEventListener("pointerup", endDrag);

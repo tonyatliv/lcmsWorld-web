@@ -36,6 +36,35 @@ export interface CheckpointInfo {
   tile_count: number;
 }
 
+// C7 e2e hook: headless Chromium has no `performance.memory` in workers, so
+// also track the wasm module's exported linear Memory. Capture it while the
+// generated glue instantiates the module.
+let wasmMemory: WebAssembly.Memory | undefined;
+function captureMemory(instance: WebAssembly.Instance): void {
+  const m = instance.exports["memory"];
+  if (m instanceof WebAssembly.Memory) wasmMemory = m;
+}
+const origStreaming = WebAssembly.instantiateStreaming.bind(WebAssembly);
+WebAssembly.instantiateStreaming = ((
+  source: Response | Promise<Response>,
+  importObject?: WebAssembly.Imports,
+) => origStreaming(source, importObject).then((r) => (captureMemory(r.instance), r))) as typeof WebAssembly.instantiateStreaming;
+const origInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+WebAssembly.instantiate = ((
+  d: ArrayBuffer | ArrayBufferView | WebAssembly.Module,
+  importObject?: WebAssembly.Imports,
+) =>
+  Promise.resolve(origInstantiate(d, importObject)).then((r) => (
+    captureMemory(r instanceof WebAssembly.Instance ? r : r.instance),
+    r
+  ))) as typeof WebAssembly.instantiate;
+
+function heapSample(): number | undefined {
+  const jsHeap = (self.performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
+    ?.usedJSHeapSize;
+  return jsHeap ?? wasmMemory?.buffer.byteLength;
+}
+
 const STATUS_WORKING = 0;
 const STATUS_STRIP = 1;
 const STATUS_END = 2;
@@ -162,8 +191,7 @@ async function run(msg: StartMsg): Promise<void> {
       const now = Date.now();
       if (now - lastPost >= PROGRESS_MS) {
         lastPost = now;
-        const mem = (self.performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
-          ?.usedJSHeapSize;
+        const mem = heapSample();
         postMessage({
           type: "progress",
           bytes: b.bytes_consumed,
@@ -181,7 +209,14 @@ async function run(msg: StartMsg): Promise<void> {
     h.flush();
     const size = h.getSize();
     buildDone = true;
-    postMessage({ type: "done", name: outName, size, summary: JSON.parse(summaryJson) as unknown });
+    postMessage({
+      type: "done",
+      name: outName,
+      size,
+      mem: heapSample(),
+      wasmMem: wasmMemory?.buffer.byteLength,
+      summary: JSON.parse(summaryJson) as unknown,
+    });
     // keep serving reads until the viewer swaps to the stored file and closes us
   } catch (e) {
     await removePartial();

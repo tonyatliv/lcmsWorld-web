@@ -17,6 +17,8 @@ export interface InfoPanelCtx {
   getView(): { sx: number; sz: number; sy: number; detail: number; mode: number };
   getDiagnostics(): string;
   getAnnotations(): { count: number; format: string } | null;
+  /** MS2 view 1.1: the selected-spectrum block; null = no MS2 selection */
+  getMs2(): { heading: string; fields: [string, string][] } | null;
 }
 
 const TRANSFORM_NAMES = ["Linear", "Square root", "Log"];
@@ -65,6 +67,7 @@ export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void
 
   sections.file = makeSection("File", "ip-file");
   sections.cursor = makeSection("Cursor", "ip-cursor");
+  sections.ms2 = makeSection("MS2", "ip-ms2");
   sections.view = makeSection("View", "ip-view");
   sections.diag = makeSection("Diagnostics", "ip-diag-body", true);
   const diagPre = document.createElement("pre");
@@ -101,6 +104,18 @@ export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void
       line(sections.cursor, "m/z", fmtMz(p.mz));
       line(sections.cursor, "time", `${fmtRtMin(p.rt)} min`);
       line(sections.cursor, "", "approximate — zoom in for real values");
+    }
+
+    sections.ms2.textContent = "";
+    const ms2 = ctx.getMs2();
+    const ms2Outer = sections.ms2.parentElement ?? sections.ms2;
+    ms2Outer.hidden = ms2 === null;
+    if (ms2) {
+      const h = document.createElement("div");
+      h.className = "ip-val";
+      h.textContent = ms2.heading;
+      sections.ms2.append(h);
+      for (const [k, v] of ms2.fields) line(sections.ms2, k, v);
     }
 
     sections.view.textContent = "";

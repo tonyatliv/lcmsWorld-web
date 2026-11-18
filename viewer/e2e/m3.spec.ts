@@ -175,6 +175,13 @@ test("Annotations panel: filter, show only these, checkboxes, fly to, slider", a
   await page.waitForFunction(() => window.lcmsState.camera.distance <= 0.15, undefined, {
     timeout: 400_000,
     polling: 1000,
+  }).catch(async (e) => {
+    console.log("M3CAM:", JSON.stringify(await page.evaluate(() => ({
+      d: window.lcmsState.camera.distance,
+      frame: window.lcmsState.frame,
+      err: (window as any).__lcmsLastRenderError ?? null,
+    }))));
+    throw e;
   });
   expect(await page.evaluate(() => window.lcmsState.camera.distance)).toBeLessThanOrEqual(0.15);
 

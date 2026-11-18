@@ -26,7 +26,9 @@ pub const TILE_ZLIB_LEVEL: u32 = 4;
 pub const FORMAT_VERSION: u32 = 1;
 /// K2b: minor format version. Readers accept ANY minor version of a known major
 /// version; the builder writes this one. Old files have 0.
-pub const FORMAT_MINOR: u32 = 1;
+/// MS2 plan 1.2: minor 2 adds SIDS/M2IX/M2WN/M2BK, header generation/dir_crc32
+/// and the META acquisition/ms1_selection/ms2 keys.
+pub const FORMAT_MINOR: u32 = 2;
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
 /// Directory entry size in bytes.
@@ -35,3 +37,22 @@ pub const DIR_ENTRY_SIZE: usize = 32;
 pub const TIDX_RECORD_SIZE: u32 = 80;
 /// SCAN record size in bytes.
 pub const SCAN_RECORD_SIZE: u32 = 32;
+/// MS2 plan 1.5: SIDS records are variable-length (record_size marker 0).
+pub const SIDS_RECORD_SIZE: u32 = 0;
+/// MS2 index record size in bytes.
+pub const M2IX_RECORD_SIZE: u32 = 56;
+/// DIA window table record size in bytes.
+pub const M2WN_RECORD_SIZE: u32 = 16;
+/// MS2 peak block table record size in bytes.
+pub const M2BK_RECORD_SIZE: u32 = 32;
+/// MS2 peak block closes at 2048 spectra or 1,000,000 peaks (MS2 plan 1.5).
+pub const M2BK_MAX_SPECTRA: usize = 2048;
+pub const M2BK_MAX_PEAKS: usize = 1_000_000;
+/// SIDS native IDs longer than this are cut (MS2 plan 1.5).
+pub const SIDS_MAX_ID_BYTES: usize = 1000;
+/// The DDA/DIA decision buffers this many MS2 spectra with isolation bounds (1.6).
+pub const MS2_DECIDE_BUFFER: usize = 500;
+/// MS1 type selection buffers this many MS1 scans (1.8).
+pub const MS1_TYPE_BUFFER: usize = 50;
+/// m/z window width for the top-N MS2 peak filter (1.7).
+pub const MS2_WINDOW_MZ: f64 = 100.0;

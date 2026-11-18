@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { openFile, type LcmsFile } from "../src/format/open.ts";
+import { crc32 } from "../src/format/crc32.ts";
+import { decodeMeta, metaText } from "../src/format/meta.ts";
 import { decodeTidx } from "../src/format/tidx.ts";
 import { decodeScans } from "../src/format/scans.ts";
 import { decodeGridTile, decodeExactTile } from "../src/format/payloads.ts";
@@ -7,6 +9,7 @@ import { TILE_KIND_EXACT } from "../src/format/header.ts";
 import { TileTree } from "../src/tiles/TileTree.ts";
 import { HttpRangeSource, type ByteSource } from "../src/io/ByteSource.ts";
 import { TINY_LCMS_B64 } from "./fixtures/tiny.lcms.base64.ts";
+import { TINY_V1_LCMS_B64 } from "./fixtures/tiny_v1.lcms.base64.ts";
 import { fmtIntensity, fmtMz, fmtRtMin, fmtRtSec } from "../src/ui/format.ts"; // F1/R2
 
 /** ByteSource over an in-memory byte array (tests only). */
@@ -33,6 +36,9 @@ describe("fixture .lcms file", () => {
   it("header, directory and sections decode", () => {
     expect(file.header.fileLength).toBe(tinyBytes().length);
     expect(file.header.flags & 1).toBe(1);
+    // tail_offset is the u64 at byte 44 (minor_version follows at 52)
+    expect(file.header.tailOffset).toBeGreaterThan(64);
+    expect(file.header.tailOffset).toBeLessThanOrEqual(file.header.directoryOffset);
     for (const tag of ["META", "TIDX", "SCAN"]) {
       expect(file.dir.some((e) => e.tag === tag)).toBe(true);
     }
@@ -214,6 +220,7 @@ describe("tolerant reader (PLAN_SERVER K2b A)", () => {
     const f = await openFile(new BufferSource(b));
     expect(f.header.version).toBe(1);
     expect(f.header.minorVersion).toBe(7);
+    expect(f.header.tailOffset).toBe(file.header.tailOffset);
     expect(f.scans.scanCount).toBe(f.meta.scan_count);
   });
 
@@ -239,6 +246,8 @@ describe("tolerant reader (PLAN_SERVER K2b A)", () => {
     const out = new Uint8Array(b.length + 32);
     out.set(b, 0);
     out.set(entry, b.length);
+    // C8: minor-2 header pins the directory CRC; retarget it for the new dir
+    new DataView(out.buffer).setUint32(60, crc32(out.slice(dirOff, dirOff + dirLen + 32)), true);
     const f = await openFile(new BufferSource(out));
     expect(f.dir.some((e) => e.tag === "XTRA")).toBe(true);
     expect(f.scans.scanCount).toBe(f.meta.scan_count);
@@ -310,5 +319,84 @@ describe("tolerant section decoders (PLAN_SERVER K2b A2)", () => {
     const small = new ArrayBuffer(8 + 16);
     new DataView(small).setUint32(4, 16, true);
     expect(() => decodeScans(small)).toThrow(/record_size 16/);
+  });
+});
+
+describe("minor-2 header and directory CRC (PLAN_MS2_CONVERT C8)", () => {
+  it("crc32 matches the standard check value", async () => {
+    const { crc32 } = await import("../src/format/crc32.ts");
+    expect(crc32(new TextEncoder().encode("123456789"))).toBe(0xcbf43926);
+  });
+
+  it("the rebuilt fixture is minor 2 with generation and a matching dir CRC", async () => {
+    const { crc32 } = await import("../src/format/crc32.ts");
+    expect(file.header.minorVersion).toBe(2);
+    expect(file.header.generation).toBeGreaterThanOrEqual(1);
+    const b = tinyBytes();
+    const dir = b.slice(file.header.directoryOffset, file.header.directoryOffset + file.header.directoryLength);
+    expect(crc32(dir)).toBe(file.header.dirCrc32);
+    expect(file.meta.ms2).toBeUndefined(); // tiny has no MS2 but the keys may appear; check tolerant
+  });
+
+  class FlakyDirSource implements ByteSource {
+    nDirReads = 0;
+    private readonly buf: Uint8Array;
+    private readonly corruptReads: number;
+    constructor(buf: Uint8Array, corruptReads: number) {
+      this.buf = buf;
+      this.corruptReads = corruptReads;
+    }
+    async read(offset: number, length: number): Promise<ArrayBuffer> {
+      const slice = this.buf.slice(offset, offset + length);
+      const h = new DataView(this.buf.buffer, this.buf.byteOffset, 64);
+      if (offset === h.getUint32(16, true) + h.getUint32(20, true) * 0x1_0000_0000) {
+        this.nDirReads++;
+        if (this.nDirReads <= this.corruptReads) slice[slice.length >> 1] ^= 0xff;
+      }
+      return slice.buffer;
+    }
+  }
+
+  it("a changed directory is retried from the header and then opens", async () => {
+    const src = new FlakyDirSource(tinyBytes(), 2);
+    const f = await openFile(src);
+    expect(f.scans.scanCount).toBeGreaterThan(0);
+    expect(src.nDirReads).toBe(3);
+  });
+
+  it("an always-changed directory fails with the plan's message", async () => {
+    const src = new FlakyDirSource(tinyBytes(), 99);
+    await expect(openFile(src)).rejects.toThrow("the file changed while it was being read");
+    expect(src.nDirReads).toBe(4); // first try + 3 retries
+  });
+
+  it("a minor-1 file (tiny_v1.lcms) still opens and skips the CRC checks", async () => {
+    const bytes = Uint8Array.from(atob(TINY_V1_LCMS_B64), (ch) => ch.charCodeAt(0));
+    const f = await openFile(new BufferSource(bytes));
+    expect(f.header.minorVersion).toBeLessThan(2);
+    expect(f.meta.ms2).toBeUndefined();
+    expect(f.scans.scanCount).toBe(f.meta.scan_count);
+    expect(f.tidx.rootCount).toBe(8);
+  });
+
+  it("META keeps the optional MS2 blocks when present", () => {
+    // small_ms2 fixture metadata (built with --ms2 top): checked via decodeMeta
+    // on a hand-built META to avoid committing the .lcms into the unit fixture.
+    const json =
+      '{"format_version":1,"builder":"x","source":{"name":"a","size_bytes":1},' +
+      '"options":{"min_intensity":null,"ms_level":1},"faithful":true,' +
+      '"spectrum_mode":"profile","mz_min":0,"mz_max":1,"rt_min":0,"rt_max":1,' +
+      '"intensity_max":1,"scan_count":1,"point_count":1,"grid_w":1,"grid_h":1,' +
+      '"leaf_max_points":1,"gap_mz":0.5,' +
+      '"acquisition":{"status":"complete","scan_range":[400,1000],"planned_rt_max":3600},' +
+      '"ms1_selection":{"key":"FTMS + p NSI","kept":5,"skipped":2,"others":{"x":1}},' +
+      '"ms2":{"acquisition":"dia","peaks":"top","top_n":50,"window_mz":100,' +
+      '"spectra":10,"peaks_source":100,"peaks_stored":40}}';
+    const m = decodeMeta(new TextEncoder().encode(json).buffer as ArrayBuffer);
+    expect(m.acquisition?.scan_range).toEqual([400, 1000]);
+    expect(m.ms1_selection?.skipped).toBe(2);
+    expect(m.ms2?.acquisition).toBe("dia");
+    expect(metaText(m)).toContain("MS2: 10 spectra (dia)");
+    expect(metaText(m)).toContain("MS1 selection: kept 5, skipped 2");
   });
 });

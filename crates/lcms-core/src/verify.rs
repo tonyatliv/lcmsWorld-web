@@ -1,5 +1,6 @@
 //! Structural and fidelity verification (PLAN.md Part C, S5 step 2).
 
+use crate::consts;
 use crate::format::{self, ExactTile, TILE_KIND_EXACT, TILE_KIND_GRID};
 use crate::mzml::{self, MzmlReader};
 use crate::reader::{ByteSource, LcmsFile};
@@ -218,6 +219,86 @@ pub fn verify_structure<S: ByteSource>(file: &mut LcmsFile<S>) -> Vec<String> {
             // and reported as a warning; they are not structural problems.
             Err(crate::reader::ReadError::UnknownTileKind { .. }) => {}
             Err(e) => problems.push(format!("tile {i}: payload unreadable: {e}")),
+        }
+    }
+
+    // MS2 plan 1.11: directory CRC (v0.2+), SIDS, M2IX order, M2BK blocks
+    if file.header.minor_version >= 2 {
+        let want = crate::format::crc32(&crate::format::encode_dir(&file.dir));
+        if want != file.header.dir_crc32 {
+            problems.push(format!(
+                "directory CRC {:#010x} but header says {:#010x}",
+                want, file.header.dir_crc32
+            ));
+        }
+    }
+    // SIDS: decode_sids already enforces ascending-unique indices (1.11). A
+    // provisional (checkpoint) tail may list ids for spectra whose SCAN record
+    // is not yet in this tail, so no count check here.
+    if let Some(m2ix) = &file.m2ix {
+        if let Some(w) = m2ix.windows(2).find(|w| w[1].rt < w[0].rt) {
+            problems.push(format!("M2IX RT decreasing: {} then {}", w[0].rt, w[1].rt));
+        }
+        let nblocks = file.m2bk.as_ref().map_or(0, |b| b.len());
+        for (i, rec) in m2ix.iter().enumerate() {
+            let has_peaks = rec.flags & crate::format::MS2_FLAG_PEAKS != 0;
+            if has_peaks != (rec.block != crate::format::MS2_NO_BLOCK) {
+                problems.push(format!(
+                    "M2IX {i}: block {} but peaks flag {:#04x}",
+                    rec.block, rec.flags
+                ));
+            }
+            if has_peaks && rec.block as usize >= nblocks {
+                problems.push(format!(
+                    "M2IX {i}: block {} outside M2BK ({nblocks})",
+                    rec.block,
+                ));
+            }
+        }
+    }
+    if let Some(blocks) = file.m2bk.clone() {
+        for (i, b) in blocks.iter().enumerate() {
+            if b.offset < consts::HEADER_SIZE as u64
+                || b.offset + u64::from(b.length) > file.header.file_length
+            {
+                problems.push(format!(
+                    "M2BK {i}: payload {}..{} outside the file",
+                    b.offset,
+                    b.offset + u64::from(b.length)
+                ));
+            }
+            let m2ix = match &file.m2ix {
+                Some(v) => v,
+                None => {
+                    problems.push(format!("M2BK {i}: present but M2IX missing"));
+                    break;
+                }
+            };
+            let first = b.first_spectrum as usize;
+            let count = b.spectrum_count as usize;
+            if first + count > m2ix.len() {
+                problems.push(format!(
+                    "M2BK {i}: spectra {first}..{} outside M2IX ({})",
+                    first + count,
+                    m2ix.len()
+                ));
+                continue;
+            }
+            let sum: u32 = m2ix[first..first + count].iter().map(|r| r.n_peaks).sum();
+            if sum as usize != b.peak_count as usize {
+                problems.push(format!(
+                    "M2BK {i}: n_peaks sum {sum} != peak_count {}",
+                    b.peak_count
+                ));
+            }
+            match file.read_ms2_block(i) {
+                Ok((mz, ints)) => {
+                    if mz.len() != b.peak_count as usize || ints.len() != b.peak_count as usize {
+                        problems.push(format!("M2BK {i}: payload length != peak_count"));
+                    }
+                }
+                Err(e) => problems.push(format!("M2BK {i}: payload unreadable: {e}")),
+            }
         }
     }
     problems

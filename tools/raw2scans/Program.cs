@@ -1,6 +1,6 @@
-// raw2scans: Thermo .raw -> scan stream (PLAN_SERVER.md K4).
-// Writes the scan stream (PLAN_SERVER.md 1.4) to standard output; all messages
-// go to standard error. Exit 0 on success, 1 on any error.
+// raw2scans: Thermo .raw -> scan stream (PLAN_SERVER.md K4, MS2 plan C5).
+// Writes the scan stream v2 (PLAN_MS2_CONVERT.md 1.10) to standard output; all
+// messages go to standard error. Exit 0 on success, 1 on any error.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -19,6 +19,7 @@ namespace Raw2Scans
         // Record tags as u32 values (written little-endian, see scanstream.rs).
         private const uint TagMeta = 0x4154_454D; // "META"
         private const uint TagScan = 0x4E41_4353; // "SCAN"
+        private const uint TagMs2 = 0x2032_534D; // "MS2 "
         private const uint TagEnd = 0x2044_4E45; // "END "
 
         private static int Main(string[] args)
@@ -80,38 +81,319 @@ namespace Raw2Scans
             int firstScan = rawFile.RunHeaderEx.FirstSpectrum;
             int lastScan = rawFile.RunHeaderEx.LastSpectrum;
 
-            // Pass 1: count the MS1 scans so the header can carry expected_scans.
+            // Pass 1 (C5): count MS1, MS2 and higher-order scans.
             int ms1Scans = 0;
+            int ms2Scans = 0;
+            int ms3plusScans = 0;
             for (int n = firstScan; n <= lastScan; n++)
             {
                 var filter = rawFile.GetFilterForScanNumber(n);
-                if (filter != null && filter.MSOrder == MSOrderType.Ms)
+                if (filter == null)
                 {
-                    ms1Scans++;
+                    continue;
+                }
+
+                switch (filter.MSOrder)
+                {
+                    case MSOrderType.Ms:
+                        ms1Scans++;
+                        break;
+                    case MSOrderType.Ms2:
+                        ms2Scans++;
+                        break;
+                    default:
+                        ms3plusScans++;
+                        break;
                 }
             }
 
             Console.Error.WriteLine("raw2scans: " + Path.GetFileName(path) + ", scans " + firstScan +
-                                    "-" + lastScan + ", MS1 scans " + ms1Scans);
+                                    "-" + lastScan + ", MS1 scans " + ms1Scans + ", MS2 scans " + ms2Scans +
+                                    ", MS3+ scans " + ms3plusScans);
 
             using var stdout = new BufferedStream(Console.OpenStandardOutput(), 1 << 20);
 
-            // Stream header (24 bytes).
+            // Stream header (24 bytes), version 2 (1.10).
             stdout.Write(System.Text.Encoding.ASCII.GetBytes("LCMSSCAN"));
-            WriteU32(stdout, 1); // version
-            WriteU32(stdout, 0); // flags
-            WriteU64(stdout, (ulong)ms1Scans);
+            WriteU32(stdout, 2); // version
+            WriteU32(stdout, ms2Scans + ms3plusScans > 0 ? 1u : 0u); // flags bit0 = has MS2
+            WriteU64(stdout, (ulong)(ms1Scans + ms2Scans + ms3plusScans)); // expected_scans
 
-            // META record (source metadata JSON).
-            var metaBytes = JsonSerializer.SerializeToUtf8Bytes(BuildMeta(rawFile, path, firstScan, lastScan, ms1Scans));
+            // META record (source metadata JSON, 1.10: scan_range / planned_rt_max).
+            var meta = BuildMeta(rawFile, path, firstScan, lastScan, ms1Scans, ms2Scans);
+            AddScanRange(meta, rawFile, firstScan, lastScan);
+            var expectedRunTime = rawFile.RunHeaderEx?.ExpectedRunTime ?? 0.0;
+            if (expectedRunTime > 0.0)
+            {
+                meta["planned_rt_max"] = expectedRunTime * 60.0;
+            }
+
+            var metaBytes = JsonSerializer.SerializeToUtf8Bytes(meta);
             WriteU32(stdout, TagMeta);
             WriteU32(stdout, (uint)metaBytes.Length);
             stdout.Write(metaBytes);
 
-            // Pass 2: write each MS1 scan as a SCAN record.
-            int written = 0;
-            int skipped = 0;
+            // Pass 2: write every MS1 scan as a SCAN record and every MS2 or
+            // higher-order scan as an MS2 record (C5, 1.10).
+            int writtenMs1 = 0;
+            int writtenMs2plus = 0;
+            int skippedMs1 = 0;
+            int ms2RtBackwards = 0;
             double prevRt = double.NegativeInfinity;
+            long lastMs1Index = -1; // spectrum_index of the last written MS1
+            for (int n = firstScan; n <= lastScan; n++)
+            {
+                var filter = rawFile.GetFilterForScanNumber(n);
+                if (filter == null)
+                {
+                    continue;
+                }
+
+                double rtSeconds = rawFile.RetentionTimeFromScanNumber(n) * 60.0;
+                var stats = rawFile.GetScanStatsForScanNumber(n);
+                double[] mz;
+                double[] inten;
+                uint mode;
+                if (stats.IsCentroidScan && stats.SpectrumPacketType == SpectrumPacketType.FtCentroid)
+                {
+                    var cs = rawFile.GetCentroidStream(n, false);
+                    if (cs?.Masses is { Length: > 0 })
+                    {
+                        mz = cs.Masses;
+                        inten = cs.Intensities ?? Array.Empty<double>();
+                        mode = 1;
+                    }
+                    else
+                    {
+                        var seg = rawFile.GetSegmentedScanFromScanNumber(n, stats);
+                        mz = seg.Positions ?? Array.Empty<double>();
+                        inten = seg.Intensities ?? Array.Empty<double>();
+                        mode = stats.IsCentroidScan ? 1u : 0u;
+                    }
+                }
+                else
+                {
+                    var seg = rawFile.GetSegmentedScanFromScanNumber(n, stats);
+                    mz = seg.Positions ?? Array.Empty<double>();
+                    inten = seg.Intensities ?? Array.Empty<double>();
+                    mode = stats.IsCentroidScan ? 1u : 0u;
+                }
+
+                DropRunOfZeros(ref mz, ref inten);
+
+                if (filter.MSOrder == MSOrderType.Ms)
+                {
+                    // The MS1 strict-increasing-RT rule is unchanged (K4).
+                    if (!(rtSeconds > prevRt))
+                    {
+                        skippedMs1++;
+                        continue;
+                    }
+
+                    prevRt = rtSeconds;
+
+                    WriteU32(stdout, TagScan);
+                    WriteU32(stdout, (uint)(n - firstScan)); // spectrum_index
+                    WriteF64(stdout, rtSeconds);
+                    WriteU32(stdout, mode);
+                    WritePoints(stdout, mz, inten);
+                    WriteString(stdout, NativeId(n));
+                    WriteString(stdout, filter.ToString());
+                    lastMs1Index = n - firstScan;
+                    writtenMs1++;
+                }
+                else
+                {
+                    // 1.10: MS2 and higher orders; an MS2 whose RT goes backwards is
+                    // still written (the builder sorts nothing).
+                    if (!(rtSeconds > prevRt))
+                    {
+                        ms2RtBackwards++;
+                    }
+
+                    byte msLevel = filter.MSOrder switch
+                    {
+                        MSOrderType.Ms2 => 2,
+                        MSOrderType.Ms3 => 3,
+                        MSOrderType.Ms4 => 4,
+                        MSOrderType.Ms5 => 5,
+                        MSOrderType.Ms6 => 6,
+                        MSOrderType.Ms7 => 7,
+                        MSOrderType.Ms8 => 8,
+                        MSOrderType.Ms9 => 9,
+                        MSOrderType.Ms10 => 10,
+                        _ => 2,
+                    };
+
+                    // Scan event and reaction: isolation target, width, collision energy.
+                    double precursorTarget = double.NaN;
+                    double isoLo = double.NaN;
+                    double isoHi = double.NaN;
+                    double collisionEnergy = double.NaN;
+                    var scanEvent = rawFile.GetScanEventForScanNumber(n);
+                    if (scanEvent != null && scanEvent.MassRangeCount > 0)
+                    {
+                        var reaction = scanEvent.GetReaction(0);
+                        precursorTarget = reaction.PrecursorMass;
+                        double halfWidth = reaction.IsolationWidth / 2.0;
+                        if (double.IsFinite(precursorTarget))
+                        {
+                            isoLo = precursorTarget - halfWidth;
+                            isoHi = precursorTarget + halfWidth;
+                        }
+
+                        collisionEnergy = reaction.CollisionEnergy;
+                    }
+
+                    // Trailer extras: monoisotopic m/z, charge, master (parent) scan.
+                    double monoisotopic = 0.0;
+                    long charge = 0;
+                    long masterScan = 0;
+                    // labels come from the header list; values in the same order
+                    var headers = rawFile.GetTrailerExtraHeaderInformation();
+                    var trailer = rawFile.GetTrailerExtraInformation(n)?.Values;
+                    if (headers != null && trailer != null)
+                    {
+                        for (int i = 0; i < headers.Length && i < trailer.Length; i++)
+                        {
+                            switch (headers[i].Label?.Trim())
+                            {
+                                case "Monoisotopic M/Z:":
+                                    double.TryParse(trailer[i], out monoisotopic);
+                                    break;
+                                case "Charge State:":
+                                    long.TryParse(trailer[i], out charge);
+                                    break;
+                                case "Master Scan Number:":
+                                    long.TryParse(trailer[i], out masterScan);
+                                    break;
+                            }
+                        }
+                    }
+
+                    // C5: non-zero monoisotopic m/z is the precursor; else the target.
+                    double precursorMz = monoisotopic > 0.0 ? monoisotopic : precursorTarget;
+                    uint parentIndex = masterScan >= firstScan
+                        ? (uint)(masterScan - firstScan)
+                        : (lastMs1Index >= 0 ? (uint)lastMs1Index : uint.MaxValue);
+
+                    WriteU32(stdout, TagMs2);
+                    WriteU32(stdout, (uint)(n - firstScan)); // spectrum_index
+                    WriteF64(stdout, rtSeconds);
+                    WriteU32(stdout, mode);
+                    WriteF64(stdout, precursorMz);
+                    WriteF32(stdout, (float)isoLo);
+                    WriteF32(stdout, (float)isoHi);
+                    WriteU32(stdout, parentIndex);
+                    stdout.WriteByte(charge > 0 && charge <= 255 ? (byte)charge : (byte)0);
+                    stdout.WriteByte(msLevel);
+                    WriteU16(stdout, 0); // reserved
+                    WriteF32(stdout, (float)collisionEnergy);
+                    WriteF32(stdout, (float)double.NaN); // precursor intensity: not in trailer extras
+                    WriteString(stdout, NativeId(n));
+                    WritePoints(stdout, mz, inten);
+                    writtenMs2plus++;
+                }
+            }
+
+            // End record: SCAN and MS2 records counted together (1.10).
+            WriteU32(stdout, TagEnd);
+            WriteU64(stdout, (ulong)(writtenMs1 + writtenMs2plus));
+            stdout.Flush();
+
+            if (skippedMs1 > 0)
+            {
+                Console.Error.WriteLine("raw2scans: warning: skipped " + skippedMs1 +
+                                        " MS1 scan(s) whose retention time was not later than the previous scan");
+            }
+
+            if (ms2RtBackwards > 0)
+            {
+                Console.Error.WriteLine("raw2scans: note: wrote " + ms2RtBackwards +
+                                        " MS2/MS3 scan(s) whose retention time was not later than the previous written scan");
+            }
+
+            Console.Error.WriteLine("raw2scans: wrote " + writtenMs1 + " MS1 scans, " +
+                                    writtenMs2plus + " MS2+ records");
+            return 0;
+        }
+
+        private static string NativeId(int scanNumber)
+        {
+            return "controllerType=0 controllerNumber=1 scan=" + scanNumber;
+        }
+
+        // Drop an exactly-zero intensity only when both neighbours are also
+        // zero: keeps one zero on each side of a peak, drops runs of zeros.
+        private static int DropRunOfZeros(ref double[] mz, ref double[] inten)
+        {
+            int keepCount = 0;
+            if (mz.Length == 0)
+            {
+                return 0;
+            }
+
+            var keep = new bool[mz.Length];
+            keep[0] = true;
+            keep[^1] = true;
+            for (int i = 1; i < mz.Length - 1; i++)
+            {
+                keep[i] = !(inten[i] == 0.0 && inten[i - 1] == 0.0 && inten[i + 1] == 0.0);
+            }
+
+            for (int i = 0; i < keep.Length; i++)
+            {
+                if (keep[i])
+                {
+                    keepCount++;
+                }
+            }
+
+            if (keepCount != mz.Length)
+            {
+                var mz2 = new double[keepCount];
+                var in2 = new double[keepCount];
+                int j = 0;
+                for (int i = 0; i < keep.Length; i++)
+                {
+                    if (keep[i])
+                    {
+                        mz2[j] = mz[i];
+                        in2[j] = inten[i];
+                        j++;
+                    }
+                }
+
+                mz = mz2;
+                inten = in2;
+            }
+
+            return keepCount;
+        }
+
+        private static void WritePoints(Stream s, double[] mz, double[] inten)
+        {
+            WriteU32(s, (uint)mz.Length);
+            s.Write(MemoryMarshal.AsBytes(mz.AsSpan())); // n x f64
+            var inten32 = new float[inten.Length];
+            for (int i = 0; i < inten.Length; i++)
+            {
+                inten32[i] = (float)inten[i];
+            }
+
+            s.Write(MemoryMarshal.AsBytes(inten32.AsSpan())); // n x f32
+        }
+
+        private static void WriteString(Stream s, string value)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(value ?? string.Empty);
+            WriteU32(s, (uint)bytes.Length);
+            s.Write(bytes);
+        }
+
+        // The first MS1 scan's mass range, when the filter carries one (1.10).
+        private static void AddScanRange(Dictionary<string, object> meta, IRawDataPlus rawFile, int firstScan, int lastScan)
+        {
             for (int n = firstScan; n <= lastScan; n++)
             {
                 var filter = rawFile.GetFilterForScanNumber(n);
@@ -120,113 +402,38 @@ namespace Raw2Scans
                     continue;
                 }
 
-                double rtSeconds = rawFile.RetentionTimeFromScanNumber(n) * 60.0;
-                var stats = rawFile.GetScanStatsForScanNumber(n);
-
-                double[] mz;
-                double[] inten;
-                uint mode;
-                if (stats.IsCentroidScan && stats.SpectrumPacketType == SpectrumPacketType.FtCentroid)
+                // the filter object in this RawFileReader version carries its
+                // ranges only inside the filter string; the scan event's first
+                // mass range is the scanned range (1.10 "when present")
+                if (filter.MassRangeCount > 0)
                 {
-                    var cs = rawFile.GetCentroidStream(n, false);
-                    mz = cs.Masses;
-                    inten = cs.Intensities;
-                    mode = 1;
+                    var r = filter.GetMassRange(0);
+                    if (r.Low > 0.0 && r.High > r.Low)
+                    {
+                        meta["scan_range"] = new double[] { r.Low, r.High };
+                    }
                 }
                 else
                 {
-                    var seg = rawFile.GetSegmentedScanFromScanNumber(n, stats);
-                    mz = seg.Positions;
-                    inten = seg.Intensities;
-                    mode = stats.IsCentroidScan ? 1u : 0u;
-                }
-
-                // Drop an exactly-zero intensity only when both neighbours are also
-                // zero: keeps one zero on each side of a peak, drops runs of zeros.
-                int keepCount = 0;
-                if (mz.Length > 0)
-                {
-                    var keep = new bool[mz.Length];
-                    keep[0] = true;
-                    keep[^1] = true;
-                    for (int i = 1; i < mz.Length - 1; i++)
+                    var scanEvent = rawFile.GetScanEventForScanNumber(n);
+                    if (scanEvent != null && scanEvent.MassRangeCount > 0)
                     {
-                        keep[i] = !(inten[i] == 0.0 && inten[i - 1] == 0.0 && inten[i + 1] == 0.0);
-                    }
-
-                    for (int i = 0; i < keep.Length; i++)
-                    {
-                        if (keep[i])
+                        var r = scanEvent.GetMassRange(0);
+                        if (r.Low > 0.0 && r.High > r.Low)
                         {
-                            keepCount++;
+                            meta["scan_range"] = new double[] { r.Low, r.High };
                         }
                     }
-
-                    if (keepCount != mz.Length)
-                    {
-                        var mz2 = new double[keepCount];
-                        var in2 = new double[keepCount];
-                        int j = 0;
-                        for (int i = 0; i < keep.Length; i++)
-                        {
-                            if (keep[i])
-                            {
-                                mz2[j] = mz[i];
-                                in2[j] = inten[i];
-                                j++;
-                            }
-                        }
-
-                        mz = mz2;
-                        inten = in2;
-                    }
                 }
 
-                // The RAW file orders scans by number; RT is normally increasing. If it
-                // is not strictly increasing the viewer's time axis breaks, so skip it.
-                if (!(rtSeconds > prevRt))
-                {
-                    skipped++;
-                    continue;
-                }
-
-                prevRt = rtSeconds;
-
-                WriteU32(stdout, TagScan);
-                WriteU32(stdout, (uint)(n - firstScan)); // spectrum_index
-                WriteF64(stdout, rtSeconds);
-                WriteU32(stdout, mode);
-                WriteU32(stdout, (uint)mz.Length);
-                stdout.Write(MemoryMarshal.AsBytes(mz.AsSpan())); // n x f64
-                var inten32 = new float[inten.Length];
-                for (int i = 0; i < inten.Length; i++)
-                {
-                    inten32[i] = (float)inten[i];
-                }
-
-                stdout.Write(MemoryMarshal.AsBytes(inten32.AsSpan())); // n x f32
-                written++;
+                return;
             }
-
-            // End record.
-            WriteU32(stdout, TagEnd);
-            WriteU64(stdout, (ulong)written);
-            stdout.Flush();
-
-            if (skipped > 0)
-            {
-                Console.Error.WriteLine("raw2scans: warning: skipped " + skipped +
-                                        " MS1 scan(s) whose retention time was not later than the previous scan");
-            }
-
-            Console.Error.WriteLine("raw2scans: wrote " + written + " scans");
-            return 0;
         }
 
-        // The META JSON (PLAN_SERVER.md 1.4 step 3). Keys whose value is empty or
-        // whose accessor throws are left out.
+        // The META JSON (PLAN_SERVER.md 1.4 step 3, extended by 1.10). Keys whose
+        // value is empty or whose accessor throws are left out.
         private static Dictionary<string, object> BuildMeta(
-            IRawDataPlus rawFile, string path, int firstScan, int lastScan, int ms1Scans)
+            IRawDataPlus rawFile, string path, int firstScan, int lastScan, int ms1Scans, int ms2Scans)
         {
             var meta = new Dictionary<string, object>
             {
@@ -262,6 +469,7 @@ namespace Raw2Scans
             AddNum(meta, "high_mass", run?.HighMass);
 
             AddNum(meta, "ms1_scans", ms1Scans);
+            AddNum(meta, "ms2_scans", ms2Scans);
 
             var version = typeof(RawFileReaderAdapter).Assembly.GetName().Version?.ToString();
             Add(meta, "raw_file_reader_version", version);
@@ -307,6 +515,20 @@ namespace Raw2Scans
         }
 
         private static void WriteU32(Stream s, uint v)
+        {
+            Span<byte> b = stackalloc byte[4];
+            BitConverter.TryWriteBytes(b, v);
+            s.Write(b);
+        }
+
+        private static void WriteU16(Stream s, ushort v)
+        {
+            Span<byte> b = stackalloc byte[2];
+            BitConverter.TryWriteBytes(b, v);
+            s.Write(b);
+        }
+
+        private static void WriteF32(Stream s, float v)
         {
             Span<byte> b = stackalloc byte[4];
             BitConverter.TryWriteBytes(b, v);

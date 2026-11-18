@@ -1,18 +1,46 @@
 // The `.lcms` builder (PLAN.md Part B5, normative): bounded-memory strips, node
 // recursion into grid/exact tiles, root pyramid, breadth-first index at the end.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::io::Read;
 use std::time::Instant;
+
+/// C4 phase timers. `std::time::Instant` panics at runtime on
+/// wasm32-unknown-unknown, so the wasm build measures nothing (all phase
+/// durations stay 0 there); native builds keep the C4 timing exactly.
+struct Timer(Option<Instant>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Timer {
+    fn start() -> Timer {
+        Timer(Some(Instant::now()))
+    }
+    fn elapsed(&self) -> f64 {
+        self.0.unwrap().elapsed().as_secs_f64()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Timer {
+    fn start() -> Timer {
+        Timer(None)
+    }
+    fn elapsed(&self) -> f64 {
+        0.0
+    }
+}
 
 use thiserror::Error;
 
 use crate::consts;
 use crate::format::{
-    self, DirEntry, ExactScan, ExactTile, GridTile, Header, Meta, MetaOptions, MetaSource,
-    ProvisionalInfo, ScanRecord, SpectrumMode as MetaMode, TileRecord, ENCODING_RAW, ENCODING_ZLIB,
-    FLAG_BUILD_COMPLETE, TAG_META, TAG_SCAN, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
+    self, DiaWindow, DirEntry, ExactScan, ExactTile, GridTile, Header, Meta, MetaAcquisition,
+    MetaMs1Selection, MetaMs2, MetaOptions, MetaSource, Ms2Acquisition, Ms2Block, Ms2PeaksMode,
+    Ms2Record, NativeId, ProvisionalInfo, ScanRecord, SpectrumMode as MetaMode, TileRecord,
+    ENCODING_RAW, ENCODING_ZLIB, FLAG_BUILD_COMPLETE, MS2_FLAG_CENTROID, MS2_FLAG_PEAKS,
+    MS2_FLAG_TARGET, MS2_NO_BLOCK, MS2_NO_PARENT, MS2_NO_WINDOW, TAG_M2BK, TAG_M2IX, TAG_M2WN,
+    TAG_META, TAG_SCAN, TAG_SIDS, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
 };
 use crate::mzml::{MzmlReader, Scan, SpectrumMode};
 use crate::scanstream::ScanStreamReader;
@@ -40,6 +68,11 @@ pub struct SourceError(pub Box<dyn StdError + Send + Sync>);
 /// so phase 5 can add a pipe source. (PLAN.md S4 step 1.)
 pub trait ScanSource {
     fn next_scan(&mut self) -> Result<Option<Scan>, SourceError>;
+    /// MS2 plan 1.11: spectra of every level (MS2/MS3 included). The default
+    /// falls back to `next_scan`, so pre-MS2 sources keep working.
+    fn next_spectrum(&mut self) -> Result<Option<Scan>, SourceError> {
+        self.next_scan()
+    }
     fn bytes_consumed(&self) -> u64;
     /// K2b part C: JSON object describing the original source file, called once
     /// in `finish()`; `Some` text that parses as an object is stored as the
@@ -47,17 +80,35 @@ pub trait ScanSource {
     fn source_metadata(&mut self) -> Option<String> {
         None
     }
+    /// MS2 plan 1.10: acquisition hints a scan-stream META may carry
+    /// (`scan_range`, `planned_rt_max`); the builder copies them into
+    /// `META.acquisition`.
+    fn acquisition_hint(&self) -> (Option<[f64; 2]>, Option<f64>) {
+        (None, None)
+    }
+    /// MS2 plan 1.7: the source decodes MS2 peak arrays only when asked;
+    /// the builder asks once, before reading.
+    fn set_ms2_peaks(&mut self, _on: bool) {}
 }
 
 impl ScanSource for Box<dyn ScanSource + Send + '_> {
     fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
         (**self).next_scan()
     }
+    fn next_spectrum(&mut self) -> Result<Option<Scan>, SourceError> {
+        (**self).next_spectrum()
+    }
     fn bytes_consumed(&self) -> u64 {
         (**self).bytes_consumed()
     }
     fn source_metadata(&mut self) -> Option<String> {
         (**self).source_metadata()
+    }
+    fn acquisition_hint(&self) -> (Option<[f64; 2]>, Option<f64>) {
+        (**self).acquisition_hint()
+    }
+    fn set_ms2_peaks(&mut self, on: bool) {
+        (**self).set_ms2_peaks(on)
     }
 }
 
@@ -65,33 +116,54 @@ impl ScanSource for Box<dyn ScanSource + '_> {
     fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
         (**self).next_scan()
     }
+    fn next_spectrum(&mut self) -> Result<Option<Scan>, SourceError> {
+        (**self).next_spectrum()
+    }
     fn bytes_consumed(&self) -> u64 {
         (**self).bytes_consumed()
     }
     fn source_metadata(&mut self) -> Option<String> {
         (**self).source_metadata()
     }
+    fn acquisition_hint(&self) -> (Option<[f64; 2]>, Option<f64>) {
+        (**self).acquisition_hint()
+    }
+    fn set_ms2_peaks(&mut self, on: bool) {
+        (**self).set_ms2_peaks(on)
+    }
 }
 
 impl<R: Read> ScanSource for MzmlReader<R> {
     fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
-        self.next_scan().map_err(|e| SourceError(Box::new(e)))
+        crate::mzml::MzmlReader::next_scan(self).map_err(|e| SourceError(Box::new(e)))
+    }
+    fn next_spectrum(&mut self) -> Result<Option<Scan>, SourceError> {
+        crate::mzml::MzmlReader::next_spectrum(self).map_err(|e| SourceError(Box::new(e)))
     }
     fn bytes_consumed(&self) -> u64 {
-        self.bytes_consumed()
+        crate::mzml::MzmlReader::bytes_consumed(self)
+    }
+    fn set_ms2_peaks(&mut self, on: bool) {
+        crate::mzml::MzmlReader::set_ms2_peaks(self, on);
     }
 }
 
 impl<R: Read> ScanSource for ScanStreamReader<R> {
     fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
-        self.next_scan().map_err(|e| SourceError(Box::new(e)))
+        ScanStreamReader::next_scan(self).map_err(|e| SourceError(Box::new(e)))
+    }
+    fn next_spectrum(&mut self) -> Result<Option<Scan>, SourceError> {
+        ScanStreamReader::next_spectrum(self).map_err(|e| SourceError(Box::new(e)))
     }
     fn bytes_consumed(&self) -> u64 {
-        self.bytes_consumed()
+        ScanStreamReader::bytes_consumed(self)
     }
     // K2b part C: the stream's META record text is the source metadata verbatim.
     fn source_metadata(&mut self) -> Option<String> {
         self.metadata().map(|s| s.to_string())
+    }
+    fn acquisition_hint(&self) -> (Option<[f64; 2]>, Option<f64>) {
+        ScanStreamReader::acquisition_hint(self)
     }
 }
 
@@ -163,6 +235,17 @@ impl Sink for FileSink {
     }
 }
 
+/// MS2 plan 1.7: how MS2 peaks are stored (`--ms2 off|top|top:N|all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ms2Mode {
+    /// `M2IX` and `SIDS` are written, but no peaks and no `M2BK`.
+    Off,
+    /// Top N peaks per 100 m/z window; None = 20 (DDA/unknown) or 50 (DIA).
+    Top(Option<u32>),
+    /// Every peak except exact zeros.
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuilderOptions {
     pub source_name: String,
@@ -180,6 +263,11 @@ pub struct BuilderOptions {
     pub root_max: usize,
     /// m/z slices per strip (PLAN_FIX5). 1 = one full-width root per strip.
     pub strip_mz_slices: usize,
+    /// MS2 plan 1.7: MS2 peak storage mode.
+    pub ms2: Ms2Mode,
+    /// MS2 plan 1.5: block close limits (overridable for tests).
+    pub m2bk_max_spectra: usize,
+    pub m2bk_max_peaks: usize,
 }
 
 impl Default for BuilderOptions {
@@ -197,6 +285,9 @@ impl Default for BuilderOptions {
             root_fanout: consts::ROOT_FANOUT,
             root_max: consts::ROOT_MAX,
             strip_mz_slices: consts::STRIP_MZ_SLICES,
+            ms2: Ms2Mode::Top(None),
+            m2bk_max_spectra: consts::M2BK_MAX_SPECTRA,
+            m2bk_max_peaks: consts::M2BK_MAX_PEAKS,
         }
     }
 }
@@ -227,6 +318,13 @@ pub struct BuildSummary {
     pub srcm_invalid: bool,
     /// K3 step 1: phase timings.
     pub timing: BuildTiming,
+    /// MS2 plan: MS2 spectra indexed (M2IX length), blocks written, MS3+ skipped,
+    /// MS1 scans skipped by the scan-type selection, bare MS2 ignored.
+    pub ms2_spectra: u64,
+    pub ms2_blocks: u64,
+    pub ms3plus: u64,
+    pub ms1_skipped: u64,
+    pub ms2_bare: u64,
 }
 
 struct StripScan {
@@ -346,6 +444,45 @@ struct Builder<S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
     t_tiles_s: f64,
     t_compress_s: f64,
     t_write_s: f64,
+    // --- MS2 plan 1.5-1.8 -----------------------------------------------------
+    /// MS1 scans buffered until the kept type key is decided (1.8).
+    ms1_pending: VecDeque<Scan>,
+    ms1_key: Option<String>,
+    ms1_kept: u64,
+    ms1_skipped: u64,
+    ms1_others: BTreeMap<String, u64>,
+    ms1_first_window: Option<[f64; 2]>,
+    /// DDA/DIA decision, made from the first `MS2_DECIDE_BUFFER` MS2 spectra
+    /// with isolation bounds (1.6).
+    ms2_decided: Option<Ms2Acquisition>,
+    ms2_pending: Vec<PendingMs2>,
+    ms2_bounds_seen: usize,
+    /// Whole-run isolation-pair counts, first-seen order (M2WN at finish).
+    ms2_pair_index: HashMap<(u32, u32), usize>,
+    ms2_pair_order: Vec<(u32, u32)>,
+    ms2_pair_count: Vec<u64>,
+    m2ix: Vec<Ms2Record>,
+    m2bk: Vec<Ms2Block>,
+    open_block: Option<OpenBlock>,
+    sids: Vec<NativeId>,
+    ms2_peaks_source: u64,
+    ms2_peaks_stored: u64,
+    ms3plus_seen: u64,
+    ms2_bare_seen: u64,
+    /// MS2 plan 1.3: header generation, +1 for every tail written.
+    generation: u32,
+}
+
+/// One MS2 spectrum held until the DDA/DIA decision is made (MS2 plan 1.6).
+struct PendingMs2 {
+    scan: Scan,
+}
+
+/// The open MS2 peak block (MS2 plan 1.5).
+struct OpenBlock {
+    first_ix: usize,
+    mz: Vec<f64>,
+    intensity: Vec<f32>,
 }
 
 type BoxedProgress = Box<dyn FnMut(u64, u64)>;
@@ -406,6 +543,11 @@ impl<S: ScanSource, K: Sink> BuildSession<S, K> {
     pub fn scans_done(&self) -> u64 {
         self.b.scans.len() as u64
     }
+
+    /// MS2 plan C6: MS2 index records stored so far (for the progress file).
+    pub fn ms2_done(&self) -> u64 {
+        self.b.m2ix.len() as u64
+    }
 }
 
 pub fn build<S: ScanSource, K: Sink, P: FnMut(u64, u64)>(
@@ -425,7 +567,9 @@ pub fn build<S: ScanSource, K: Sink, P: FnMut(u64, u64)>(
 }
 
 impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
-    fn new(source: S, sink: K, options: BuilderOptions, progress: P) -> Self {
+    fn new(mut source: S, sink: K, options: BuilderOptions, progress: P) -> Self {
+        // MS2 plan 1.7: decode MS2 peak arrays only when the mode wants them.
+        source.set_ms2_peaks(options.ms2 != Ms2Mode::Off);
         Builder {
             source,
             sink,
@@ -462,77 +606,195 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             t_tiles_s: 0.0,
             t_compress_s: 0.0,
             t_write_s: 0.0,
+            ms1_pending: VecDeque::new(),
+            ms1_key: None,
+            ms1_kept: 0,
+            ms1_skipped: 0,
+            ms1_others: BTreeMap::new(),
+            ms1_first_window: None,
+            ms2_decided: None,
+            ms2_pending: Vec::new(),
+            ms2_bounds_seen: 0,
+            ms2_pair_index: HashMap::new(),
+            ms2_pair_order: Vec::new(),
+            ms2_pair_count: Vec::new(),
+            m2ix: Vec::new(),
+            m2bk: Vec::new(),
+            open_block: None,
+            sids: Vec::new(),
+            ms2_peaks_source: 0,
+            ms2_peaks_stored: 0,
+            ms3plus_seen: 0,
+            ms2_bare_seen: 0,
+            generation: 0,
         }
     }
 
     /// Pull at most `max_scans` scans. Returns early when a strip has been built
     /// or the input has ended (the final partial strip is built before
-    /// InputEnded) (D5).
+    /// InputEnded) (D5). MS2 plan 1.8: the first `MS1_TYPE_BUFFER` MS1 scans are
+    /// buffered to pick the kept scan-type key; MS2 spectra (1.11) go to the
+    /// MS2 store; MS3+ are counted and ignored.
     fn step(&mut self, max_scans: usize) -> Result<StepStatus, BuildError> {
         for _ in 0..max_scans {
-            let t0 = Instant::now();
+            // Replay buffered MS1 scans first (their type key is already decided).
+            if self.ms1_key.is_some() && !self.ms1_pending.is_empty() {
+                let scan = self.ms1_pending.pop_front().unwrap();
+                if Some(&scan.type_key) != self.ms1_key.as_ref() {
+                    self.count_ms1_skipped(&scan.type_key);
+                    continue;
+                }
+                if self.process_ms1(&scan)? {
+                    return Ok(StepStatus::StripBuilt);
+                }
+                continue;
+            }
+            let t0 = Timer::start();
             let next = self
                 .source
-                .next_scan()
+                .next_spectrum()
                 .map_err(|e| BuildError::Source(e.0.to_string()))?;
-            self.t_read_s += t0.elapsed().as_secs_f64();
+            self.t_read_s += t0.elapsed();
             let scan = match next {
                 None => {
+                    // decide MS1 selection and MS2 DDA/DIA from what was seen
+                    if self.ms1_key.is_none() && !self.ms1_pending.is_empty() {
+                        self.decide_ms1_key();
+                    }
+                    while let Some(scan) = self.ms1_pending.pop_front() {
+                        if Some(&scan.type_key) != self.ms1_key.as_ref() {
+                            self.count_ms1_skipped(&scan.type_key);
+                            continue;
+                        }
+                        self.process_ms1(&scan)?;
+                    }
                     if !self.strip.is_empty() {
                         self.build_strip(None)?;
                     }
+                    self.finish_ms2_input()?;
                     return Ok(StepStatus::InputEnded);
                 }
                 Some(scan) => scan,
             };
-            if let Some(l) = self.last_scan_rt {
-                if scan.rt_seconds <= l {
-                    return Err(BuildError::NotSequential {
-                        spectrum_index: scan.spectrum_index,
-                        rt: scan.rt_seconds,
-                    });
+            match scan.ms_level {
+                1 => {
+                    if self.ms1_key.is_none() {
+                        self.ms1_pending.push_back(scan);
+                        if self.ms1_pending.len() >= consts::MS1_TYPE_BUFFER {
+                            self.decide_ms1_key();
+                        }
+                        continue;
+                    }
+                    if Some(&scan.type_key) != self.ms1_key.as_ref() {
+                        self.count_ms1_skipped(&scan.type_key);
+                        continue;
+                    }
+                    if self.process_ms1(&scan)? {
+                        return Ok(StepStatus::StripBuilt);
+                    }
+                }
+                2 => {
+                    // DECISION (C4): an MS2 with no precursor information at all
+                    // ("bare", e.g. the legacy synth preset) is not indexed.
+                    if scan.ms2.is_none() {
+                        self.ms2_bare_seen += 1;
+                        continue;
+                    }
+                    self.add_ms2(scan)?;
+                }
+                _ => {
+                    self.ms3plus_seen += 1;
                 }
             }
-            if self.last_scan_rt.is_none() {
-                self.rt_min = scan.rt_seconds;
-            }
-            self.last_scan_rt = Some(scan.rt_seconds);
-            self.scans_seen += 1;
-            if scan.mode == SpectrumMode::Profile {
-                self.any_profile = true;
-            }
-            if scan.mode == SpectrumMode::Centroid {
-                self.any_centroid = true;
-            }
-            self.collect_gap_samples(&scan);
+        }
+        Ok(StepStatus::Working)
+    }
 
-            let n = self.filter_and_count(&scan);
-            let would_exceed = !self.strip.is_empty()
-                && (self.strip_points + n > self.options.strip_max_points
-                    || self.strip.len() + 1 > self.options.strip_max_scans);
-            if would_exceed {
-                // finish the current strip; `scan` supplies its last rt_end
-                self.build_strip(Some(scan.rt_seconds))?;
-                let ss = self.take_strip_scan(&scan);
-                if !ss.mz.is_empty() {
-                    self.strip_mz_min = self.strip_mz_min.min(ss.mz[0]);
-                    self.strip_mz_max = self.strip_mz_max.max(ss.mz[ss.mz.len() - 1]);
-                    self.strip_points += ss.mz.len();
-                }
-                self.strip.push(ss);
-                return Ok(StepStatus::StripBuilt);
+    /// The MS1 pipeline for a kept scan. Returns true when a strip was built.
+    fn process_ms1(&mut self, scan: &Scan) -> Result<bool, BuildError> {
+        if let Some(l) = self.last_scan_rt {
+            if scan.rt_seconds <= l {
+                return Err(BuildError::NotSequential {
+                    spectrum_index: scan.spectrum_index,
+                    rt: scan.rt_seconds,
+                });
             }
-            let ss = self.take_strip_scan(&scan);
+        }
+        if self.last_scan_rt.is_none() {
+            self.rt_min = scan.rt_seconds;
+            if self.ms1_first_window.is_none() {
+                self.ms1_first_window = scan.scan_window;
+            }
+        }
+        self.last_scan_rt = Some(scan.rt_seconds);
+        self.scans_seen += 1;
+        self.ms1_kept += 1;
+        if !scan.native_id.is_empty() {
+            self.sids.push(NativeId {
+                spectrum_index: scan.spectrum_index,
+                id: scan.native_id.as_bytes().to_vec(),
+            });
+        }
+        if scan.mode == SpectrumMode::Profile {
+            self.any_profile = true;
+        }
+        if scan.mode == SpectrumMode::Centroid {
+            self.any_centroid = true;
+        }
+        self.collect_gap_samples(scan);
+
+        let n = self.filter_and_count(scan);
+        let would_exceed = !self.strip.is_empty()
+            && (self.strip_points + n > self.options.strip_max_points
+                || self.strip.len() + 1 > self.options.strip_max_scans);
+        if would_exceed {
+            // finish the current strip; `scan` supplies its last rt_end
+            self.build_strip(Some(scan.rt_seconds))?;
+            let ss = self.take_strip_scan(scan);
             if !ss.mz.is_empty() {
-                let lo = ss.mz[0];
-                let hi = ss.mz[ss.mz.len() - 1];
-                self.strip_mz_min = self.strip_mz_min.min(lo);
-                self.strip_mz_max = self.strip_mz_max.max(hi);
+                self.strip_mz_min = self.strip_mz_min.min(ss.mz[0]);
+                self.strip_mz_max = self.strip_mz_max.max(ss.mz[ss.mz.len() - 1]);
                 self.strip_points += ss.mz.len();
             }
             self.strip.push(ss);
+            return Ok(true);
         }
-        Ok(StepStatus::Working)
+        let ss = self.take_strip_scan(scan);
+        if !ss.mz.is_empty() {
+            let lo = ss.mz[0];
+            let hi = ss.mz[ss.mz.len() - 1];
+            self.strip_mz_min = self.strip_mz_min.min(lo);
+            self.strip_mz_max = self.strip_mz_max.max(hi);
+            self.strip_points += ss.mz.len();
+        }
+        self.strip.push(ss);
+        Ok(false)
+    }
+
+    fn count_ms1_skipped(&mut self, key: &str) {
+        self.ms1_skipped += 1;
+        *self.ms1_others.entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    /// 1.8: most common type key among the buffered scans wins; the first seen
+    /// key wins a tie.
+    fn decide_ms1_key(&mut self) {
+        let mut order: Vec<&String> = Vec::new();
+        let mut counts: BTreeMap<&String, u64> = BTreeMap::new();
+        for s in &self.ms1_pending {
+            if !counts.contains_key(&s.type_key) {
+                order.push(&s.type_key);
+            }
+            *counts.entry(&s.type_key).or_insert(0) += 1;
+        }
+        let mut best: Option<(&String, u64)> = None;
+        for k in order {
+            let c = counts[k];
+            if best.is_none_or(|(_, bc)| c > bc) {
+                best = Some((k, c));
+            }
+        }
+        self.ms1_key = Some(best.map(|(k, _)| k.clone()).unwrap_or_default());
     }
 }
 
@@ -593,11 +855,11 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     }
 
     fn build_strip(&mut self, next_rt: Option<f64>) -> Result<(), BuildError> {
-        let t_start = Instant::now();
+        let t_start = Timer::start();
         let comp0 = self.t_compress_s;
         let write0 = self.t_write_s;
         let r = self.build_strip_inner(next_rt);
-        let el = t_start.elapsed().as_secs_f64();
+        let el = t_start.elapsed();
         self.t_tiles_s += el - (self.t_compress_s - comp0) - (self.t_write_s - write0);
         r
     }
@@ -717,9 +979,9 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
                 }
                 let payload = &out.payloads[li];
                 let offset = self.payload_pos;
-                let tw = Instant::now();
+                let tw = Timer::start();
                 self.sink.write_at(offset, payload)?;
-                self.t_write_s += tw.elapsed().as_secs_f64();
+                self.t_write_s += tw.elapsed();
                 self.payload_pos += payload.len() as u64;
                 node.offset = offset;
                 self.nodes.push(node);
@@ -750,13 +1012,13 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     }
 
     fn put_payload(&mut self, raw: &[u8]) -> Result<(u64, u32, u32), BuildError> {
-        let tc = Instant::now();
+        let tc = Timer::start();
         let z = format::compress(raw);
-        self.t_compress_s += tc.elapsed().as_secs_f64();
+        self.t_compress_s += tc.elapsed();
         let offset = self.payload_pos;
-        let tw = Instant::now();
+        let tw = Timer::start();
         self.sink.write_at(offset, &z)?;
-        self.t_write_s += tw.elapsed().as_secs_f64();
+        self.t_write_s += tw.elapsed();
         self.payload_pos += z.len() as u64;
         Ok((offset, z.len() as u32, raw.len() as u32))
     }
@@ -939,6 +1201,8 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         roots: &[usize],
         complete: bool,
     ) -> Result<(u64, u64, u64), BuildError> {
+        // MS2 plan 1.3: 1 for the first tail written, +1 for every later tail.
+        self.generation += 1;
         // BFS order and levels (local; the checkpoint must not change the builder)
         let mut order: Vec<usize> = Vec::with_capacity(self.nodes.len());
         let mut queue: VecDeque<(usize, u16)> = roots.iter().map(|&r| (r, 0u16)).collect();
@@ -999,6 +1263,49 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         };
         let gap_mz = self.gap_mz(spectrum_mode);
 
+        // MS2 plan 1.4/1.8: META additions (all optional keys).
+        let (hint_range, hint_planned) = self.source.acquisition_hint();
+        let acquisition = MetaAcquisition {
+            status: "complete".to_string(),
+            scan_range: hint_range.or(self.ms1_first_window),
+            planned_rt_max: hint_planned,
+        };
+        let ms1_selection = if self.ms1_skipped > 0 {
+            let mut by_count: Vec<(&String, u64)> =
+                self.ms1_others.iter().map(|(k, v)| (k, *v)).collect();
+            by_count.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let others: BTreeMap<String, u64> = by_count
+                .into_iter()
+                .take(10)
+                .map(|(k, c)| (k.clone(), c))
+                .collect();
+            Some(MetaMs1Selection {
+                key: self.ms1_key.clone().unwrap_or_default(),
+                kept: self.ms1_kept,
+                skipped: self.ms1_skipped,
+                others,
+            })
+        } else {
+            None
+        };
+        let ms2_meta = if !self.m2ix.is_empty() {
+            Some(MetaMs2 {
+                acquisition: self.ms2_decided.unwrap_or(Ms2Acquisition::Unknown),
+                peaks: match self.options.ms2 {
+                    Ms2Mode::Off => Ms2PeaksMode::Off,
+                    Ms2Mode::Top(_) => Ms2PeaksMode::Top,
+                    Ms2Mode::All => Ms2PeaksMode::All,
+                },
+                top_n: self.ms2_top_n(),
+                window_mz: consts::MS2_WINDOW_MZ,
+                spectra: self.m2ix.len() as u64,
+                peaks_source: self.ms2_peaks_source,
+                peaks_stored: self.ms2_peaks_stored,
+            })
+        } else {
+            None
+        };
+
         let meta = Meta {
             format_version: consts::FORMAT_VERSION,
             builder: format!("lcms-core {}", env!("CARGO_PKG_VERSION")),
@@ -1028,6 +1335,9 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             grid_h: self.options.grid_h as u32,
             leaf_max_points: self.options.leaf_max_points as u32,
             gap_mz,
+            acquisition: Some(acquisition),
+            ms1_selection,
+            ms2: ms2_meta,
             provisional: if complete {
                 None
             } else {
@@ -1039,19 +1349,30 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         };
 
         // tail sections
+        let mut sids_sorted = self.sids.clone();
+        sids_sorted.sort_unstable_by_key(|s| s.spectrum_index);
+        let windows = self.ms2_window_table();
         let meta_bytes = meta.encode()?;
         let tidx_raw = format::encode_tidx(roots.len() as u32, &records);
-        let tc = Instant::now();
+        let sids_raw = format::encode_sids(&sids_sorted);
+        let m2ix_raw = format::encode_m2ix(&self.m2ix);
+        let m2wn_raw = format::encode_m2wn(&windows);
+        let m2bk_raw = format::encode_m2bk(&self.m2bk);
+        let tc = Timer::start();
         let tidx_z = format::compress(&tidx_raw);
         let scan_raw = format::encode_scans(&self.scans);
         let scan_z = format::compress(&scan_raw);
-        self.t_compress_s += tc.elapsed().as_secs_f64();
+        let sids_z = format::compress(&sids_raw);
+        let m2ix_z = format::compress(&m2ix_raw);
+        let m2wn_z = format::compress(&m2wn_raw);
+        let m2bk_z = format::compress(&m2bk_raw);
+        self.t_compress_s += tc.elapsed();
 
         let tail_offset = self.payload_pos;
         let mut pos = tail_offset;
-        let tw = Instant::now();
+        let tw = Timer::start();
         self.sink.write_at(pos, &meta_bytes)?;
-        let dir = vec![
+        let mut dir = vec![
             DirEntry {
                 tag: TAG_META,
                 encoding: ENCODING_RAW,
@@ -1078,9 +1399,36 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         self.sink.write_at(pos, &tidx_z)?;
         pos += tidx_z.len() as u64;
         self.sink.write_at(pos, &scan_z)?;
-        self.t_write_s += tw.elapsed().as_secs_f64();
+        self.t_write_s += tw.elapsed();
         pos += scan_z.len() as u64;
-        let mut dir = dir;
+        // MS2 plan 1.5: SIDS, M2IX, M2WN, M2BK after SCAN, before SRCM; only
+        // when they hold anything (files without MS2 stay as before).
+        let mut extra: Vec<([u8; 4], &[u8], &[u8])> = Vec::new();
+        if !sids_sorted.is_empty() {
+            extra.push((TAG_SIDS, &sids_z, &sids_raw));
+        }
+        if !self.m2ix.is_empty() {
+            extra.push((TAG_M2IX, &m2ix_z, &m2ix_raw));
+        }
+        if !windows.is_empty() {
+            extra.push((TAG_M2WN, &m2wn_z, &m2wn_raw));
+        }
+        if !self.m2bk.is_empty() {
+            extra.push((TAG_M2BK, &m2bk_z, &m2bk_raw));
+        }
+        let tw2 = Timer::start();
+        for (tag, z, raw) in &extra {
+            self.sink.write_at(pos, z)?;
+            dir.push(DirEntry {
+                tag: *tag,
+                encoding: ENCODING_ZLIB,
+                offset: pos,
+                length: z.len() as u64,
+                raw_length: raw.len() as u64,
+            });
+            pos += z.len() as u64;
+        }
+        self.t_write_s += tw2.elapsed();
         // K2b part C: SRCM is written only in the final (complete) tail.
         if complete {
             if let Some(srcm) = &self.srcm {
@@ -1111,6 +1459,8 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             file_length,
             flags: if complete { FLAG_BUILD_COMPLETE } else { 0 },
             tail_offset,
+            generation: self.generation,
+            dir_crc32: format::crc32(&dir_bytes),
         };
         self.sink.write_at(0, &header.encode())?;
 
@@ -1137,6 +1487,8 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         if self.scans.is_empty() || self.point_count == 0 {
             return Err(BuildError::NoMs1Data);
         }
+        // MS2 plan 1.5: the last open peak block closes in finish().
+        self.finish_ms2_input()?;
         // K2b part C: ask the source for its metadata once. Never fail the
         // build over it: text that is not a JSON object is skipped.
         self.srcm = None;
@@ -1178,6 +1530,11 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
                 compress_s: self.t_compress_s,
                 write_s: self.t_write_s,
             },
+            ms2_spectra: self.m2ix.len() as u64,
+            ms2_blocks: self.m2bk.len() as u64,
+            ms3plus: self.ms3plus_seen,
+            ms1_skipped: self.ms1_skipped,
+            ms2_bare: self.ms2_bare_seen,
         })
     }
 
@@ -1189,6 +1546,307 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         s.sort_by(|a, b| a.total_cmp(b));
         let median = s[s.len() / 2] as f64;
         5.0 * median
+    }
+}
+
+// --- MS2 store (MS2 plan 1.5-1.7) ------------------------------------------------
+
+impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
+    /// Index one MS2 spectrum. Peaks are buffered until the DDA/DIA decision,
+    /// then filtered and appended to the open peak block.
+    fn add_ms2(&mut self, scan: Scan) -> Result<(), BuildError> {
+        let info = scan.ms2.unwrap();
+        let decoded = !scan.mz.is_empty();
+        if decoded {
+            self.ms2_peaks_source += scan.mz.len() as u64;
+        }
+        if info.iso_lo.is_finite() && info.iso_hi.is_finite() {
+            self.ms2_bounds_seen += 1;
+            self.count_pair(info.iso_lo as f32, info.iso_hi as f32);
+        }
+        if self.ms2_decided.is_none() {
+            self.ms2_pending.push(PendingMs2 { scan });
+            if self.ms2_bounds_seen >= consts::MS2_DECIDE_BUFFER {
+                self.decide_ms2()?;
+            }
+            return Ok(());
+        }
+        self.emit_ms2(scan, info)
+    }
+
+    fn count_pair(&mut self, lo: f32, hi: f32) {
+        let key = (lo.to_bits(), hi.to_bits());
+        let idx = match self.ms2_pair_index.get(&key) {
+            Some(&i) => i,
+            None => {
+                let i = self.ms2_pair_order.len();
+                self.ms2_pair_order.push(key);
+                self.ms2_pair_count.push(0);
+                self.ms2_pair_index.insert(key, i);
+                i
+            }
+        };
+        self.ms2_pair_count[idx] += 1;
+    }
+
+    /// 1.6: round bounds to 0.01 m/z; DIA when (w <= 1000 and every pair
+    /// occurs >= 3 times) or (n / w >= 5); no bounds at all -> Unknown.
+    fn decide_ms2(&mut self) -> Result<(), BuildError> {
+        let mut round: HashMap<(i64, i64), u32> = HashMap::new();
+        let mut n = 0usize;
+        for p in &self.ms2_pending {
+            let info = p.scan.ms2.unwrap();
+            if info.iso_lo.is_finite() && info.iso_hi.is_finite() {
+                n += 1;
+                *round
+                    .entry((
+                        (info.iso_lo * 100.0).round() as i64,
+                        (info.iso_hi * 100.0).round() as i64,
+                    ))
+                    .or_insert(0) += 1;
+            }
+        }
+        let w = round.len();
+        let acq = if n == 0 || w == 0 {
+            Ms2Acquisition::Unknown
+        } else if (w <= 1000 && round.values().all(|c| *c >= 3)) || n / w >= 5 {
+            Ms2Acquisition::Dia
+        } else {
+            Ms2Acquisition::Dda
+        };
+        self.ms2_decided = Some(acq);
+        let pending = std::mem::take(&mut self.ms2_pending);
+        for p in pending {
+            let info = p.scan.ms2.unwrap();
+            self.emit_ms2(p.scan, info)?;
+        }
+        Ok(())
+    }
+
+    /// Effective per-window peak cap: explicit `top:N`, else 50 for DIA and
+    /// 20 for DDA/unknown (1.7).
+    fn ms2_top_n(&self) -> Option<u32> {
+        match self.options.ms2 {
+            Ms2Mode::Off => None,
+            Ms2Mode::All => None,
+            Ms2Mode::Top(Some(n)) => Some(n),
+            Ms2Mode::Top(None) => Some(match self.ms2_decided {
+                Some(Ms2Acquisition::Dia) => 50,
+                _ => 20,
+            }),
+        }
+    }
+
+    /// 1.7: drop zero-intensity peaks; top N per 100 m/z window (ties: lower
+    /// m/z wins), output in m/z order. Input is m/z-ascending from the reader.
+    fn filter_ms2_peaks(&self, mz: &[f64], intensity: &[f32]) -> Option<(Vec<f64>, Vec<f32>)> {
+        match self.options.ms2 {
+            Ms2Mode::Off => None,
+            Ms2Mode::All => {
+                let mut m = Vec::new();
+                let mut i = Vec::new();
+                for (&x, &v) in mz.iter().zip(intensity.iter()) {
+                    if v != 0.0 {
+                        m.push(x);
+                        i.push(v);
+                    }
+                }
+                Some((m, i))
+            }
+            Ms2Mode::Top(_) => {
+                let top_n = self.ms2_top_n().unwrap_or(20) as usize;
+                let window_mz = consts::MS2_WINDOW_MZ;
+                // window index -> peak indices; keep top_n by (intensity desc,
+                // m/z asc) per window
+                let mut groups: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+                for (k, (&x, &v)) in mz.iter().zip(intensity.iter()).enumerate() {
+                    if v == 0.0 {
+                        continue;
+                    }
+                    groups
+                        .entry((x / window_mz).floor() as i64)
+                        .or_default()
+                        .push(k);
+                }
+                let mut keep: Vec<usize> = Vec::new();
+                for idxs in groups.values() {
+                    if idxs.len() <= top_n {
+                        keep.extend(idxs);
+                    } else {
+                        let mut sorted = idxs.clone();
+                        sorted.sort_by(|&a, &b| {
+                            intensity[b]
+                                .total_cmp(&intensity[a])
+                                .then_with(|| mz[a].total_cmp(&mz[b]))
+                        });
+                        keep.extend(sorted.into_iter().take(top_n));
+                    }
+                }
+                keep.sort_unstable();
+                let m: Vec<f64> = keep.iter().map(|&k| mz[k]).collect();
+                let i: Vec<f32> = keep.iter().map(|&k| intensity[k]).collect();
+                Some((m, i))
+            }
+        }
+    }
+
+    /// Write one MS2 index record and append its (filtered) peaks to the open
+    /// peak block.
+    fn emit_ms2(&mut self, scan: Scan, info: crate::mzml::Ms2Info) -> Result<(), BuildError> {
+        let peaks = if scan.mz.is_empty() {
+            None
+        } else {
+            self.filter_ms2_peaks(&scan.mz, &scan.intensity)
+        };
+        // close the open block before this spectrum when a limit is reached
+        if let Some(open) = &self.open_block {
+            let spectra = self.m2ix.len() - open.first_ix;
+            if spectra >= self.options.m2bk_max_spectra
+                || open.mz.len() >= self.options.m2bk_max_peaks
+            {
+                self.close_ms2_block()?;
+            }
+        }
+        let mut flags = 0u8;
+        if scan.mode == SpectrumMode::Centroid {
+            flags |= MS2_FLAG_CENTROID;
+        }
+        if info.precursor_is_target {
+            flags |= MS2_FLAG_TARGET;
+        }
+        let rec = Ms2Record {
+            rt: scan.rt_seconds,
+            precursor_mz: info.precursor_mz,
+            iso_lo: info.iso_lo as f32,
+            iso_hi: info.iso_hi as f32,
+            spectrum_index: scan.spectrum_index,
+            parent_index: if info.parent_index == u32::MAX {
+                MS2_NO_PARENT
+            } else {
+                info.parent_index
+            },
+            window: MS2_NO_WINDOW, // filled when the tail is written (DIA)
+            charge: info.charge.min(255) as u8,
+            flags,
+            block: MS2_NO_BLOCK,
+            first_peak: 0,
+            n_peaks: 0,
+            collision_energy: info.collision_energy as f32,
+            precursor_intensity: info.precursor_intensity as f32,
+        };
+        let ix = self.m2ix.len();
+        self.m2ix.push(rec);
+        if !scan.native_id.is_empty() {
+            let mut id = scan.native_id.as_bytes().to_vec();
+            id.truncate(consts::SIDS_MAX_ID_BYTES);
+            self.sids.push(NativeId {
+                spectrum_index: scan.spectrum_index,
+                id,
+            });
+        }
+        let Some((mz, intensity)) = peaks else {
+            return Ok(());
+        };
+        let open = self.open_block.get_or_insert(OpenBlock {
+            first_ix: ix,
+            mz: Vec::new(),
+            intensity: Vec::new(),
+        });
+        let first_peak = open.mz.len() as u32;
+        let n_peaks = mz.len() as u32;
+        open.mz.extend_from_slice(&mz);
+        open.intensity.extend_from_slice(&intensity);
+        debug_assert!(self.m2ix.len() - open.first_ix <= self.options.m2bk_max_spectra);
+        self.ms2_peaks_stored += n_peaks as u64;
+        let rec = &mut self.m2ix[ix];
+        rec.first_peak = first_peak;
+        rec.n_peaks = n_peaks;
+        Ok(())
+    }
+
+    /// Write the open block's payload (interleaved with tile payloads) and
+    /// point its M2IX records at it.
+    fn close_ms2_block(&mut self) -> Result<(), BuildError> {
+        let Some(open) = self.open_block.take() else {
+            return Ok(());
+        };
+        if open.first_ix >= self.m2ix.len() {
+            return Ok(()); // no spectra in the block
+        }
+        let raw_len = open.mz.len() * 8 + open.intensity.len() * 4;
+        let mut raw = Vec::with_capacity(raw_len);
+        for v in &open.mz {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in &open.intensity {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let (offset, length, raw_length) = self.put_payload(&raw)?;
+        let spectrum_count = (self.m2ix.len() - open.first_ix) as u32;
+        let peak_count = open.mz.len() as u32;
+        debug_assert_eq!(open.mz.len(), open.intensity.len());
+        debug_assert!((spectrum_count as usize) <= self.options.m2bk_max_spectra);
+        let block_ix = self.m2bk.len() as u32;
+        for rec in &mut self.m2ix[open.first_ix..open.first_ix + spectrum_count as usize] {
+            rec.block = block_ix;
+            rec.flags |= MS2_FLAG_PEAKS;
+        }
+        self.m2bk.push(Ms2Block {
+            offset,
+            length,
+            raw_length,
+            first_spectrum: open.first_ix as u32,
+            spectrum_count,
+            peak_count,
+            encoding: 1, // zlib
+        });
+        Ok(())
+    }
+
+    /// Input ended: decide from whatever was buffered, emit it, close the last
+    /// open block (1.5: "the last open block is closed in finish()").
+    fn finish_ms2_input(&mut self) -> Result<(), BuildError> {
+        if self.ms2_decided.is_none() && !self.ms2_pending.is_empty() {
+            self.decide_ms2()?;
+        } else if self.ms2_decided.is_none() {
+            self.ms2_decided = Some(Ms2Acquisition::Unknown);
+        }
+        self.close_ms2_block()
+    }
+
+    /// 1.5: DIA window table from the whole run's pairs (count >= 3, first-seen
+    /// order, cap 4096), sorted by lo; also fills every record's `window`.
+    fn ms2_window_table(&mut self) -> Vec<DiaWindow> {
+        if self.ms2_decided != Some(Ms2Acquisition::Dia) {
+            return Vec::new();
+        }
+        let mut chosen: Vec<(u32, u32)> = Vec::new();
+        for (i, &key) in self.ms2_pair_order.iter().enumerate() {
+            if self.ms2_pair_count[i] >= 3 && chosen.len() < 4096 {
+                chosen.push(key);
+            }
+        }
+        chosen.sort_by(|a, b| {
+            f32::from_bits(a.0)
+                .total_cmp(&f32::from_bits(b.0))
+                .then_with(|| f32::from_bits(a.1).total_cmp(&f32::from_bits(b.1)))
+        });
+        let index: HashMap<(u32, u32), u16> = chosen
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (*k, i as u16))
+            .collect();
+        for rec in &mut self.m2ix {
+            let key = (rec.iso_lo.to_bits(), rec.iso_hi.to_bits());
+            rec.window = index.get(&key).copied().unwrap_or(MS2_NO_WINDOW);
+        }
+        chosen
+            .iter()
+            .map(|&(lo, hi)| DiaWindow {
+                lo: f32::from_bits(lo) as f64,
+                hi: f32::from_bits(hi) as f64,
+            })
+            .collect()
     }
 }
 /// K3 step 3: the context for building one strip slice without touching the
@@ -1479,6 +2137,21 @@ fn root_hi(lo: f64, hi: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::synth::{self, SynthParams};
+
+    /// MS2 plan 1.3: `generation` counts every tail write, so checkpointed
+    /// and uncheckpointed builds differ in those four header bytes by design.
+    /// Everything else must be byte-identical.
+    fn assert_same_except_generation(a: &[u8], b: &[u8]) {
+        assert_eq!(a.len(), b.len(), "file lengths differ");
+        let mut x = a.to_vec();
+        let mut y = b.to_vec();
+        x[56..60].fill(0);
+        y[56..60].fill(0);
+        if x != y {
+            let first = (0..x.len()).find(|&i| x[i] != y[i]).unwrap();
+            panic!("files differ at byte {first} (outside the generation field)");
+        }
+    }
 
     fn build_from_synth(
         params: &SynthParams,
@@ -2129,14 +2802,12 @@ mod tests {
             crate::reader::LcmsFile::open(crate::reader::MemSource::new(snap0.clone())).is_err()
         );
 
-        // checkpoint twice in a row: byte-identical writes
+        // checkpoint twice in a row: byte-identical writes apart from the
+        // generation counter (MS2 plan 1.3 counts every tail write)
         let before = session.b.sink.bytes[..ck.file_length as usize].to_vec();
         let ck2 = session.checkpoint().unwrap();
         let after = &session.b.sink.bytes[..ck2.file_length as usize];
-        assert_eq!(
-            before, after,
-            "a second checkpoint without a strip rewrote bytes"
-        );
+        assert_same_except_generation(&before, after);
         assert_eq!(ck2.tail_offset, ck.tail_offset);
         assert_eq!(ck2.file_length, ck.file_length);
 
@@ -2255,10 +2926,7 @@ mod tests {
                 prev_tiles = Some(recs);
             }
             let (ck_summary, ck_sink) = session.finish_with_sink().unwrap();
-            assert_eq!(
-                plain_sink.bytes, ck_sink.bytes,
-                "checkpoints changed the final file"
-            );
+            assert_same_except_generation(&plain_sink.bytes, &ck_sink.bytes);
             assert_eq!(plain_summary.scan_count, ck_summary.scan_count);
             assert_eq!(plain_summary.point_count, ck_summary.point_count);
             assert_eq!(plain_summary.tile_count, ck_summary.tile_count);
@@ -2289,10 +2957,7 @@ mod tests {
             session.checkpoint().unwrap();
         }
         let (ck_summary, ck_sink) = session.finish_with_sink().unwrap();
-        assert_eq!(
-            plain_sink.bytes, ck_sink.bytes,
-            "checkpoints changed the file"
-        );
+        assert_same_except_generation(&plain_sink.bytes, &ck_sink.bytes);
         assert_eq!(plain_summary.scan_count, ck_summary.scan_count);
         assert_eq!(plain_summary.tile_count, ck_summary.tile_count);
         assert_eq!(plain_summary.file_length, ck_summary.file_length);
@@ -2437,7 +3102,7 @@ mod tests {
         let meta_text = r#"{"source_format":"ThermoRaw","raw_file":"a.raw"}"#;
         let mut stream: Vec<u8> = Vec::new();
         {
-            let mut w = ScanStreamWriter::new(&mut stream, 0).unwrap();
+            let mut w = ScanStreamWriter::new(&mut stream, 0, false).unwrap();
             w.write_metadata(meta_text).unwrap();
             for s in &scans {
                 w.write_scan(s).unwrap();
@@ -2462,7 +3127,7 @@ mod tests {
         let scans = mzml_scans();
         let mut stream: Vec<u8> = Vec::new();
         {
-            let mut w = ScanStreamWriter::new(&mut stream, 0).unwrap();
+            let mut w = ScanStreamWriter::new(&mut stream, 0, false).unwrap();
             for s in &scans {
                 w.write_scan(s).unwrap();
             }
@@ -2493,6 +3158,11 @@ mod tests {
                 mode: sc.mode,
                 mz: sc.mz,
                 intensity: sc.intensity,
+                ms_level: 1,
+                native_id: format!("scan={}", i + 1),
+                type_key: String::new(),
+                scan_window: None,
+                ms2: None,
             })
             .collect()
     }
@@ -2525,5 +3195,290 @@ mod tests {
         assert!(summary.srcm_invalid, "the build must flag the bad text");
         let f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink.bytes)).unwrap();
         assert!(f.srcm.is_none(), "no SRCM section for invalid metadata");
+    }
+
+    // --- C4: MS2 store tests (MS2 plan 1.5-1.8) -------------------------------
+
+    fn ms2_opts(ms2: Ms2Mode) -> BuilderOptions {
+        BuilderOptions {
+            ms2,
+            ..Default::default()
+        }
+    }
+
+    fn ms2_file(
+        preset: impl Fn() -> synth::SynthParams,
+        ms2: Ms2Mode,
+    ) -> crate::reader::LcmsFile<crate::reader::MemSource> {
+        let (bytes, _) =
+            build_from_synth(&preset(), &synth::WriteOptions::default(), ms2_opts(ms2));
+        crate::reader::LcmsFile::open(crate::reader::MemSource::new(bytes)).unwrap()
+    }
+
+    /// (mz, intensity) peaks of every M2IX record, via their blocks.
+    fn ms2_peaks_of(
+        f: &mut crate::reader::LcmsFile<crate::reader::MemSource>,
+    ) -> Vec<(Vec<f64>, Vec<f32>)> {
+        let m2ix = f.m2ix.clone().unwrap();
+        let mut out = Vec::with_capacity(m2ix.len());
+        for rec in &m2ix {
+            if rec.flags & MS2_FLAG_PEAKS == 0 {
+                out.push((Vec::new(), Vec::new()));
+                continue;
+            }
+            let (mz, ints) = f.read_ms2_block(rec.block as usize).unwrap();
+            let a = rec.first_peak as usize;
+            let n = rec.n_peaks as usize;
+            out.push((mz[a..a + n].to_vec(), ints[a..a + n].to_vec()));
+        }
+        out
+    }
+
+    fn ms2_presets() -> (synth::SynthParams, synth::SynthParams) {
+        (synth::presets::small_dda(), synth::presets::small_dia())
+    }
+
+    #[test]
+    fn ms2_dda_default_index_and_peak_filter() {
+        let (preset, _) = ms2_presets();
+        let mut f = ms2_file(|| preset.clone(), Ms2Mode::Top(None));
+        let m = f.meta.ms2.clone().expect("ms2 meta");
+        assert_eq!(m.acquisition, Ms2Acquisition::Dda);
+        assert_eq!(m.top_n, Some(20));
+        assert_eq!(m.window_mz, 100.0);
+        assert_eq!(m.spectra, 1500);
+        assert_eq!(f.m2ix.as_ref().unwrap().len(), 1500);
+        assert!(f.m2wn.is_none(), "no window table for DDA");
+
+        // native IDs round-trip through SIDS for every spectrum
+        let sids = f.sids.clone().unwrap();
+        assert_eq!(sids.len(), 1800);
+        for s in &sids {
+            assert_eq!(
+                String::from_utf8(s.id.clone()).unwrap(),
+                format!(
+                    "controllerType=0 controllerNumber=1 scan={}",
+                    s.spectrum_index + 1
+                )
+            );
+        }
+
+        let m2ix = f.m2ix.clone().unwrap();
+        let peaks = ms2_peaks_of(&mut f);
+        assert_eq!(peaks.len(), 1500);
+        let stored: u64 = peaks.iter().map(|p| p.0.len() as u64).sum();
+        assert_eq!(stored, m.peaks_stored);
+        assert!(
+            m.peaks_stored < m.peaks_source,
+            "top filter must drop peaks"
+        );
+        for (i, (mz, ints)) in peaks.iter().enumerate() {
+            assert_eq!(mz.len(), m2ix[i].n_peaks as usize);
+            assert!(ints.iter().all(|v| *v != 0.0), "record {i} kept a zero");
+            if let Some(w) = mz.windows(2).find(|w| w[1] <= w[0]) {
+                panic!("record {i}: m/z not ascending: {w:?}");
+            }
+            let mut per_window: std::collections::BTreeMap<i64, usize> = Default::default();
+            for x in mz.iter() {
+                *per_window.entry((*x / 100.0).floor() as i64).or_default() += 1;
+            }
+            if let Some((&w, &n)) = per_window.iter().max_by_key(|(_, n)| **n) {
+                assert!(n <= 20, "record {i}: {n} peaks in window {w}");
+            }
+        }
+
+        // the most intense peak of each source spectrum survives: compare with
+        // --ms2 all, whose records cover the same source spectra in the same order
+        let (preset, _) = ms2_presets();
+        let mut f_all = ms2_file(|| preset.clone(), Ms2Mode::All);
+        let m_all = f_all.meta.ms2.clone().unwrap();
+        assert_eq!(m_all.top_n, None);
+        assert_eq!(m_all.peaks_stored, m.peaks_source);
+        let peaks_all = ms2_peaks_of(&mut f_all);
+        assert_eq!(peaks_all.len(), 1500);
+        for i in 0..1500 {
+            let src = peaks_all[i].1.iter().copied().fold(0.0f32, f32::max);
+            let kept = peaks[i].1.iter().copied().fold(0.0f32, f32::max);
+            assert_eq!(kept, src, "record {i}: brightest source peak lost");
+        }
+    }
+
+    #[test]
+    fn ms2_off_writes_m2ix_and_sids_but_no_blocks() {
+        let (preset, _) = ms2_presets();
+        let f = ms2_file(|| preset.clone(), Ms2Mode::Off);
+        let tags: Vec<[u8; 4]> = f.dir.iter().map(|e| e.tag).collect();
+        assert!(tags.contains(&format::TAG_M2IX));
+        assert!(tags.contains(&format::TAG_SIDS));
+        assert!(!tags.contains(&format::TAG_M2BK));
+        assert!(!tags.contains(&format::TAG_M2WN));
+        assert!(f.m2bk.is_none());
+        let m = f.meta.ms2.clone().unwrap();
+        assert_eq!(m.peaks, Ms2PeaksMode::Off);
+        assert_eq!(m.top_n, None);
+        assert_eq!(m.spectra, 1500);
+        for rec in f.m2ix.as_ref().unwrap() {
+            assert_eq!(rec.n_peaks, 0);
+            assert_eq!(rec.flags & MS2_FLAG_PEAKS, 0);
+            assert_eq!(rec.block, MS2_NO_BLOCK);
+        }
+    }
+
+    #[test]
+    fn ms2_dia_windows_and_record_links() {
+        let (mut preset, _) = ms2_presets();
+        preset.ms2_kind = synth::Ms2Kind::Dia;
+        let f = ms2_file(|| preset.clone(), Ms2Mode::Top(None));
+        let m = f.meta.ms2.clone().unwrap();
+        assert_eq!(m.acquisition, Ms2Acquisition::Dia);
+        assert_eq!(m.top_n, Some(50));
+        assert_eq!(m.spectra, 6000);
+        let wn = f.m2wn.clone().unwrap();
+        assert_eq!(wn.len(), 20);
+        for (i, w) in wn.iter().enumerate() {
+            assert_eq!(w.lo, 400.0 + 20.0 * i as f64);
+            assert_eq!(w.hi, w.lo + 20.0);
+        }
+        for (i, rec) in f.m2ix.clone().unwrap().iter().enumerate() {
+            assert_ne!(rec.window, MS2_NO_WINDOW, "record {i} has no window");
+            let w = &wn[rec.window as usize];
+            assert!(
+                (f64::from(rec.iso_lo) - w.lo).abs() < 1e-3
+                    && (f64::from(rec.iso_hi) - w.hi).abs() < 1e-3,
+                "record {i}: window {} is [{}, {}] not [{}, {}]",
+                rec.window,
+                w.lo,
+                w.hi,
+                rec.iso_lo,
+                rec.iso_hi
+            );
+        }
+        // every window carries many spectra
+        let mut counts = vec![0u32; 20];
+        for rec in f.m2ix.as_ref().unwrap() {
+            counts[rec.window as usize] += 1;
+        }
+        assert!(counts.iter().all(|c| *c >= 3), "{counts:?}");
+    }
+
+    #[test]
+    fn ms2_ms1_selection_for_mixed_polarity() {
+        let (_bytes, summary) = build_from_synth(
+            &synth::presets::small_mixed(),
+            &synth::WriteOptions::default(),
+            ms2_opts(Ms2Mode::Top(None)),
+        );
+        assert_eq!(summary.scan_count, 150);
+        assert_eq!(summary.ms1_skipped, 150);
+        let f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(_bytes)).unwrap();
+        let sel = f.meta.ms1_selection.clone().expect("ms1_selection");
+        assert_eq!(sel.kept, 150);
+        assert_eq!(sel.skipped, 150);
+        assert_eq!(f.scans.len(), 150);
+        assert_eq!(f.meta.scan_count, 150);
+        assert_eq!(sel.others.len(), 1);
+        assert_eq!(sel.others.values().sum::<u64>(), 150);
+        assert!(f.m2ix.is_none(), "small_mixed has no MS2");
+    }
+
+    #[test]
+    fn ms2_absent_sections_and_payload_identity_vs_c2() {
+        let (bytes, _) = build_from_synth(
+            &synth::presets::small(),
+            &synth::WriteOptions::default(),
+            ms2_opts(Ms2Mode::Top(None)),
+        );
+        let f =
+            crate::reader::LcmsFile::open(crate::reader::MemSource::new(bytes.clone())).unwrap();
+        let tags: Vec<[u8; 4]> = f.dir.iter().map(|e| e.tag).collect();
+        assert!(!tags.contains(&format::TAG_M2IX));
+        assert!(!tags.contains(&format::TAG_M2BK));
+        assert!(!tags.contains(&format::TAG_M2WN));
+        assert!(tags.contains(&format::TAG_SIDS));
+        // the bare legacy MS2 spectra are counted but not indexed
+        assert_eq!(f.meta.ms2, None);
+        assert!(f.sids.as_ref().unwrap().len() == f.scans.len());
+        let baseline_path = format!(
+            "{}/../../testdata/out/baseline_small_c2.lcms",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let base = match std::fs::read(&baseline_path) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!("not run: {baseline_path} missing (C2 baseline build)");
+                return;
+            }
+        };
+        let new_tail = f.header.tail_offset as usize;
+        let base_file =
+            crate::reader::LcmsFile::open(crate::reader::MemSource::new(base.clone())).unwrap();
+        let base_tail = base_file.header.tail_offset as usize;
+        assert_eq!(
+            bytes[consts::HEADER_SIZE..new_tail],
+            base[consts::HEADER_SIZE..base_tail],
+            "MS2 work changed tile payload bytes"
+        );
+    }
+
+    #[test]
+    fn checkpointed_small_dda_matches_and_provisional_blocks_are_closed() {
+        let mzml = synth::generate(&synth::presets::small_dda());
+        let mut buf = Vec::new();
+        synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
+        // small block cap so mid-build checkpoints actually list closed blocks
+        let opts = BuilderOptions {
+            m2bk_max_spectra: 50,
+            ..opts_with_strips(buf.len(), 10)
+        };
+
+        let (plain_summary, plain_sink) = build(
+            MzmlReader::new(&buf[..]).unwrap(),
+            VecSink::default(),
+            &opts,
+            &mut |_b, _s| {},
+        )
+        .unwrap();
+        assert_eq!(plain_summary.ms2_spectra, 1500);
+        assert_eq!(plain_summary.ms2_blocks, 30);
+
+        let mut session =
+            BuildSession::new(MzmlReader::new(&buf[..]).unwrap(), VecSink::default(), opts);
+        let mut saw_checkpoint_ms2 = false;
+        loop {
+            let st = session.step(usize::MAX).unwrap();
+            if st == StepStatus::InputEnded {
+                break;
+            }
+            let ck = session.checkpoint().unwrap();
+            let (mut f, _) = checkpoint_tiles(&session.b.sink.bytes[..ck.file_length as usize]);
+            assert!(crate::verify::verify_structure(&mut f).is_empty());
+            if let Some(m2bk) = &f.m2bk {
+                assert!(!m2bk.is_empty(), "a mid-build tail must list closed blocks");
+                saw_checkpoint_ms2 = true;
+                let m2ix = f.m2ix.clone().unwrap();
+                let mut covered = 0usize;
+                for (i, b) in m2bk.iter().enumerate() {
+                    let start = b.first_spectrum as usize;
+                    let end = start + b.spectrum_count as usize;
+                    for rec in &m2ix[start..end] {
+                        assert_eq!(rec.block, i as u32);
+                        assert_ne!(rec.flags & MS2_FLAG_PEAKS, 0);
+                    }
+                    covered += end - start;
+                }
+                // M2IX records past the covered prefix have peaks only for pending
+                // (decided) spectra buffered in this strip - and none of those may
+                // claim a block.
+                for rec in &m2ix[covered..] {
+                    assert_eq!(rec.block, MS2_NO_BLOCK);
+                    assert_eq!(rec.flags & MS2_FLAG_PEAKS, 0);
+                }
+            }
+        }
+        assert!(saw_checkpoint_ms2);
+        let (ck_summary, ck_sink) = session.finish_with_sink().unwrap();
+        assert_same_except_generation(&plain_sink.bytes, &ck_sink.bytes);
+        assert_eq!(ck_summary.ms2_spectra, 1500);
+        assert_eq!(ck_summary.scan_count, 300);
     }
 }

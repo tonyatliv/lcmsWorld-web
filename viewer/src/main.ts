@@ -14,6 +14,16 @@ import {
 } from "./annotations/companion.ts";
 import { loadSettings, saveSettings, settings, subscribe, type AppSettings } from "./ui/settings.ts";
 import { buildMenuBar, type MenuItem } from "./ui/menu.ts";
+import { attachSpectrumPane, type PaneHandle, type PaneMode } from "./ui/spectrumPane.ts";
+import { MS2_FLAG_PEAKS, type Ms2Index } from "./format/ms2.ts";
+import { placeBySpectrum } from "./annotations/place.ts";
+import { boxSelect, nearestSpectrum, reachFor, stepSpectrum } from "./ms2/select.ts";
+import { averageSpectra } from "./ms2/average.ts";
+import type { PaneSpectrum } from "./ui/spectrumPane.ts";
+import { HIGHLIGHT } from "./ui/theme.ts";
+import { visibleRegion } from "./ui/axes.ts";
+import { MS2_DOT_CAP, visibleMs2Count, visibleMs2Points } from "./ms2/dots.ts";
+import type { Ms2Data } from "./format/open.ts";
 import { showDialog, type DialogButton } from "./ui/dialog.ts";
 import {
   applyTheme,
@@ -27,6 +37,8 @@ import {
   makeTransform,
   mzToWorld,
   rtToWorld,
+  worldToMz,
+  worldToRt,
   stretchScale,
   type WorldTransform,
 } from "./coords.ts";
@@ -37,6 +49,7 @@ import { metaText } from "./format/meta.ts";
 import { openFile, type LcmsFile, type OpenOptions } from "./format/open.ts";
 import type { Meta } from "./format/meta.ts";
 import { BlobSource, HttpRangeSource, PortSource, type ByteSource } from "./io/ByteSource.ts";
+import { Ms2BlockFetcher } from "./io/ms2Fetch.ts";
 import { parseServerConfig, serverReadUrl, type ServerConfig } from "./server/link.ts";
 import { ExactRenderer, type TileBuffers } from "./render/ExactRenderer.ts";
 import { GridRenderer, tOf, type GridUniforms } from "./render/GridRenderer.ts";
@@ -135,6 +148,8 @@ const state = {
   pixelProbe: null as null | { samples: [number, number][] },
   pixelProbeResult: null as null | Uint8Array,
   minWidthOff: false, // F10 debug flag: disables the per-depth minimum width
+  ms2Avail: false, // V3: the open file has an M2IX with stored peaks
+  ms2Sel: [] as number[], // V4: selected MS2 index rows
   frame: 0,
   lastDraw: [] as number[],
   prevRefined: new Set<number>(),
@@ -535,6 +550,81 @@ function render(): void {
     viewH: canvas.clientHeight,
   });
   lastAxesLayout = layout;
+  lastT = t;
+  lastVp = vp;
+
+  // MS2 view 1.4: ground boxes + precursor markers for the selection,
+  // drawn with the ground line program after the grid, before the tiles.
+  if (state.ms2Avail && ms2Data && state.ms2Sel.length) {
+    const verts = ms2SelVertices(ms2Data.index, state.ms2Sel, vm, t, state.target, state.ui.sy);
+    if (verts.length > 0) {
+      if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
+      state.gridLines.draw(vp, verts, parseHex(HIGHLIGHT), 0.85);
+    }
+  }
+
+  // MS2 view 1.1 item 5: precursor dots (DDA) / DIA window edge lines.
+  if (state.ms2Avail && ms2Data && settings().ms2Dots) {
+    const region = visibleRegion({
+      meta: vm,
+      camera: state.camera,
+      transform: t,
+      target: state.target,
+      vp,
+      viewW: canvas.clientWidth,
+      viewH: canvas.clientHeight,
+    });
+    if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
+    const acq = vm.ms2?.acquisition ?? "unknown";
+    if (acq === "dda" || acq === "unknown") {
+      const n = visibleMs2Count(ms2Data.index, region);
+      lastMs2DotCount = n <= MS2_DOT_CAP ? n : 0;
+      if (lastMs2DotCount > 0) {
+        const pts = visibleMs2Points(ms2Data.index, region);
+        const hw = (region.mz1 - region.mz0) / 400;
+        const ht = (region.rt1 - region.rt0) / 400;
+        const verts = new Float32Array(pts.length * 12);
+        let o = 0;
+        for (const p of pts) {
+          const x = mzToWorld(p.mz, state.target.mz, t);
+          const z = rtToWorld(p.rt, state.target.rt, t);
+          const dx = mzToWorld(p.mz + hw, state.target.mz, t) - x;
+          const dz = rtToWorld(p.rt + ht, state.target.rt, t) - z;
+          verts[o++] = x - dx; verts[o++] = 0; verts[o++] = z;
+          verts[o++] = x + dx; verts[o++] = 0; verts[o++] = z;
+          verts[o++] = x; verts[o++] = 0; verts[o++] = z - dz;
+          verts[o++] = x; verts[o++] = 0; verts[o++] = z + dz;
+        }
+        state.gridLines.draw(vp, verts, parseHex(HIGHLIGHT), 0.5);
+      }
+    } else if (acq === "dia") {
+      // The M2WN table is the window list; draw the edges of every window that
+      // projects wider than 40 px at the camera target's RT, along the visible
+      // time span (1.1 item 5).
+      lastMs2DotCount = 0;
+      const wins = ms2Data.windows;
+      if (wins) {
+        const verts: number[] = [];
+        for (let w = 0; w < wins.lo.length; w++) {
+          const lo = wins.lo[w];
+          const hi = wins.hi[w];
+          const a = projectData(lo, state.target.rt, 0);
+          const b = projectData(hi, state.target.rt, 0);
+          if (!a || !b || Math.abs(a[0] - b[0]) <= 40) continue;
+          for (const e of [lo, hi]) {
+            const x = mzToWorld(e, state.target.mz, t);
+            verts.push(x, 0, rtToWorld(region.rt0, state.target.rt, t));
+            verts.push(x, 0, rtToWorld(region.rt1, state.target.rt, t));
+          }
+          lastMs2DotCount += 2;
+        }
+        if (verts.length > 0) state.gridLines.draw(vp, new Float32Array(verts), parseHex(HIGHLIGHT), 0.3);
+      }
+    }
+  } else {
+    lastMs2DotCount = 0;
+  }
+
   if (settings().showGridLines) {
     if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
     const ink = parseHex(inkColor(settings().background));
@@ -1103,6 +1193,8 @@ function swapFile(newFile: LcmsFile): void {
   }
   if (state.cache && state.loader === null) {
     state.loader = makeLoader(newFile);
+    bindMs2Fetch(newFile);
+    void setupMs2Pane(newFile);
     if (state.loader) {
       state.loader.isResidentLike = (idx) => state.cache!.has(idx);
       state.loader.onDone = (idx, reply) => {
@@ -1113,6 +1205,26 @@ function swapFile(newFile: LcmsFile): void {
   }
   infoRefresh?.();
   requestRender();
+}
+
+// MS2 view 1.2: the block fetcher for the currently open file (tile worker
+// "ms2block" messages; null keeps the main-thread fallback in open.ts).
+let ms2Fetcher: Ms2BlockFetcher | null = null;
+
+function bindMs2Fetch(file: LcmsFile): void {
+  if (ms2Fetcher) ms2Fetcher.dispose();
+  ms2Fetcher = null;
+  if (state.build) {
+    ms2Fetcher = new Ms2BlockFetcher(
+      { portFactory: () => attachBuildPort(state.build!.worker) },
+      () => attachBuildPort(state.build!.worker),
+    );
+  } else if (file.source instanceof HttpRangeSource) {
+    ms2Fetcher = new Ms2BlockFetcher({ url: file.source.url });
+  } else if (file.source instanceof BlobSource) {
+    ms2Fetcher = new Ms2BlockFetcher({ blob: file.source.blob });
+  }
+  if (ms2Fetcher) file.setMs2BlockFetch((blk) => ms2Fetcher!.fetch(blk));
 }
 
 function makeLoader(file: LcmsFile): TileLoader | null {
@@ -1214,6 +1326,8 @@ async function installFile(
       state.loader = null;
     }
     state.file = file;
+    bindMs2Fetch(file);
+    void setupMs2Pane(file);
     state.annotations = null; // a new .lcms file: its annotations are not carried over (M2)
     annKey = ""; // N3: stale overlay key
     state.prevRefined = new Set();
@@ -1287,6 +1401,10 @@ function cameraHooks() {
       const r = doPick(px, py);
       return r ? { mz: r.mz, rt: r.rt } : null;
     },
+    // MS2 view 1.8: click picks the nearest spectrum; Shift+drag selects a box
+    onClick: (px: number, py: number, shift: boolean) => void pickSpectrumAt(px, py, shift),
+    onBoxSelect: (x0: number, y0: number, x1: number, y1: number) =>
+      selectBoxOnGround(x0, y0, x1, y1),
     adjustStretch: (axis, delta) => {
       // F6 (D3): exactly as when a slider is dragged (panel refresh + save)
       const cur = axis === "sx" ? state.ui.sx : axis === "sy" ? state.ui.sy : state.ui.sz;
@@ -1356,8 +1474,26 @@ async function loadAnnotations(name: string, bytes: Uint8Array<ArrayBuffer>, aut
     await new Promise((r) => requestAnimationFrame(() => r(null))); // let the banner paint before the blocking parse
     const parsed = parseAnnotations(name, bytes, state.file.meta.rt_max);
     const m = state.file.meta;
-    const n = parsed.annotations.length;
-    const insideList = parsed.annotations.filter((a) => a.mz >= m.mz_min && a.mz <= m.mz_max && a.rt >= m.rt_min && a.rt <= m.rt_max);
+    // MS2 view 1.5: IDs without RT are placed through SIDS / the MS2 index first
+    let annotations = parsed.annotations;
+    let otherRuns = 0;
+    let unmatched = 0;
+    if (annotations.some((a) => a.spectrumId !== undefined)) {
+      const ids = await state.file.ids();
+      const ms2d = await state.file.ms2();
+      const res = placeBySpectrum(annotations, {
+        sourceName: m.source.name,
+        ids,
+        ms2: ms2d?.index ?? null,
+        scans: state.file.scans,
+      });
+      annotations = res.placed;
+      otherRuns = res.otherRuns;
+      unmatched = res.unmatched;
+      parsed.warnings.push(...res.warnings);
+    }
+    const n = annotations.length;
+    const insideList = annotations.filter((a) => Number.isFinite(a.mz) && Number.isFinite(a.rt) && a.mz >= m.mz_min && a.mz <= m.mz_max && a.rt >= m.rt_min && a.rt <= m.rt_max);
     const inside = insideList.length;
     if (inside === 0) {
       if (auto) showBanner(`Annotations: found ${name} next to the file but did not load it: none of its ${n} entries fall inside this file's range`);
@@ -1378,6 +1514,8 @@ async function loadAnnotations(name: string, bytes: Uint8Array<ArrayBuffer>, aut
     let msg =
       `Annotations: ${n} ${auto ? `loaded automatically from ${name}` : `loaded from ${name}`} (${parsed.format}, RT in ${parsed.rtUnit}); ` +
       `${parsed.skipped} skipped; ${outside} outside this file's range.`;
+    if (otherRuns > 0) msg += ` ${otherRuns} from other runs skipped.`;
+    if (unmatched > 0) msg += ` ${unmatched} without a matching spectrum.`;
     if (parsed.warnings.length > 0) msg += " " + parsed.warnings.join("; ");
     if (!auto && state.storedName !== null) {
       // N6: keep a copy next to the stored .lcms so it loads again next time
@@ -1478,6 +1616,8 @@ async function removeStoredCompanions(storedName: string): Promise<void> {
 /** M4: aim the view at an annotation (the double-click's target path) and zoom in. */
 function flyTo(a: Annotation): void {
   if (!state.file) return;
+  // MS2 view 1.1 item 6: a placed identification also selects its spectrum
+  if (a.spectrumIndex !== undefined) void selectAnnotationSpectrum(a.spectrumIndex);
   const c = clampTarget(a.mz, a.rt, viewMeta());
   cameraHooks().setTarget(c.mz, c.rt);
   const wanted = Math.min(state.camera.distance, 0.15);
@@ -1531,7 +1671,17 @@ function annotationPanelRefresh(): void {
 /* ---------- F2: application menus (PLAN_FINISH D4) ---------- */
 
 function setting(
-  key: "showGridLines" | "showAxisNumbers" | "showInfoPanel" | "showOrientation" | "wireframe" | "showSmallValues" | "showAnnotations" | "mergeIdents" | "autoAnnotations",
+  key:
+    | "showGridLines"
+    | "showAxisNumbers"
+    | "showInfoPanel"
+    | "showOrientation"
+    | "wireframe"
+    | "showSmallValues"
+    | "showAnnotations"
+    | "mergeIdents"
+    | "autoAnnotations"
+    | "ms2Dots",
 ) {
   return (v: boolean): void => {
     saveSettings({ ...settings(), [key]: v });
@@ -1791,6 +1941,23 @@ function viewItems(): MenuItem[] {
     { kind: "check", label: "Show small values", get: () => settings().showSmallValues, set: setting("showSmallValues") },
     {
       kind: "check",
+      label: "MS2 spectrum pane",
+      get: () => settings().ms2Pane,
+      set: (v) => {
+        saveSettings({ ...settings(), ms2Pane: v });
+        applyMs2Pane();
+      },
+      enabled: () => state.ms2Avail,
+    },
+    {
+      kind: "check",
+      label: "Show MS2 precursors",
+      get: () => settings().ms2Dots,
+      set: setting("ms2Dots"),
+      enabled: () => state.ms2Avail,
+    },
+    {
+      kind: "check",
       label: "Uniform lighting",
       get: () => state.ui.flatLighting,
       set: (v) => {
@@ -1854,6 +2021,7 @@ function annotationItems(): MenuItem[] {
         const a = state.annotations;
         if (!a) return;
         setShown(a.set, filteredEntries(a.set, "", false), false, true);
+        annotationPanelRefresh();
         requestRender();
       },
       enabled: () => state.annotations !== null,
@@ -1865,6 +2033,7 @@ function annotationItems(): MenuItem[] {
         const a = state.annotations;
         if (!a) return;
         setShown(a.set, filteredEntries(a.set, "", false), false, false);
+        annotationPanelRefresh();
         requestRender();
       },
       enabled: () => state.annotations !== null,
@@ -1964,6 +2133,12 @@ function wireUi(): void {
       e.preventDefault();
       fileInput?.click();
     }
+    // MS2 view 1.8: [ and ] step to the previous/next spectrum
+    if (e.key === "[") {
+      stepMs2Selection(-1);
+    } else if (e.key === "]") {
+      stepMs2Selection(1);
+    }
   });
   // F2: the canvas fills its stage; a ResizeObserver drives re-renders
   const stage = document.querySelector("#stage");
@@ -2009,10 +2184,323 @@ function applyPanelVisibility(): void {
   if (infoEl) infoEl.hidden = !settings().showInfoPanel;
 }
 
+// ---- MS2 spectrum pane (PLAN_MS2_VIEW 1.1 / 1.7) ----
+let paneHandle: PaneHandle | null = null;
+let ms2Data: Ms2Data | null = null;
+let lastT: WorldTransform | null = null;
+let lastVp: Float32Array | null = null;
+let ms2SelEpoch = 0;
+let lastMs2DotCount = 0;
+let ms2SelNote = "";
+const ms2IdBySpecIdx = new Map<number, string>();
+
+function attachMs2Pane(): void {
+  const el = document.querySelector<HTMLElement>("#ms2pane");
+  if (!el) return;
+  paneHandle = attachSpectrumPane(el, {
+    mode: settings().ms2Overlay ? "overlay" : "average",
+    onMode: (m: PaneMode) => saveSettings({ ...settings(), ms2Overlay: m === "overlay" }),
+  });
+  const divider = document.querySelector<HTMLElement>("#ms2divider");
+  if (divider) {
+    let dragging = false;
+    let startY = 0;
+    let startFrac = 0;
+    divider.addEventListener("pointerdown", (ev) => {
+      if (!state.ms2Avail) return;
+      dragging = true;
+      startY = ev.clientY;
+      startFrac = settings().ms2PaneFrac;
+      divider.setPointerCapture(ev.pointerId);
+    });
+    divider.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      const stage = document.querySelector<HTMLElement>("#stage");
+      if (!stage || stage.clientHeight === 0) return;
+      const frac = Math.min(0.7, Math.max(0.15, startFrac - (ev.clientY - startY) / stage.clientHeight));
+      if (el) el.style.height = `${frac * 100}%`;
+    });
+    divider.addEventListener("pointerup", () => {
+      if (!dragging) return;
+      dragging = false;
+      const stage = document.querySelector<HTMLElement>("#stage");
+      if (stage && stage.clientHeight > 0) {
+        saveSettings({ ...settings(), ms2PaneFrac: el.offsetHeight / stage.clientHeight });
+      }
+      requestRender();
+    });
+  }
+  applyMs2Pane();
+}
+
+function applyMs2Pane(): void {
+  const el = document.querySelector<HTMLElement>("#ms2pane");
+  const divider = document.querySelector<HTMLElement>("#ms2divider");
+  const on = state.ms2Avail && settings().ms2Pane;
+  if (el) {
+    el.classList.toggle("on", on);
+    el.style.height = `${settings().ms2PaneFrac * 100}%`;
+  }
+  if (divider) divider.classList.toggle("on", on);
+  paneHandle?.resize();
+  requestRender();
+}
+
+async function setupMs2Pane(file: LcmsFile): Promise<void> {
+  const m = await file.ms2();
+  ms2Data = m;
+  ms2IdBySpecIdx.clear();
+  const ids = await file.ids();
+  if (ids) for (const [id, si] of ids) ms2IdBySpecIdx.set(si, id);
+  state.ms2Avail =
+    m !== null && m.index.count > 0 && m.index.flags.some((f) => (f & MS2_FLAG_PEAKS) !== 0);
+  state.ms2Sel = [];
+  if (!state.ms2Avail) paneHandle?.clear();
+  applyMs2Pane();
+}
+
+function ms2TitleFor(i: number): string {
+  const m = ms2Data;
+  if (!m) return "";
+  const ix = m.index;
+  const id = ms2IdBySpecIdx.get(ix.spectrumIndex[i]) ?? `MS2 #${i}`;
+  const parts = [id, `RT ${(ix.rt[i] / 60).toFixed(2)} min`];
+  const pm = ix.precursorMz[i];
+  if (!Number.isNaN(pm)) parts.push(`precursor ${pm.toFixed(2)}`);
+  if (ix.charge[i] > 0) parts.push(`z ${ix.charge[i]}`);
+  if (!Number.isNaN(ix.isoLo[i]) && !Number.isNaN(ix.isoHi[i])) {
+    parts.push(`window ${ix.isoLo[i].toFixed(1)}-${ix.isoHi[i].toFixed(1)}`);
+  }
+  if (ix.collisionEnergy[i] > 0) parts.push(`CE ${ix.collisionEnergy[i].toFixed(0)}`);
+  const ms = state.file?.meta.ms2;
+  if (ms) parts.push(ms.peaks === "top" ? `top ${ms.top_n} per ${ms.window_mz} m/z` : `peaks ${ms.peaks}`);
+  return parts.join("  \u00b7  ");
+}
+
+/** MS2 view 1.1 item 7: the info-panel block for the selection. */
+function ms2PanelInfo(): { heading: string; fields: [string, string][] } | null {
+  const m = ms2Data;
+  const f = state.file;
+  if (!m || !f || !state.ms2Avail || state.ms2Sel.length === 0) return null;
+  if (state.ms2Sel.length > 1) {
+    return {
+      heading: `${state.ms2Sel.length} spectra selected${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
+      fields: [],
+    };
+  }
+  const ix = m.index;
+  const i = state.ms2Sel[0];
+  const fields: [string, string][] = [];
+  const id = ms2IdBySpecIdx.get(ix.spectrumIndex[i]);
+  if (id) fields.push(["id", id]);
+  const pm = ix.precursorMz[i];
+  if (Number.isFinite(pm)) fields.push(["precursor", fmtMz(pm)]);
+  if (ix.charge[i] > 0) fields.push(["charge", String(ix.charge[i])]);
+  if (Number.isFinite(ix.isoLo[i]) && Number.isFinite(ix.isoHi[i])) {
+    fields.push(["isolation", `${ix.isoLo[i].toFixed(1)}–${ix.isoHi[i].toFixed(1)} m/z`]);
+  }
+  if (ix.collisionEnergy[i] > 0) fields.push(["CE", ix.collisionEnergy[i].toFixed(0)]);
+  const p = ix.parentIndex[i];
+  if (p >= 0 && p < f.scans.scanCount) {
+    fields.push(["parent MS1", `RT ${fmtRtMin(f.scans.rt[p])} min`]);
+  }
+  return { heading: `spectrum ${i}`, fields };
+}
+
+/** Paint the pane (and its title) for the current selection. */
+async function paintSelection(): Promise<void> {
+  const m = ms2Data;
+  const pane = paneHandle;
+  if (!m || !pane) return;
+  const epoch = ++ms2SelEpoch;
+  const sel = state.ms2Sel;
+  if (sel.length === 0) {
+    ms2SelNote = "";
+    pane.clear();
+    return;
+  }
+  const spectra: PaneSpectrum[] = [];
+  const fetched = await Promise.all(sel.map((i) => m.spectrum(i)));
+  if (epoch !== ms2SelEpoch) return;
+  if (sel.length === 1) {
+    const sp = fetched[0];
+    pane.show([{ mz: sp.mz, intensity: sp.intensity, centroid: sp.centroid }], {
+      title: ms2TitleFor(sel[0]),
+    });
+    return;
+  }
+  const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
+  if (settings().ms2Overlay) {
+    for (const sp of fetched.slice(0, 8)) {
+      spectra.push({ mz: sp.mz, intensity: sp.intensity, centroid: sp.centroid });
+    }
+    const legend = sel.length > 8 ? `showing first 8 of ${sel.length}` : `${sel.length} spectra - overlay`;
+    pane.show(spectra, { title: `${acq.toUpperCase()}`, subtitle: legend });
+  } else {
+    const avg = averageSpectra(fetched);
+    pane.show([{ mz: avg.mz, intensity: avg.intensity, centroid: false }], {
+      title: `${acq.toUpperCase()}`,
+      subtitle: `${sel.length} spectra - average${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
+    });
+  }
+}
+
+/**
+ * MS2 view 1.4: ground rectangles (isolation window x time span) and vertical
+ * precursor markers for each selected spectrum, as LINES vertices (world, y=0
+ * for the rectangle; markers rise to 25 % of the height scale).
+ */
+export function ms2SelVertices(
+  ix: Ms2Data["index"],
+  sel: number[],
+  vm: Meta,
+  t: WorldTransform,
+  target: { mz: number; rt: number },
+  sy: number,
+): Float32Array {
+  const acq = vm.ms2?.acquisition ?? "unknown";
+  const markerTop = 0.25 * HEIGHT * stretchScale(sy);
+  const v: number[] = [];
+  const corner = (mz: number, rt: number, y = 0): void => {
+    v.push(mzToWorld(mz, target.mz, t), y, rtToWorld(rt, target.rt, t));
+  };
+  for (const i of sel) {
+    let rt = ix.rt[i];
+    const prec = ix.precursorMz[i];
+    let lo = ix.isoLo[i];
+    let hi = ix.isoHi[i];
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+      lo = prec - 0.5;
+      hi = prec + 0.5;
+    }
+    let rt1 = rt + 1;
+    if (acq === "dda") {
+      rt1 = rt + 1;
+      rt = Math.max(vm.rt_min, rt - 1);
+    } else if (acq === "dia") {
+      for (let j = i + 1; j < ix.rt.length; j++) {
+        if (Math.abs(ix.isoLo[j] - ix.isoLo[i]) < 1e-6 && Math.abs(ix.isoHi[j] - ix.isoHi[i]) < 1e-6) {
+          rt1 = ix.rt[j];
+          break;
+        }
+      }
+    }
+    corner(lo, rt);
+    corner(hi, rt);
+    corner(hi, rt);
+    corner(hi, rt1);
+    corner(hi, rt1);
+    corner(lo, rt1);
+    corner(lo, rt1);
+    corner(lo, rt);
+    if (Number.isFinite(prec)) {
+      corner(prec, rt, 0);
+      corner(prec, rt, markerTop);
+    }
+  }
+  return new Float32Array(v);
+}
+
+async function pickSpectrumAt(px: number, py: number, shift: boolean): Promise<void> {
+  const m = ms2Data;
+  const f = state.file;
+  if (!m || !f || !state.ms2Avail) return;
+  const canvas = document.querySelector<HTMLCanvasElement>("#gl");
+  if (!canvas || !lastT || !lastVp) return;
+  // MS2 view 1.3: "nearest to the cursor" means the ground point under the
+  // cursor (not the 3D surface pick, which can be far from the ground).
+  const hit = state.camera.rayToGround(px, py, canvas.clientWidth, canvas.clientHeight);
+  if (!hit) return;
+  const mz = worldToMz(hit.x, state.target.mz, lastT);
+  const rt = worldToRt(hit.z, state.target.rt, lastT);
+  const acq = f.meta.ms2?.acquisition ?? "unknown";
+  const region = visibleRegion({
+    meta: viewMeta(),
+    camera: state.camera,
+    transform: lastT,
+    target: state.target,
+    vp: lastVp,
+    viewW: canvas.clientWidth,
+    viewH: canvas.clientHeight,
+  });
+  const reach = reachFor(region.rt1 - region.rt0, region.mz1 - region.mz0, acq);
+  const i = nearestSpectrum(m.index, mz, rt, { acquisition: acq, ...reach });
+  if (shift) {
+    const at = state.ms2Sel.indexOf(i);
+    if (i >= 0 && at < 0) state.ms2Sel = [...state.ms2Sel, i].sort((a, b) => a - b);
+    else if (at >= 0) state.ms2Sel = state.ms2Sel.filter((x) => x !== i);
+  } else if (i >= 0) {
+    state.ms2Sel = [i];
+  } else {
+    state.ms2Sel = [];
+  }
+  ms2SelNote = "";
+  await paintSelection();
+  requestRender();
+}
+
+function selectBoxOnGround(x0: number, y0: number, x1: number, y1: number): void {
+  const m = ms2Data;
+  const f = state.file;
+  const canvas = document.querySelector<HTMLCanvasElement>("#gl");
+  if (!m || !f || !canvas || !lastT) return;
+  const pts = [
+    [x0, y0],
+    [x0, y1],
+    [x1, y0],
+    [x1, y1],
+  ]
+    .map(([px, py]) => state.camera.rayToGround(px, py, canvas.clientWidth, canvas.clientHeight))
+    .filter((h): h is { x: number; z: number } => h !== null);
+  if (pts.length === 0) return;
+  const mzs = pts.map((h) => worldToMz(h.x, state.target.mz, lastT!));
+  const rts = pts.map((h) => worldToRt(h.z, state.target.rt, lastT!));
+  const acq = f.meta.ms2?.acquisition ?? "unknown";
+  const all = boxSelect(
+    m.index,
+    Math.min(...mzs),
+    Math.max(...mzs),
+    Math.min(...rts),
+    Math.max(...rts),
+    acq,
+    Number.POSITIVE_INFINITY,
+  );
+  ms2SelNote = all.length > 50 ? `50 of ${all.length}` : "";
+  state.ms2Sel = all.slice(0, 50);
+  void paintSelection().then(() => requestRender());
+}
+
+function stepMs2Selection(dir: -1 | 1): void {
+  if (!ms2Data || state.ms2Sel.length !== 1) return;
+  const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
+  const n = stepSpectrum(ms2Data.index, state.ms2Sel[0], dir, acq);
+  if (n < 0) return;
+  state.ms2Sel = [n];
+  ms2SelNote = "";
+  void paintSelection().then(() => requestRender());
+}
+
+async function selectAnnotationSpectrum(row: number): Promise<void> {
+  if (!ms2Data || row < 0 || row >= ms2Data.index.count) return;
+  state.ms2Sel = [row];
+  ms2SelNote = "";
+  await paintSelection();
+  requestRender();
+}
+
+async function showSpectrum(i: number): Promise<void> {
+  if (!ms2Data || !paneHandle) return;
+  state.ms2Sel = [i];
+  ms2SelNote = "";
+  await paintSelection();
+  applyMs2Pane();
+}
+
 function boot(): void {
   void loadServerConfig(); // K6: fetch server.json up front so menus/links are ready
   loadSettings();
   applyTheme();
+  attachMs2Pane();
   subscribe(() => {
     applyTheme();
     applyPanelVisibility();
@@ -2044,6 +2532,7 @@ function boot(): void {
       }),
       getDiagnostics: diagnosticsLine,
       getAnnotations: () => (state.annotations ? { count: state.annotations.set.list.length, format: state.annotations.format } : null),
+      getMs2: () => ms2PanelInfo(),
     });
   }
   document.querySelector("#banner-close")?.addEventListener("click", () => {
@@ -2129,6 +2618,18 @@ declare global {
     lcmsHoverPick: (mz: number, rt: number, y: number) => PickResult | null;
     lcmsSurfaceAt: (mz: number, rt: number) => number | null;
     lcmsProject: (x: number, y: number, z: number) => [number, number] | null;
+    lcmsSelectSpectrum: (i: number) => Promise<void>;
+    lcmsMs2Index: () => Ms2Index | null;
+    lcmsMs2Ids: () => [number, string][];
+    lcmsMs2Windows: () => { n: number; lo: number; hi: number } | null;
+    lcmsSelectSpectra: (rows: number[]) => Promise<void>;
+    lcmsMs2Dots: () => number;
+    lcmsMs2DotsProbe: () => {
+      count: number;
+      ms: number;
+      drawn: number;
+      region: { mz0: number; mz1: number; rt0: number; rt1: number };
+    } | null;
     lcmsGroundCorners: () => number[] | null;
     lcmsFrameLog: typeof state.frameLog;
     lcmsMinWidthOff: (off: boolean) => void;
@@ -2464,6 +2965,42 @@ function projectData(mz: number, rt: number, y: number): [number, number] | null
   return makeProjector()?.(mz, rt, y) ?? null;
 }
 window.lcmsProject = (mz: number, rt: number, y: number) => projectData(mz, rt, y);
+window.lcmsSelectSpectrum = (i: number): Promise<void> => showSpectrum(i);
+window.lcmsMs2Index = () => ms2Data?.index ?? null;
+window.lcmsMs2Windows = () => (ms2Data?.windows ? { n: ms2Data.windows.lo.length, lo: ms2Data.windows.lo[0], hi: ms2Data.windows.hi[0] } : null);
+window.lcmsSelectSpectra = (rows: number[]): Promise<void> => {
+  if (!ms2Data) return Promise.resolve();
+  state.ms2Sel = rows.filter((r) => r >= 0 && r < ms2Data.index.count);
+  ms2SelNote = "";
+  return paintSelection();
+};
+window.lcmsMs2Ids = () => {
+  // e2e: up to 100 (spectrum_index, native ID) pairs, sampled evenly
+  const all = [...ms2IdBySpecIdx.entries()];
+  if (all.length <= 100) return all;
+  const out: [number, string][] = [];
+  for (let i = 0; i < 100; i++) out.push(all[Math.floor((i * all.length) / 100)]);
+  return out;
+};
+window.lcmsMs2Dots = () => lastMs2DotCount;
+window.lcmsMs2DotsProbe = () => {
+  const f = state.file;
+  if (!f || !ms2Data || !lastT || !lastVp) return null;
+  const canvas = document.querySelector<HTMLCanvasElement>("#gl")!;
+  const region = visibleRegion({
+    meta: viewMeta(),
+    camera: state.camera,
+    transform: lastT,
+    target: state.target,
+    vp: lastVp,
+    viewW: canvas.clientWidth,
+    viewH: canvas.clientHeight,
+  });
+  const t0 = performance.now();
+  const count = visibleMs2Count(ms2Data.index, region);
+  const ms = performance.now() - t0;
+  return { count, ms, drawn: lastMs2DotCount, region };
+};
 // F3: push a synthetic pick into state + the information panel (e2e hook)
 window.lcmsHoverPick = (mz: number, rt: number, y: number) => {
   const yy = Number.isFinite(y) ? y : window.lcmsSurfaceAt(mz, rt) ?? 0;

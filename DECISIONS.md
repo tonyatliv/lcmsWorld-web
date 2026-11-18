@@ -348,3 +348,181 @@ dist-hosted runs share one entry per dataset.
   `distanceTarget`; `stepZoom()` (lerp 0.2, called from `render()`; the frame
   keeps requesting renders while animating) approaches it. `setDistance` stays
   instant for tests/hooks.
+
+## 2026-11-17 - PLAN_MS2_CONVERT C1: synthetic MS2 mzML data
+
+- Synthetic DDA precursor m/z: the plan says "precursor = a strong MS1 peak", but
+  the DDA/DIA decision rule (1.6) rounds isolation windows to 0.01 m/z and needs
+  more than 100 distinct windows among the first 500 MS2 spectra to classify as
+  DDA; the `small` preset has one dominant peak per scan. Decision: precursor =
+  strongest peak of the scan + a deterministic 0-2 m/z offset
+  (`dda_window_offset`), so windows are unique per spectrum. The precursor stays
+  within 2 m/z of a real strong peak.
+- Every spectrum written by the synth mzML writer now gets a native ID
+  `controllerType=0 controllerNumber=1 scan=N` (N counts all spectra from 1) as
+  the mzML `id` attribute; old presets keep their data unchanged (no MS2
+  metadata) and only the `id` attribute text changes, which the reader ignores.
+- `small_im.mzML`: the MS:1002476 drift-time cvParam is written inside `<scan>`;
+  C3's ion-mobility detection scans every cvParam of the spectrum, wherever it
+  sits.
+- `xmllint` is not installed here: the four files were checked instead by
+  parsing each end-to-end with `lcms build` (MzmlReader) - all parse.
+
+## 2026-11-17 — C4 decisions
+
+- Bare MS2 spectra (ms_level 2 with no precursor information of any kind, as
+  produced by the legacy `ms2_every` synth preset) get no `Ms2Info` from the
+  reader and are not indexed by the builder; they are counted in
+  `BuildSummary.ms2_bare`. Required so `small.mzML` satisfies the C4 test
+  "no M2IX/M2BK/M2WN" while still carrying 12 legacy bare MS2 spectra.
+- `Header.generation` counts tail writes (plan 1.3), so a checkpointed build's
+  final header differs from an uncheckpointed one in exactly bytes 56..60.
+  The D5 byte-identity tests mask those bytes (`assert_same_except_generation`).
+- MS2 peak blocks close *before* the spectrum that overflows the cap is added:
+  at most `m2bk_max_spectra` spectra per block and the record's peaks always
+  live in the block its `block` field names.
+- The DIA window table (M2WN) is computed at each `write_tail` from whole-run
+  pair counts (>= 3 occurrences, first-seen order, cap 4096, sorted by lo) and
+  every M2IX record's `window` index is filled at that time. A checkpoint's
+  M2WN is provisional, overwritten by the next tail.
+- MS2-peak decoding is a `ScanSource::set_ms2_peaks` hook, called once in
+  `Builder::new` (mode != Off). The CLI's `ThreadedSource` applies it to the
+  reader before spawning its thread; its thread loop now yields spectra of
+  every level (`next_spectrum`).
+- Finding, not a choice: `20111219…_centroid.mzML` classifies as *dia* under
+  the normative 1.6 rule (95 distinct isolation windows in the first 500 MS2
+  spectra, every one used ≥3 times). The implementation follows the rule as
+  written; the plan's illustrative "(dda)" info line for 78836 spectra does
+  not override 1.6.
+
+## 2026-11-18 — C5 decisions
+
+- Stream v2 `MS2 ` records carry no target flag; the Rust reader sets
+  `precursor_is_target` when `precursor_mz` lies within 0.1 % of the isolation
+  window centre (raw2scans writes the monoisotopic m/z when non-zero, else the
+  target, per the plan).
+- `scan_range` for thermo streams: the RawFileReader 8.0.42 filter object does not
+  expose `MassRanges`; raw2scans falls back to the first MS1 scan event's first
+  mass range (identical values to the filter string in both test files).
+- `ThreadedSource::source_metadata()` clones the reader-thread META text instead
+  of taking it, because the builder's `acquisition_hint` is consulted later
+  (inside `write_tail`) than the SRCM read.
+- The MS1-only `next_scan()` semantics are kept everywhere a v1 caller exists
+  (scanstream reader, CLI streaming, Box forwarders); the builder uses
+  `next_spectrum()`.
+
+## 2026-11-18 (C7) std::time on wasm32 and the browser memory hook
+
+- C4's phase timers broke the WASM converter: `Instant::now()` compiles for
+  wasm32-unknown-unknown but panics at runtime (`sys/time/unsupported.rs`).
+  `builder.rs` uses a private `Timer` with two cfg'd impls: native keeps exact
+  C4 timing; wasm reports 0 (the summary durations are display-only).
+- Headless Chromium has no `performance.memory` in workers, so the C7 memory
+  test measures the wasm linear memory instead: the build worker wraps
+  `WebAssembly.instantiateStreaming`/`instantiate` (before `initWasm`) to
+  capture the module's exported `Memory`, and `heapSample()` returns the JS
+  heap if present else `memory.buffer.byteLength`. Same hook applied to the
+  pre-plan worktree so both numbers measure the same thing.
+- C7 memory reference: datasetB centroid, browser build: 126.1 MB peak now vs
+  126.1 MB pre-MS2 (d578f7f) - delta 0 MB, well inside the plan's +64 MB.
+- e2e expectations that encode builder output sizes must be re-measured when
+  META gains fields: s13 `nativeSize` 5589633 -> 5590582 (dir_crc32/generation
+  header fields are size-neutral; the `acquisition` block in META is not).
+
+## 2026-11-18 (C8) fixtures, CRC in TS, and gen-mzml --scans
+
+- TS CRC-32 (`viewer/src/format/crc32.ts`) is a 256-entry reflected-table
+  implementation, no new dependency; unit test pins CRC("123456789") =
+  0xCBF43926 (same value the Rust `flate2::Crc` produces).
+- The 1.3 retry wraps only the header+directory read (the two reads the CRC
+  covers). A failed `sectionCount` consistency check is not retried; only a
+  CRC mismatch is a "the file changed" condition.
+- The C8 fixtures rebuilt with the new builder keep identical data; sizes and
+  META bytes change, so the two tests that compare built bytes to a reference
+  were updated: f12 masks generation bytes 56..60 (per the C4 decision) and
+  asserts the generation counts; s13 pins the new native size 5590582.
+- `lcms gen-mzml --scans N` (any preset) was added to build the plan's
+  `small_ms2.lcms` fixture under 3 MB (120 scans -> 2.63 MB) without changing
+  the committed small-dda preset the other tests rely on. `cmd_gen_mzml` now
+  takes a flattened `GenMzmlArgs` clap struct to stay under clippy's 7-arg
+  limit.
+
+## 2026-11-18 (V1) MS2 fixture and reference generation
+
+- Fixture: `gen-mzml --preset small-dda --scans 3` keeps `tiny_ms2.lcms` at 61 KB
+  (< 100 KB plan limit). Peaks reference committed as `tiny_ms2_spectrum0.ts`
+  (JSON.parse of the exact `lcms ms2-peaks` output: f32 intensities print as
+  exact f64 decimals; committing them as JS literals trips no-loss-of-precision,
+  so the module embeds the JSON as a string).
+- `lcms ms2-peaks <file> <index>` hidden subcommand (CLI) = the normative
+  reference dumper for viewer MS2 tests, same spirit as `lcms ids`/`dump-tile`.
+- Viewer block fetch goes through the existing tile worker (new "ms2block"
+  message) via a dedicated single worker (`io/ms2Fetch.ts`), not the tile
+  loader's 3-worker pool: blocks are fetched on user action, one at a time.
+
+## 2026-11-18 V4 - MS2 selection input (PLAN_MS2_VIEW)
+
+- "Nearest to the cursor" (1.3) means the **ground point under the cursor**
+  (camera.rayToGround), not the 3D surface pick: a peak-top pick can be far in
+  m/z-RT from the ground point and made clicks near a precursor select an
+  unrelated spectrum. The ground point is what the box-selection corners use
+  too, so click and box share one coordinate space.
+- Click vs double click (1.8): a press-release < 4 px, < 400 ms schedules the
+  pick 250 ms later; a second press inside that window cancels the first pick
+  **and** suppresses picking after the second release, so a double click
+  (retarget) never changes the selection.
+- Shift semantics: press-release under 4 px = Shift+click (toggle the nearest
+  spectrum in the selection); 4 px or more = box selection (the DOM rectangle
+  replaces the rotate drag). Both keep the camera still (no rotate/pan).
+- The 3D selection box (1.4) is drawn with the existing ground-line program
+  (`GridLinesRenderer`, new `alpha` parameter; HIGHLIGHT colour from theme.ts at
+  0.85) after the grid lines and before the tiles; marker lines rise to
+  25 % of the height scale (`0.25 * HEIGHT * stretchScale(sy)`).
+- e2e: the "click where nothing is in reach clears" step grid-searches a 40x40
+  ground lattice for the point maximising the weighted distance to every
+  precursor (>= 1 = outside every reach ellipse) so it is fixture-independent.
+
+## 2026-11-18 V5 - precursor dots and DIA window lines (PLAN_MS2_VIEW)
+
+- The 1.1 item 5 count is `viewer/src/ms2/dots.ts` `visibleMs2Count`: RT binary
+  search then the m/z test, **stopping at cap+1** so the 3000-cap check never
+  scans a 78k-row index (measured 0.1 ms on datasetB, budget 2 ms).
+- DIA: the datasetB data scans one window per spectrum, so "the cycle nearest the
+  target" has a single spectrum at one RT and grouping by equal RT is useless.
+  The lines come from the **M2WN window table** instead (it is the per-cycle
+  window list): each window whose edges project > 40 px at the target RT gets
+  its two edges drawn as time lines over the visible RT span. `diaCycleWindows`
+  (the equal-RT grouping idea) was dropped with the code unused.
+- e2e zooming: at shallow zoom the tilted camera still sees past the data
+  edges, so `visibleRegion` stays the full bbox; only deep zoom (distance near
+  `MIN_DISTANCE`) narrows it. The spec wheel-zooms 20 notches after moving
+  `lcmsState.target` onto a known precursor, and sets `lcmsState.detail = 1`
+  (deep zoom in software GL renders the finest tiles at ~4 s/frame and the
+  test flakily exceeds its timeout).
+- Playwright `waitForFunction` with a predicate that calls an app function
+  behaved unreliably here (timed out although `page.evaluate` showed the
+  value); `expect.poll(() => page.evaluate(...))` is used for these waits.
+- V5 test data: `testdata/out/datasetB_centroid.lcms` is the pre-MS2 baseline
+  (`meta.ms2` null, 350 MB); the MS2 file the plan means is
+  `testdata/out/datasetB_centroid_c4.lcms` (570 MB, dia, 78836 MS2). V8 should use
+  the `*_c4`/`*_c5` files.
+
+## 2026-11-18 V6/V7/V8 - identifications by spectrum ID (PLAN_MS2_VIEW)
+
+- `Annotation.spectrumIndex` stores the **M2IX row** (not the file-wide
+  spectrum_index) so a label click can feed `state.ms2Sel` directly. MS1-ID
+  annotations get rt only and no spectrumIndex (nothing to select).
+- Click-to-select is wired inside `flyTo` itself: every path that aims the
+  view at an annotation (label click, panel row, double-click retarget) also
+  selects its spectrum when one is known.
+- mzid `SpectraData` identity: `name` attribute, falling back to the file
+  name from `location` (1.5); run-stem comparison strips folders, `.gz`,
+  `.mzML/.mzXML/.raw/.mgf/.d` and a trailing `-YYYYMMDD`.
+- e2e hooks added: `lcmsMs2Ids()` (up to 100 ID pairs, sampled evenly - the
+  map's first N entries all sit at the start of the run),
+  `lcmsMs2Windows()` (M2WN table size) and `lcmsSelectSpectra(rows[])`
+  (multi-select for the average check).
+- V8 uses the MS2-era builds (`datasetB_centroid_c4.lcms` copied to
+  `viewer/public/local/` - vite dev refuses symlinks outside the root;
+  `PXD000001.lcms`, `dia_c5_top.lcms`); V5's note about the old 350 MB
+  datasetB_centroid.lcms still stands.

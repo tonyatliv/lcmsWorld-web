@@ -158,7 +158,13 @@ vec4 wireColour(float coord, float fade) {
 vec4 shaded(vec3 vWorld, float vColorCoord) {
   vec3 base = rampColour(vColorCoord);
   if (uFlatLighting > 0.5) return vec4(base, 1.0);
-  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld))); // flat: one normal per triangle
+  // flat: one normal per triangle. Very zoomed in, the change of vWorld from one pixel to
+  // the next can round to exactly zero on some mobile GPUs (seen on a Mali phone), which
+  // made the normal zero/NaN and drew dark screen-vertical stripes over flat ground.
+  // A degenerate derivative falls back to the ground's normal (straight up).
+  vec3 c = cross(dFdx(vWorld), dFdy(vWorld));
+  float c2 = dot(c, c);
+  vec3 n = (c2 > 0.0 && c2 == c2) ? c * inversesqrt(c2) : vec3(0.0, 1.0, 0.0);
   vec3 toEye = normalize(uEyePos - vWorld);
   if (dot(n, toEye) < 0.0) n = -n;                        // always the side facing the viewer
   vec3 toLight = uLightPos - vWorld;

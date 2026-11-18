@@ -152,6 +152,14 @@ pub struct LcmsFile<S: ByteSource> {
     pub scans: Vec<ScanRecord>,
     /// K2b part C: the `SRCM` section text (a JSON object), when present.
     pub srcm: Option<String>,
+    /// MS2 plan: native spectrum IDs (SIDS), sorted by spectrum index.
+    pub sids: Option<Vec<format::NativeId>>,
+    /// MS2 spectrum index records (M2IX), in file order.
+    pub m2ix: Option<Vec<format::Ms2Record>>,
+    /// DIA isolation window table (M2WN), when decided DIA.
+    pub m2wn: Option<Vec<format::DiaWindow>>,
+    /// MS2 peak block records (M2BK).
+    pub m2bk: Option<Vec<format::Ms2Block>>,
     src: S,
 }
 
@@ -213,6 +221,25 @@ impl<S: ByteSource> LcmsFile<S> {
         } else {
             None
         };
+        let mut optional = |tag: [u8; 4]| -> Result<Option<Vec<u8>>, ReadError> {
+            if dir.iter().any(|e| e.tag == tag) {
+                Self::read_section(&mut src, &dir, tag).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        let sids = optional(format::TAG_SIDS)?
+            .map(|raw| format::decode_sids(&raw))
+            .transpose()?;
+        let m2ix = optional(format::TAG_M2IX)?
+            .map(|raw| format::decode_m2ix(&raw))
+            .transpose()?;
+        let m2wn = optional(format::TAG_M2WN)?
+            .map(|raw| format::decode_m2wn(&raw))
+            .transpose()?;
+        let m2bk = optional(format::TAG_M2BK)?
+            .map(|raw| format::decode_m2bk(&raw))
+            .transpose()?;
         let provisional = meta.provisional;
         Ok(LcmsFile {
             header,
@@ -220,6 +247,10 @@ impl<S: ByteSource> LcmsFile<S> {
             meta,
             provisional,
             srcm,
+            sids,
+            m2ix,
+            m2wn,
+            m2bk,
             root_count,
             tiles,
             scans,
@@ -252,6 +283,49 @@ impl<S: ByteSource> LcmsFile<S> {
         } else {
             Ok(stored)
         }
+    }
+
+    /// MS2 plan 1.5: read one peak block. Returns (m/z, intensity); the peak
+    /// range of an MS2 record `rec` in this block is `first_peak..first_peak+n_peaks`.
+    pub fn read_ms2_block(&mut self, index: usize) -> Result<(Vec<f64>, Vec<f32>), ReadError> {
+        let blocks = self
+            .m2bk
+            .as_ref()
+            .ok_or_else(|| ReadError::MissingSection("M2BK".to_string()))?;
+        let b = blocks.get(index).ok_or(ReadError::OutOfRange {
+            offset: 0,
+            end: 1,
+            file_len: blocks.len() as u64,
+        })?;
+        if u32::from(b.encoding) != format::ENCODING_ZLIB {
+            return Err(ReadError::Format(format::FormatError::BadEncoding(
+                u32::from(b.encoding),
+            )));
+        }
+        let stored = self.src.read(b.offset, b.length as usize)?;
+        let raw = format::decompress(&stored, b.raw_length as usize)?;
+        if raw.len() != b.raw_length as usize || b.raw_length as usize != b.peak_count as usize * 12
+        {
+            return Err(ReadError::Format(format::FormatError::Truncated {
+                what: "M2BK block payload",
+                need: b.peak_count as usize * 12,
+                have: raw.len(),
+            }));
+        }
+        let n = b.peak_count as usize;
+        let mz: Vec<f64> = raw[..n * 8]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        let intensity: Vec<f32> = raw[n * 8..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        Ok((mz, intensity))
     }
 
     pub fn read_tile(&mut self, index: usize) -> Result<Tile, ReadError> {
@@ -310,6 +384,10 @@ pub struct ScanReindex<'a, S: ByteSource> {
     window: Vec<WindowTile>,
     k: usize,
     done: bool,
+    /// MS2 plan C6: stored native IDs (SIDS) by spectrum index, and the
+    /// stored MS1 type key from `ms1_selection`.
+    sids: std::collections::HashMap<u32, String>,
+    type_key: String,
 }
 
 struct WindowTile {
@@ -329,6 +407,26 @@ impl<'a, S: ByteSource> ScanReindex<'a, S> {
                 .partial_cmp(&file.tiles[*b].rt_min)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let sids = file
+            .sids
+            .as_ref()
+            .map(|v| {
+                v.iter()
+                    .map(|n| {
+                        (
+                            n.spectrum_index,
+                            String::from_utf8_lossy(&n.id).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let type_key = file
+            .meta
+            .ms1_selection
+            .as_ref()
+            .map(|s| s.key.clone())
+            .unwrap_or_default();
         Self {
             file,
             order,
@@ -336,6 +434,8 @@ impl<'a, S: ByteSource> ScanReindex<'a, S> {
             window: Vec::new(),
             k: 0,
             done: false,
+            sids,
+            type_key,
         }
     }
 
@@ -417,6 +517,15 @@ impl<'a, S: ByteSource> ScanReindex<'a, S> {
             },
             mz,
             intensity,
+            ms_level: 1,
+            native_id: self
+                .sids
+                .get(&rec.spectrum_index)
+                .cloned()
+                .unwrap_or_default(),
+            type_key: self.type_key.clone(),
+            scan_window: None,
+            ms2: None,
         }))
     }
 }
@@ -591,6 +700,7 @@ mod tests {
             section_count: entries.len() as u32,
             file_length: out.len() as u64,
             minor_version: h.minor_version,
+            dir_crc32: format::crc32(&dir_bytes),
             ..h
         };
         out[..consts::HEADER_SIZE].copy_from_slice(&nh.encode());
@@ -744,7 +854,7 @@ mod tests {
         use crate::scanstream::{ScanStreamReader, ScanStreamWriter};
         let mut stream: Vec<u8> = Vec::new();
         {
-            let mut w = ScanStreamWriter::new(&mut stream, 0).unwrap();
+            let mut w = ScanStreamWriter::new(&mut stream, 0, false).unwrap();
             if let Some(t) = &srcm {
                 w.write_metadata(t).unwrap();
             }

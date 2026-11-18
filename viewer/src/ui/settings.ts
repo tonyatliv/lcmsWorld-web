@@ -19,6 +19,14 @@ export interface AppSettings {
   annotationLabels: number;
   mergeIdents: boolean;
   autoAnnotations: boolean;
+  /** MS2 view 1.1: show the spectrum pane when the file has stored MS2 peaks. */
+  ms2Pane: boolean;
+  /** Pane height as a fraction of the stage (clamped 0.15..0.70). */
+  ms2PaneFrac: number;
+  /** MS2 view 1.1 item 3: multi-selection default mode. */
+  ms2Overlay: boolean;
+  /** MS2 view 1.1 item 5: precursor dots (DDA) / DIA window edge lines. */
+  ms2Dots: boolean;
 }
 
 export const SETTINGS_KEY = "lcmsworld.settings";
@@ -35,6 +43,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   annotationLabels: 50,
   mergeIdents: false,
   autoAnnotations: true,
+  ms2Pane: true,
+  ms2PaneFrac: 0.3,
+  ms2Overlay: true,
+  ms2Dots: true,
 };
 
 export const BACKGROUND_PRESETS: { label: string; value: string }[] = [
@@ -67,8 +79,14 @@ function sanitize(raw: unknown): AppSettings {
     "showAnnotations",
     "mergeIdents",
     "autoAnnotations",
+    "ms2Pane",
+    "ms2Overlay",
+    "ms2Dots",
   ] as const) {
     if (typeof src[key] === "boolean") out[key] = src[key] as boolean;
+  }
+  if (typeof src.ms2PaneFrac === "number" && Number.isFinite(src.ms2PaneFrac)) {
+    out.ms2PaneFrac = Math.min(0.7, Math.max(0.15, src.ms2PaneFrac));
   }
   if (typeof src.annotationLabels === "number" && Number.isFinite(src.annotationLabels)) {
     out.annotationLabels = Math.min(MAX_SHOWN, Math.max(0, Math.round(src.annotationLabels)));

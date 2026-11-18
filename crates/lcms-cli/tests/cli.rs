@@ -121,6 +121,10 @@ fn progress_file_ends_done() {
     );
     let text = std::fs::read_to_string(dir.join("p.json")).unwrap();
     assert!(text.contains(r#""state":"done""#), "progress was: {text}");
+    assert!(
+        text.contains(r#""ms2_spectra""#),
+        "progress JSON lacks ms2_spectra: {text}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -207,6 +211,101 @@ fn filtered_file_is_refused_without_allow_filtered() {
 }
 
 #[test]
+fn ms2_flag_values_on_small_dda() {
+    let dir = temp_dir("ms2flags");
+    run(&dir, &["gen-mzml", "--preset", "small-dda", "-o", "d.mzML"]);
+    let cases = [
+        ("off", "peaks off"),
+        ("top", "top 20/100 m/z"),
+        ("top:5", "top 5/100 m/z"),
+        ("all", "peaks all"),
+    ];
+    for (flag, want) in cases {
+        run(&dir, &["build", "d.mzML", "-o", "m.lcms", "--ms2", flag]);
+        let line = info_line(&dir, "m.lcms", "MS2:");
+        assert!(
+            line.contains(want),
+            "--ms2 {flag}: line {line:?} lacks {want:?}"
+        );
+    }
+    // off stores no blocks
+    run(&dir, &["build", "d.mzML", "-o", "m0.lcms", "--ms2", "off"]);
+    let line = info_line(&dir, "m0.lcms", "MS2:");
+    assert!(line.contains("0 blocks"), "{line}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn v1_streams_still_build() {
+    // a hand-written v1 scan stream (PLAN_SERVER 1.4) must still build (C6)
+    let dir = temp_dir("v1stream");
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(b"LCMSSCAN");
+    v.extend_from_slice(&1u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&2u64.to_le_bytes());
+    for (idx, rt) in [(0u32, 1.0f64), (1, 2.0)] {
+        v.extend_from_slice(&0x4E41_4353u32.to_le_bytes()); // "SCAN"
+        v.extend_from_slice(&idx.to_le_bytes());
+        v.extend_from_slice(&rt.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes()); // profile
+        v.extend_from_slice(&3u32.to_le_bytes()); // n
+        for x in [100.0f64, 200.0, 300.0] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [1.0f32, 2.0, 3.0] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    v.extend_from_slice(&0x2044_4E45u32.to_le_bytes()); // "END "
+    v.extend_from_slice(&2u64.to_le_bytes());
+    std::fs::write(dir.join("old.stream"), &v).unwrap();
+    run(&dir, &["build", "old.stream", "-o", "o.lcms"]);
+    let out = run(&dir, &["info", "o.lcms"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("scans:    2"), "{text}");
+    assert!(!text.contains("MS2:"), "v1 stream built no MS2");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn export_stream_round_trip_keeps_ms2_records() {
+    let dir = temp_dir("ms2stream");
+    run(&dir, &["gen-mzml", "--preset", "small-dda", "-o", "d.mzML"]);
+    run(&dir, &["build", "d.mzML", "-o", "orig.lcms"]);
+    let status = Command::new("sh")
+        .current_dir(&dir)
+        .arg("-c")
+        .arg(format!(
+            "'{}' export-stream orig.lcms | '{}' build - -o again.lcms",
+            env!("CARGO_BIN_EXE_lcms"),
+            env!("CARGO_BIN_EXE_lcms")
+        ))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let a = run(&dir, &["ids", "orig.lcms"]);
+    let b = run(&dir, &["ids", "again.lcms"]);
+    assert_eq!(a.stdout, b.stdout, "native IDs differ after round trip");
+    let la = info_line(&dir, "orig.lcms", "MS2:");
+    let lb = info_line(&dir, "again.lcms", "MS2:");
+    // the rebuilt file's peaks_source is the already-filtered stream count, so
+    // compare the stored peak count, spectra, acquisition and block count
+    for pat in [
+        "1500 spectra (dda)",
+        "top 20/100 m/z",
+        "107903 of",
+        "1 blocks",
+    ] {
+        assert!(
+            la.contains(pat) && lb.contains(pat),
+            "round trip lines differ:\n{la}\n{lb}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn thread_count_does_not_change_the_bytes() {
     let dir = temp_dir("threads");
     gen_mzml(&dir);
@@ -222,5 +321,19 @@ fn thread_count_does_not_change_the_bytes() {
     let b = std::fs::read(dir.join("t4.lcms")).unwrap();
     assert_eq!(a.len(), b.len(), "file lengths differ");
     assert_eq!(a, b, "bytes differ between --threads 1 and --threads 4");
+
+    // MS2 plan C4: the same with MS2 spectra flowing through the pipeline
+    run(&dir, &["gen-mzml", "--preset", "small-dda", "-o", "d.mzML"]);
+    run(
+        &dir,
+        &["build", "d.mzML", "-o", "d1.lcms", "--threads", "1"],
+    );
+    run(
+        &dir,
+        &["build", "d.mzML", "-o", "d4.lcms", "--threads", "4"],
+    );
+    let a = std::fs::read(dir.join("d1.lcms")).unwrap();
+    let b = std::fs::read(dir.join("d4.lcms")).unwrap();
+    assert_eq!(a, b, "MS2 bytes differ between --threads 1 and --threads 4");
     std::fs::remove_dir_all(&dir).unwrap();
 }

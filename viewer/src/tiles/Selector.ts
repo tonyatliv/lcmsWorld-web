@@ -139,6 +139,50 @@ export function tileScreenSize(
  * On-screen size (px) of one grid cell of a grid tile, along its coarser axis:
  * the larger of (width / columns) and (height / rows).
  */
+/** The viewing focus for load order: centred across, this fraction of the view up from the bottom. */
+export const FOCUS_FROM_BOTTOM = 0.3;
+
+/**
+ * Load-order weight of a tile: 1 when its on-screen footprint (ground plane) covers the
+ * viewing focus, falling with distance from it (about 0.2 at the top of the view, 0.15 at
+ * the side of a wide view). Only the order tiles are fetched in uses it.
+ */
+export function focusWeight(
+  tidx: TileIndex,
+  idx: number,
+  t: WorldTransform,
+  target: { mz: number; rt: number },
+  vp: ArrayLike<number>,
+  viewW: number,
+  viewH: number,
+): number {
+  // stage pixels relative to the view centre, y up (as tileScreenSize)
+  let x0 = Infinity;
+  let x1 = -Infinity;
+  let y0 = Infinity;
+  let y1 = -Infinity;
+  for (const mz of [tidx.mzMin[idx], tidx.mzMax[idx]]) {
+    for (const rt of [tidx.rtMin[idx], tidx.rtMax[idx]]) {
+      const x = (mz - target.mz) * t.kx * t.sx;
+      const z = (rt - target.rt) * t.kz * t.sz;
+      const w = vp[3] * x + vp[11] * z + vp[15];
+      if (w <= 0) return 1; // reaches behind the camera: it is close, treat as at the focus
+      const px = (((vp[0] * x + vp[8] * z + vp[12]) / w) * viewW) / 2;
+      const py = (((vp[1] * x + vp[9] * z + vp[13]) / w) * viewH) / 2;
+      x0 = Math.min(x0, px);
+      x1 = Math.max(x1, px);
+      y0 = Math.min(y0, py);
+      y1 = Math.max(y1, py);
+    }
+  }
+  const fx = 0;
+  const fy = (FOCUS_FROM_BOTTOM - 0.5) * viewH;
+  const dx = Math.max(x0 - fx, 0, fx - x1);
+  const dy = Math.max(y0 - fy, 0, fy - y1);
+  const dn = Math.hypot(dx, dy) / (0.5 * Math.max(1, Math.min(viewW, viewH)));
+  return 1 / (1 + 2 * dn * dn);
+}
+
 export function cellPx(tidx: TileIndex, idx: number, size: [number, number]): number {
   // exact tiles have no grid: rate them as if they had the standard 128 x 64 one
   const w = tidx.gridW[idx] > 0 ? tidx.gridW[idx] : 128;
@@ -237,7 +281,9 @@ export function select(input: SelectInput): Selection {
     const idx = n.idx;
     if (!isResident(idx)) {
       // not loaded: ask for it, and show its area from the nearest loaded ancestor
-      want.push({ idx, priority: Number.isFinite(n.priority) ? n.priority : 1e9 });
+      // fetch order: blockiest first, weighted towards the viewing focus
+      const fw = focusWeight(tidx, idx, transform, target, vp, viewW, viewH);
+      want.push({ idx, priority: Number.isFinite(n.priority) ? n.priority * fw : 1e9 });
       if (n.fallback >= 0) {
         const fb = n.fallback;
         const padX = ((tidx.mzMax[fb] - tidx.mzMin[fb]) / Math.max(1, tidx.gridW[fb])) * 0.5;

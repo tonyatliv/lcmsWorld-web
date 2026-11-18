@@ -8,6 +8,9 @@ import { settings } from "./settings.ts";
 
 export type Rgb = [number, number, number];
 
+/** MS2 view 1.4: the selection highlight, saturated orange, reads on both themes. */
+export const HIGHLIGHT = "#e8590c";
+
 export function parseHex(hex: string): Rgb {
   const m = /^#?([0-9a-fA-F]{6})$/.exec(hex);
   if (!m) return [0xe6, 0xe7, 0xe9];

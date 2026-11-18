@@ -2,6 +2,7 @@
 // Tile fetch/decode worker (S9, B7). Never throws at message level: errors are
 // posted back with the request id.
 import { unzlibSync } from "fflate";
+import { decodeMs2BlockPeaks } from "../format/ms2.ts";
 import { decodeExactTile, decodeGridTile } from "../format/payloads.ts";
 import { PortSource } from "../io/ByteSource.ts";
 
@@ -44,6 +45,31 @@ interface FetchErr {
 
 export type FetchReply = FetchOk | FetchErr;
 
+/** MS2 view 1.2: fetch + inflate + split one M2BK payload off the main thread. */
+export interface Ms2BlockRequest {
+  id: number;
+  encoding: number; // 0 raw, 1 zlib
+  offset: number;
+  length: number;
+  rawLength: number;
+  peakCount: number;
+  source: { url: string } | { blob: Blob } | { port: true };
+}
+
+export interface Ms2BlockOk {
+  id: number;
+  ok: true;
+  kind: "ms2block";
+  mz: Float64Array;
+  inten: Float32Array;
+}
+
+export interface Ms2BlockErr {
+  id: number;
+  ok: false;
+  err: string;
+}
+
 let rtStart: Float64Array = new Float64Array(0);
 let rtEnd: Float64Array = new Float64Array(0);
 let portSource: PortSource | null = null; // F12: reads served by the build worker
@@ -57,27 +83,60 @@ function scanSlot(id: number): number {
   return id;
 }
 
+async function readRange(
+  offset: number,
+  length: number,
+  source: { url: string } | { blob: Blob } | { port: true },
+  ctrl: AbortController,
+): Promise<Uint8Array> {
+  if (portSource) {
+    return new Uint8Array(await portSource.read(offset, length));
+  }
+  if ("url" in source) {
+    const resp = await fetch(source.url, {
+      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+      signal: ctrl.signal,
+    });
+    if (resp.status !== 206) throw new Error(`HTTP ${resp.status}: server does not support range requests`);
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+  if ("blob" in source) {
+    return new Uint8Array(await source.blob.slice(offset, offset + length).arrayBuffer());
+  }
+  throw new Error("tile worker: no byte source configured");
+}
+
+async function handleMs2Block(req: Ms2BlockRequest): Promise<Ms2BlockOk | Ms2BlockErr> {
+  try {
+    const ctrl = new AbortController();
+    const raw0 = await readRange(req.offset, req.length, req.source, ctrl);
+    const payload = req.encoding === 1 ? unzlibSync(raw0) : raw0;
+    if (payload.byteLength !== req.rawLength) {
+      throw new Error(`ms2block: inflated ${payload.byteLength}, expected ${req.rawLength}`);
+    }
+    if (payload.byteLength !== req.peakCount * 12) {
+      throw new Error(`ms2block: ${payload.byteLength} bytes for ${req.peakCount} peaks`);
+    }
+    const copy = new Uint8Array(payload.byteLength);
+    copy.set(payload);
+    const { mz, inten } = decodeMs2BlockPeaks(copy.buffer, req.peakCount);
+    return { id: req.id, ok: true, kind: "ms2block", mz, inten };
+  } catch (err) {
+    return { id: req.id, ok: false, err: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function handle(req: FetchRequest): Promise<FetchReply> {
   try {
     aborted.delete(req.id);
     const ctrl = new AbortController();
     abortedAbort.set(req.id, ctrl);
     let raw: Uint8Array;
-    if (portSource) {
-      raw = new Uint8Array(await portSource.read(req.offset, req.length));
-    } else if ("url" in req.source) {
-      const resp = await fetch(req.source.url, {
-        headers: { Range: `bytes=${req.offset}-${req.offset + req.length - 1}` },
-        signal: ctrl.signal,
-      });
-      if (resp.status !== 206) throw new Error(`HTTP ${resp.status}: server does not support range requests`);
-      raw = new Uint8Array(await resp.arrayBuffer());
-    } else if ("blob" in req.source) {
-      raw = new Uint8Array(await req.source.blob.slice(req.offset, req.offset + req.length).arrayBuffer());
-    } else {
-      throw new Error("tile worker: no byte source configured");
+    try {
+      raw = await readRange(req.offset, req.length, req.source, ctrl);
+    } finally {
+      abortedAbort.delete(req.id);
     }
-    abortedAbort.delete(req.id);
     if (aborted.has(req.id)) return { id: req.id, ok: false, err: "aborted" };
     const payload = req.encoding === 1 ? unzlibSync(raw) : raw;
     if (req.kind === "grid") {
@@ -177,7 +236,8 @@ self.onmessage = (ev: MessageEvent) => {
     | { kind: "init"; scanIds: Int32Array; rtStart: Float64Array; rtEnd: Float64Array; port?: MessagePort }
     | { kind: "fetch"; req: FetchRequest }
     | { kind: "cancel"; id: number }
-    | { kind: "scans"; rtStart: Float64Array; rtEnd: Float64Array };
+    | { kind: "scans"; rtStart: Float64Array; rtEnd: Float64Array }
+    | { kind: "ms2block"; req: Ms2BlockRequest };
   if (msg.kind === "init") {
     rtStart = msg.rtStart;
     rtEnd = msg.rtEnd;
@@ -187,6 +247,16 @@ self.onmessage = (ev: MessageEvent) => {
   if (msg.kind === "scans") {
     rtStart = msg.rtStart;
     rtEnd = msg.rtEnd;
+    return;
+  }
+  if (msg.kind === "ms2block") {
+    void handleMs2Block(msg.req).then((reply) => {
+      const transfer: Transferable[] = [];
+      if (reply.ok) {
+        transfer.push(reply.mz.buffer as ArrayBuffer, reply.inten.buffer as ArrayBuffer);
+      }
+      (self as unknown as Worker).postMessage(reply, transfer);
+    });
     return;
   }
   if (msg.kind === "cancel") {

@@ -25,7 +25,7 @@ test("dropping an mzML builds it in the tab, opens it, and matches the native bu
   const d = await dl;
   const out = "/tmp/opencode/browser_small.lcms";
   await d.saveAs(out);
-  const nativeSize = 5589633; // native `lcms build small.mzML` length (K2b adds SRCM + scan flags; was 5589417 at J2)
+  const nativeSize = 5590582; // native `lcms build small.mzML` length (C2 adds dir_crc/generation header fields + META acquisition; was 5589633 pre-MS2)
   const builtSize = await page.evaluate(async () => {
     const dir = await navigator.storage.getDirectory();
     const h = await dir.getFileHandle("small.lcms");
@@ -37,6 +37,25 @@ test("dropping an mzML builds it in the tab, opens it, and matches the native bu
   });
   expect(report).toContain("structure: OK");
   expect(report).toContain("fidelity: OK");
+});
+
+test("an mzML with MS2 builds in the tab and its META carries ms2", async ({ page }) => {
+  const dda = new URL("../public/fixtures/small_dda.mzML", import.meta.url);
+  test.skip(!existsSync(dda), "public/fixtures/small_dda.mzML missing (copy from testdata/synth)");
+  test.setTimeout(420_000);
+  await page.goto("/");
+  await page.setInputFiles("#file", dda.pathname);
+  await expect(page.locator("#stored")).toContainText("small_dda.lcms", { timeout: 300_000 });
+  const meta = await page.evaluate(() => {
+    const m = window.lcmsState.file?.meta as unknown as
+      | { ms2?: { acquisition: string; peaks: string; spectra: number }; ms1_selection?: { key: string } }
+      | undefined;
+    return m ?? null;
+  });
+  expect(meta?.ms2).toBeTruthy();
+  expect(meta?.ms2?.acquisition).toBe("dda");
+  expect(meta?.ms2?.peaks).toBe("top");
+  expect(meta?.ms2?.spectra).toBe(1500);
 });
 
 test("cancel mid-build leaves nothing stored", async ({ page }) => {

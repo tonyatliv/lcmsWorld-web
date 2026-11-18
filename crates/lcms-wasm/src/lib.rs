@@ -204,6 +204,10 @@ fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOption
         root_fanout: opts.root_fanout.unwrap_or(defaults.root_fanout),
         root_max: opts.root_max.unwrap_or(defaults.root_max),
         strip_mz_slices: defaults.strip_mz_slices,
+        // MS2 plan 1.11: the WASM build always uses the default `top` mode
+        ms2: defaults.ms2,
+        m2bk_max_spectra: defaults.m2bk_max_spectra,
+        m2bk_max_peaks: defaults.m2bk_max_peaks,
     })
 }
 

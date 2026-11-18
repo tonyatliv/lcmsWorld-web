@@ -12,8 +12,17 @@ const SOURCE = new URL("../../testdata/synth/small.mzML", import.meta.url);
 
 test.skip(!existsSync(mzml), "public/fixtures/small.mzML missing (copy from testdata/synth)");
 
-function sha256(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+// C2/1.3: the header `generation` (byte 56) counts tail writes, so a browser
+// build with checkpoints and a single-tail native build differ ONLY there.
+// Everything else must be byte-identical.
+function sha256ExceptGeneration(path: string): string {
+  const buf = readFileSync(path);
+  buf.writeUInt32LE(0, 56);
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function generation(path: string): number {
+  return readFileSync(path).readUInt32LE(56);
 }
 
 test("build while viewing: strips appear, camera survives checkpoints, final file matches native @slow", async ({
@@ -114,7 +123,9 @@ test("build while viewing: strips appear, camera survives checkpoints, final fil
   logPhase("download event");
   const stored = "/tmp/opencode/f12_stored_small.lcms";
   await d.saveAs(stored);
-  expect(sha256(stored)).toBe(sha256(native));
+  expect(sha256ExceptGeneration(stored)).toBe(sha256ExceptGeneration(native));
+  expect(generation(native)).toBe(1);
+  expect(generation(stored)).toBeGreaterThanOrEqual(3); // one per checkpoint + final
 
   for (let i = 0; i < 6; i++) {
     console.log("post-done stats:", JSON.stringify(await page.evaluate(() => window.lcmsStats())));

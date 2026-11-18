@@ -274,8 +274,14 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
     popup.addEventListener("keydown", (e) => onLevelKey(e, level));
     popup.style.left = `${x}px`;
     popup.style.top = `${y}px`;
+    popup.style.maxHeight = `${window.innerHeight - 8}px`;
+    popup.style.overflowY = "auto";
     stack.push(level);
     document.body.append(popup);
+    // keep the menu on screen: shift it left / up when it would overflow
+    const rr = popup.getBoundingClientRect();
+    if (rr.right > window.innerWidth - 4) popup.style.left = `${Math.max(4, window.innerWidth - 4 - rr.width)}px`;
+    if (rr.bottom > window.innerHeight - 4) popup.style.top = `${Math.max(4, window.innerHeight - 4 - rr.height)}px`;
     return level;
   };
 

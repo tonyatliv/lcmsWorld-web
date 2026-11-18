@@ -25,11 +25,13 @@ struct ThreadedSource {
 }
 
 impl ThreadedSource {
-    fn spawn<S>(mut src: S) -> Self
+    fn spawn<S>(mut src: S, ms2_peaks: bool) -> Self
     where
         S: ScanSource + Send + 'static,
     {
         use std::sync::atomic::Ordering;
+        // MS2 plan 1.7: ask for MS2 peak arrays before the reader thread starts
+        src.set_ms2_peaks(ms2_peaks);
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         let consumed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let meta = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -38,7 +40,7 @@ impl ThreadedSource {
             let meta = std::sync::Arc::clone(&meta);
             std::thread::spawn(move || {
                 loop {
-                    match src.next_scan() {
+                    match src.next_spectrum() {
                         Ok(Some(sc)) => {
                             consumed.store(src.bytes_consumed(), Ordering::Relaxed);
                             if tx.send(Ok(sc)).is_err() {
@@ -71,8 +73,16 @@ impl ScanSource for ThreadedSource {
     fn bytes_consumed(&self) -> u64 {
         self.consumed.load(std::sync::atomic::Ordering::Relaxed)
     }
+    // clone, not take: acquisition_hint is consulted later (in write_tail) and
+    // needs the same text
     fn source_metadata(&mut self) -> Option<String> {
-        self.meta.lock().unwrap().take()
+        self.meta.lock().unwrap().clone()
+    }
+    fn acquisition_hint(&self) -> (Option<[f64; 2]>, Option<f64>) {
+        // the reader thread stores the META text when it finishes, which is
+        // before the builder ever writes the tail
+        let guard = self.meta.lock().unwrap();
+        lcms_core::scanstream::meta_acquisition(guard.as_deref().unwrap_or(""))
     }
 }
 
@@ -88,6 +98,10 @@ enum Preset {
     Tiny,
     Small,
     Big,
+    SmallDda,
+    SmallDia,
+    SmallMixed,
+    SmallIm,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -133,6 +147,9 @@ enum Command {
         /// (default: all cores; 1 = no parallelism)
         #[arg(long)]
         threads: Option<usize>,
+        /// MS2 plan 1.7: how MS2 peaks are stored (default `top`)
+        #[arg(long, value_parser = parse_ms2_mode, default_value = "top")]
+        ms2: lcms_core::builder::Ms2Mode,
     },
     /// Print META, tile counts and compression ratio
     Info {
@@ -141,6 +158,12 @@ enum Command {
         #[arg(long)]
         source_metadata: bool,
     },
+    /// Print the stored native spectrum IDs (spectrum_index TAB id); hidden
+    #[command(hide = true)]
+    Ids { file: PathBuf },
+    /// hidden: print one MS2 spectrum's stored peaks as JSON (fixture generation)
+    #[command(hide = true)]
+    Ms2Peaks { file: PathBuf, index: usize },
     /// Check structure, and fidelity when --source is given
     Verify {
         file: PathBuf,
@@ -154,21 +177,8 @@ enum Command {
     },
     /// Generate a synthetic mzML file
     GenMzml {
-        #[arg(long, value_enum, default_value = "small")]
-        preset: Preset,
-        /// Size in MB for the big preset
-        #[arg(long)]
-        mb: Option<u64>,
-        #[arg(long)]
-        centroid: bool,
-        #[arg(long)]
-        f32: bool,
-        #[arg(long)]
-        no_zlib: bool,
-        #[arg(long)]
-        indexed: bool,
-        #[arg(short, long)]
-        out: PathBuf,
+        #[command(flatten)]
+        args: GenMzmlArgs,
     },
     /// Dump a tile's record and first values
     DumpTile { file: PathBuf, index: usize },
@@ -208,6 +218,7 @@ fn real_main(cli: Cli) -> Result<()> {
             strip_max_scans,
             timing,
             threads,
+            ms2,
         } => cmd_build(
             input,
             out,
@@ -219,7 +230,10 @@ fn real_main(cli: Cli) -> Result<()> {
             strip_max_scans,
             timing,
             threads,
+            ms2,
         ),
+        Command::Ids { file } => cmd_ids(file),
+        Command::Ms2Peaks { file, index } => cmd_ms2_peaks(file, index),
         Command::Info {
             file,
             source_metadata,
@@ -229,15 +243,7 @@ fn real_main(cli: Cli) -> Result<()> {
             source,
             allow_incomplete,
         } => cmd_verify(file, source, allow_incomplete),
-        Command::GenMzml {
-            preset,
-            mb,
-            centroid,
-            f32,
-            no_zlib,
-            indexed,
-            out,
-        } => cmd_gen_mzml(preset, mb, centroid, f32, no_zlib, indexed, out),
+        Command::GenMzml { args } => cmd_gen_mzml(args),
         Command::DumpTile { file, index } => cmd_dump_tile(file, index),
         Command::ExportStream {
             input,
@@ -267,6 +273,7 @@ fn write_progress_file(
     bytes: u64,
     input_bytes: u64,
     elapsed_s: f64,
+    ms2_spectra: u64,
     error: Option<&str>,
 ) -> Result<()> {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
@@ -274,7 +281,7 @@ fn write_progress_file(
         .map(|e| format!(",\"error\":\"{}\"", esc(e)))
         .unwrap_or_default();
     let json = format!(
-        "{{\"state\":\"{state}\",\"scans\":{scans},\"expected_scans\":{expected_scans},\"bytes\":{bytes},\"input_bytes\":{input_bytes},\"elapsed_s\":{elapsed_s:.1}{err}}}"
+        "{{\"state\":\"{state}\",\"scans\":{scans},\"expected_scans\":{expected_scans},\"bytes\":{bytes},\"input_bytes\":{input_bytes},\"elapsed_s\":{elapsed_s:.1},\"ms2_spectra\":{ms2_spectra}{err}}}"
     );
     let tmp = {
         let mut t = path.as_os_str().to_os_string();
@@ -298,6 +305,7 @@ fn cmd_build(
     strip_max_scans: Option<usize>,
     timing: bool,
     threads: Option<usize>,
+    ms2: lcms_core::builder::Ms2Mode,
 ) -> Result<()> {
     let stdin_in = input == Path::new("-");
     let out = match out {
@@ -331,6 +339,7 @@ fn cmd_build(
     };
 
     let mut options = BuilderOptions {
+        ms2,
         source_name: source_name.unwrap_or_else(|| {
             if stdin_in {
                 "stdin".to_string()
@@ -351,26 +360,36 @@ fn cmd_build(
 
     let expected_scans;
     // K3 step 2: the reader runs on its own thread (CLI only)
+    let ms2_on = options.ms2 != lcms_core::builder::Ms2Mode::Off;
     let source: Box<dyn ScanSource + Send> = if is_stream {
         let r = ScanStreamReader::new(br).context("read scan stream header")?;
         expected_scans = r.expected_scans();
-        Box::new(ThreadedSource::spawn(r))
+        Box::new(ThreadedSource::spawn(r, ms2_on))
     } else {
         expected_scans = 0;
         // K2b: HeadCapture wrapper records the mzML header for the SRCM section
         let m = lcms_core::mzml::MzmlSource::new(br).context("parse mzML header")?;
-        Box::new(ThreadedSource::spawn(m))
+        Box::new(ThreadedSource::spawn(m, ms2_on))
     };
     let started = Instant::now();
     let run = || -> Result<builder::BuildSummary> {
         if let Some(p) = &progress_file {
-            write_progress_file(p, "running", 0, expected_scans, 0, input_bytes, 0.0, None)?;
+            write_progress_file(
+                p,
+                "running",
+                0,
+                expected_scans,
+                0,
+                input_bytes,
+                0.0,
+                0,
+                None,
+            )?;
         }
         let sink = FileSink::create(&part).with_context(|| part.display().to_string())?;
         let mut last_print = Instant::now();
         let mut last_prog = Instant::now();
         let started_p = started;
-        let prog_path = progress_file.clone();
         let mut session =
             builder::BuildSession::with_progress(source, sink, options, move |bytes, scans| {
                 if last_print.elapsed().as_secs_f64() >= 1.0 {
@@ -383,24 +402,25 @@ fn cmd_build(
                     let _ = std::io::stderr().flush();
                     last_print = Instant::now();
                 }
-                if let Some(p) = &prog_path {
-                    if last_prog.elapsed().as_secs_f64() >= 1.0 {
-                        last_prog = Instant::now();
-                        let _ = write_progress_file(
-                            p,
-                            "running",
-                            scans,
-                            expected_scans,
-                            bytes,
-                            input_bytes,
-                            started_p.elapsed().as_secs_f64(),
-                            None,
-                        );
-                    }
-                }
             });
         let mut last_ckpt = Instant::now();
         loop {
+            if let Some(p) = &progress_file {
+                if last_prog.elapsed().as_secs_f64() >= 1.0 {
+                    last_prog = Instant::now();
+                    let _ = write_progress_file(
+                        p,
+                        "running",
+                        session.scans_done(),
+                        expected_scans,
+                        session.bytes_consumed(),
+                        input_bytes,
+                        started_p.elapsed().as_secs_f64(),
+                        session.ms2_done(),
+                        None,
+                    );
+                }
+            }
             let st = session.step(16)?;
             if st == builder::StepStatus::StripBuilt {
                 // D5: write a checkpoint after a strip when enough time has passed
@@ -442,6 +462,7 @@ fn cmd_build(
                     0,
                     input_bytes,
                     started.elapsed().as_secs_f64(),
+                    0,
                     Some(&format!("{e:#}")),
                 );
             }
@@ -463,6 +484,7 @@ fn cmd_build(
             summary.point_count,
             input_bytes,
             secs,
+            summary.ms2_spectra,
             None,
         )?;
     }
@@ -503,6 +525,15 @@ fn cmd_build(
             "filtered (not faithful)"
         }
     );
+    // C6: MS1 selection, MS2 and MS3+ counts on the summary line
+    println!(
+        "  ms2 {} spectra ({} blocks), ms1 kept {} skipped {}, ms3+ {}",
+        summary.ms2_spectra,
+        summary.ms2_blocks,
+        summary.scan_count,
+        summary.ms1_skipped,
+        summary.ms3plus
+    );
     Ok(())
 }
 
@@ -527,17 +558,98 @@ fn cmd_export_stream_from_lcms(
         )),
         None => Box::new(BufWriter::new(std::io::stdout())),
     };
-    let mut sw = ScanStreamWriter::new(w, f.meta.scan_count).context("write scan stream header")?;
+    // C6: v2 export re-emits the stored MS2 spectra as MS2 records
+    let m2n = f.m2ix.as_ref().map_or(0, |v| v.len()) as u64;
+    let mut sw = ScanStreamWriter::new(w, f.meta.scan_count + m2n, m2n > 0)
+        .context("write stream header")?;
     if let Some(text) = &f.srcm {
         sw.write_metadata(text)
             .context("write scan stream META record")?;
     }
-    let mut ri = ScanReindex::new(&mut f);
     let mut scans = 0u64;
-    while let Some(sc) = ri.next_scan().context("re-index scans")? {
-        sw.write_scan(&sc).context("write scan stream record")?;
-        scans += 1;
+    {
+        let mut ri = ScanReindex::new(&mut f);
+        while let Some(sc) = ri.next_scan().context("re-index scans")? {
+            sw.write_scan(&sc).context("write scan stream record")?;
+            scans += 1;
+        }
     }
+    let mut ms2out = 0u64;
+    if let Some(m2ix) = f.m2ix.clone() {
+        let sidmap: std::collections::HashMap<u32, String> = f
+            .sids
+            .as_ref()
+            .map(|v| {
+                v.iter()
+                    .map(|n| {
+                        (
+                            n.spectrum_index,
+                            String::from_utf8_lossy(&n.id).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut cache: std::collections::HashMap<u32, (Vec<f64>, Vec<f32>)> = Default::default();
+        for rec in &m2ix {
+            let (mz, intensity) = if rec.flags & lcms_core::format::MS2_FLAG_PEAKS != 0 {
+                use std::collections::hash_map::Entry;
+                if let Entry::Vacant(v) = cache.entry(rec.block) {
+                    let pair = f
+                        .read_ms2_block(rec.block as usize)
+                        .map_err(|e| anyhow::anyhow!("read MS2 block {}: {e}", rec.block))?;
+                    v.insert(pair);
+                }
+                let (m, i) = &cache[&rec.block];
+                let a = rec.first_peak as usize;
+                let n = rec.n_peaks as usize;
+                (m[a..a + n].to_vec(), i[a..a + n].to_vec())
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let has_bounds = f64::from(rec.iso_lo).is_finite() && f64::from(rec.iso_hi).is_finite();
+            let sc = lcms_core::mzml::Scan {
+                spectrum_index: rec.spectrum_index,
+                rt_seconds: rec.rt,
+                mode: if rec.flags & lcms_core::format::MS2_FLAG_CENTROID != 0 {
+                    lcms_core::mzml::SpectrumMode::Centroid
+                } else {
+                    lcms_core::mzml::SpectrumMode::Profile
+                },
+                mz,
+                intensity,
+                ms_level: 2,
+                native_id: sidmap.get(&rec.spectrum_index).cloned().unwrap_or_default(),
+                type_key: String::new(),
+                scan_window: None,
+                ms2: Some(lcms_core::mzml::Ms2Info {
+                    precursor_mz: rec.precursor_mz,
+                    iso_lo: if has_bounds {
+                        f64::from(rec.iso_lo)
+                    } else {
+                        f64::NAN
+                    },
+                    iso_hi: if has_bounds {
+                        f64::from(rec.iso_hi)
+                    } else {
+                        f64::NAN
+                    },
+                    precursor_is_target: rec.flags & lcms_core::format::MS2_FLAG_TARGET != 0,
+                    parent_index: if rec.parent_index == lcms_core::format::MS2_NO_PARENT {
+                        u32::MAX
+                    } else {
+                        rec.parent_index
+                    },
+                    charge: u32::from(rec.charge),
+                    collision_energy: f64::from(rec.collision_energy),
+                    precursor_intensity: f64::from(rec.precursor_intensity),
+                }),
+            };
+            sw.write_ms2(&sc).context("write scan stream MS2 record")?;
+            ms2out += 1;
+        }
+    }
+    scans += ms2out;
     sw.finish().context("write scan stream end record")?;
     if let Some(p) = &out {
         eprintln!("wrote {p} ({scans} scans)", p = p.display());
@@ -565,7 +677,7 @@ fn cmd_export_stream(input: PathBuf, out: Option<PathBuf>, allow_filtered: bool)
         )),
         None => Box::new(BufWriter::new(std::io::stdout())),
     };
-    let mut sw = ScanStreamWriter::new(w, 0).context("write scan stream header")?;
+    let mut sw = ScanStreamWriter::new(w, 0, false).context("write scan stream header")?;
     let mut scans = 0u64;
     while let Some(s) = reader.next_scan().context("read mzML scans")? {
         sw.write_scan(&s).context("write scan stream record")?;
@@ -578,6 +690,57 @@ fn cmd_export_stream(input: PathBuf, out: Option<PathBuf>, allow_filtered: bool)
     Ok(())
 }
 
+fn cmd_ids(file: PathBuf) -> Result<()> {
+    let f = open(&file)?;
+    let sids = match &f.sids {
+        Some(s) => s.clone(),
+        None => anyhow::bail!("no SIDS section in {}", file.display()),
+    };
+    for s in &sids {
+        println!("{}\t{}", s.spectrum_index, String::from_utf8_lossy(&s.id));
+    }
+    Ok(())
+}
+
+fn cmd_ms2_peaks(file: PathBuf, index: usize) -> Result<()> {
+    let mut f = open(&file)?;
+    let ix = match &f.m2ix {
+        Some(v) => v.clone(),
+        None => anyhow::bail!("no M2IX section in {}", file.display()),
+    };
+    let rec = ix
+        .get(index)
+        .ok_or_else(|| anyhow::anyhow!("MS2 index {} out of range", index))?;
+    let (mz_all, inten_all) = if rec.block == format::MS2_NO_BLOCK {
+        (Vec::new(), Vec::new())
+    } else {
+        f.read_ms2_block(rec.block as usize)?
+    };
+    let lo = rec.first_peak as usize;
+    let hi = lo + rec.n_peaks as usize;
+    let out = serde_json::json!({
+        "i": index,
+        "rt": rec.rt,
+        "precursor_mz": rec.precursor_mz,
+        "iso_lo": rec.iso_lo,
+        "iso_hi": rec.iso_hi,
+        "spectrum_index": rec.spectrum_index,
+        "parent_index": rec.parent_index,
+        "window": rec.window,
+        "charge": rec.charge,
+        "flags": rec.flags,
+        "block": rec.block,
+        "first_peak": rec.first_peak,
+        "n_peaks": rec.n_peaks,
+        "collision_energy": rec.collision_energy,
+        "precursor_intensity": rec.precursor_intensity,
+        "mz": &mz_all[lo..hi],
+        "inten": &inten_all[lo..hi],
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
 fn open(file: &Path) -> Result<LcmsFile<FileSource>> {
     open_with(file, false)
 }
@@ -585,6 +748,47 @@ fn open(file: &Path) -> Result<LcmsFile<FileSource>> {
 fn open_with(file: &Path, allow_incomplete: bool) -> Result<LcmsFile<FileSource>> {
     let src = FileSource::open(file).with_context(|| file.display().to_string())?;
     LcmsFile::open_with(src, allow_incomplete).with_context(|| file.display().to_string())
+}
+
+/// `--ms2 off|top|top:N|all` (plan 1.7).
+fn parse_ms2_mode(v: &str) -> Result<lcms_core::builder::Ms2Mode> {
+    use lcms_core::builder::Ms2Mode;
+    if v == "off" {
+        return Ok(Ms2Mode::Off);
+    }
+    if v == "all" {
+        return Ok(Ms2Mode::All);
+    }
+    if v == "top" {
+        return Ok(Ms2Mode::Top(None));
+    }
+    if let Some(rest) = v.strip_prefix("top:") {
+        let n: u32 = rest
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--ms2 top:N needs an integer N, got {v:?}"))?;
+        if n == 0 {
+            anyhow::bail!("--ms2 top:0 makes no sense; use --ms2 off");
+        }
+        return Ok(Ms2Mode::Top(Some(n)));
+    }
+    anyhow::bail!("--ms2 must be off, top, top:N or all, got {v:?}")
+}
+
+fn serde_ms2_acq(a: &lcms_core::format::Ms2Acquisition) -> &'static str {
+    use lcms_core::format::Ms2Acquisition::*;
+    match a {
+        Dda => "dda",
+        Dia => "dia",
+        Unknown => "unknown",
+    }
+}
+
+fn human_millions(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else {
+        n.to_string()
+    }
 }
 
 fn cmd_info(file: PathBuf, source_metadata: bool) -> Result<()> {
@@ -626,6 +830,58 @@ fn cmd_info(file: PathBuf, source_metadata: bool) -> Result<()> {
             println!("source metadata: {fmt}, {} bytes", text.len());
         }
         None => println!("source metadata: none"),
+    }
+    // MS2 plan 1.11: acquisition, MS1 selection and MS2 lines
+    let a = &f.meta.acquisition;
+    println!(
+        "acquisition: status {}{}{}",
+        a.as_ref().map(|x| x.status.as_str()).unwrap_or("-"),
+        match a.as_ref().and_then(|x| x.scan_range) {
+            Some([lo, hi]) => format!(", m/z [{lo}, {hi}]"),
+            None => String::new(),
+        },
+        match a.as_ref().and_then(|x| x.planned_rt_max) {
+            Some(t) => format!(", planned RT {t:.0} s"),
+            None => String::new(),
+        }
+    );
+    if let Some(sel) = &f.meta.ms1_selection {
+        println!(
+            "MS1: kept {} scans of type \"{}\", skipped {} of {} other type(s)",
+            sel.kept,
+            sel.key,
+            sel.skipped,
+            sel.others.len()
+        );
+    }
+    if let Some(m) = &f.meta.ms2 {
+        let nblocks = f.m2bk.as_ref().map_or(0, |b| b.len());
+        let peaks = match m.peaks {
+            format::Ms2PeaksMode::Top => {
+                format!("top {}/{} m/z", m.top_n.unwrap_or(0), m.window_mz)
+            }
+            format::Ms2PeaksMode::All => "all".to_string(),
+            format::Ms2PeaksMode::Off => "off".to_string(),
+        };
+        let windows = match &f.m2wn {
+            Some(w) if !w.is_empty() => {
+                let lo = w.first().unwrap().lo;
+                let hi = w.last().unwrap().hi;
+                // windows are uniform only in synthetic data; report the span
+                format!(", {} windows [{lo}..{hi}]", w.len())
+            }
+            _ => String::new(),
+        };
+        println!(
+            "MS2: {} spectra ({}), peaks {}: {} of {} stored, {} blocks{}",
+            m.spectra,
+            serde_ms2_acq(&m.acquisition),
+            peaks,
+            human_millions(m.peaks_stored),
+            human_millions(m.peaks_source),
+            nblocks,
+            windows
+        );
     }
     println!("tiles:    {} (roots {})", f.tiles.len(), f.root_count);
     let mut by_kind = [0u64; 2];
@@ -704,21 +960,53 @@ fn cmd_verify(file: PathBuf, source: Option<PathBuf>, allow_incomplete: bool) ->
     Ok(())
 }
 
-fn cmd_gen_mzml(
+/// gen-mzml options (clap flattened; 8 fields would trip clippy's arg limit)
+#[derive(clap::Args)]
+struct GenMzmlArgs {
+    #[arg(long, value_enum, default_value = "small")]
     preset: Preset,
+    /// Size in MB for the big preset
+    #[arg(long)]
     mb: Option<u64>,
+    /// MS1 scan count override for any preset (C8: small MS2 fixture)
+    #[arg(long)]
+    scans: Option<usize>,
+    #[arg(long)]
     centroid: bool,
+    #[arg(long)]
     f32: bool,
+    #[arg(long)]
     no_zlib: bool,
+    #[arg(long)]
     indexed: bool,
+    #[arg(short, long)]
     out: PathBuf,
-) -> Result<()> {
+}
+
+fn cmd_gen_mzml(args: GenMzmlArgs) -> Result<()> {
+    let GenMzmlArgs {
+        preset,
+        mb,
+        scans,
+        centroid,
+        f32,
+        no_zlib,
+        indexed,
+        out,
+    } = args;
     let params = match preset {
         Preset::Tiny => synth::presets::tiny(),
         Preset::Small => synth::presets::small(),
         Preset::Big => synth::presets::big(mb.context("--big needs --mb N")?),
+        Preset::SmallDda => synth::presets::small_dda(),
+        Preset::SmallDia => synth::presets::small_dia(),
+        Preset::SmallMixed => synth::presets::small_mixed(),
+        Preset::SmallIm => synth::presets::small_im(),
     };
     let mut params = params;
+    if let Some(n) = scans {
+        params.n_scans = n;
+    }
     if centroid {
         params.mode = synth::Mode::Centroid;
     }

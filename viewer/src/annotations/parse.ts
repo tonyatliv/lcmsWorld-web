@@ -24,6 +24,12 @@ export interface Annotation {
   accession: string;
   /** modifications as text, "" when none */
   mods: string;
+  /** MS2 view 1.5: the spectrum this identification came from (native ID) */
+  spectrumId?: string;
+  /** the SpectraData the result refers to (name, else file name from location) */
+  spectraData?: string;
+  /** set by placeBySpectrum: the M2IX row to select when the label is clicked */
+  spectrumIndex?: number;
 }
 
 export type AnnotationFormat = "csv" | "tsv" | "mztab" | "mzid";
@@ -120,6 +126,7 @@ const COLS = {
   score: ["score", "-10lgp", "local confidence(%)"],
   accession: ["accession", "protein accession", "proteins", "protein"],
   mods: ["ptm", "modifications", "mods"],
+  id: ["spectrum id", "spectrumid", "scan", "scan number"],
 };
 
 function findCol(header: string[], names: string[]): number {
@@ -143,6 +150,7 @@ function parseDelimited(text: string, delim: string, runRtMaxSec: number, format
     score: findCol(header, COLS.score),
     accession: findCol(header, COLS.accession),
     mods: findCol(header, COLS.mods),
+    id: findCol(header, COLS.id),
   };
   if (c.label < 0 || c.mz < 0 || c.rt < 0) {
     throw new AnnotationError(
@@ -169,6 +177,7 @@ function parseDelimited(text: string, delim: string, runRtMaxSec: number, format
       continue;
     }
     const score = c.score >= 0 ? num(cells[c.score]) : NaN;
+    const idRaw = c.id >= 0 ? (cells[c.id] ?? "").trim() : "";
     rows.push({
       mz,
       rt,
@@ -176,6 +185,7 @@ function parseDelimited(text: string, delim: string, runRtMaxSec: number, format
       score: Number.isFinite(score) ? score : null,
       accession: c.accession >= 0 ? (cells[c.accession] ?? "").trim() : "",
       mods: c.mods >= 0 ? (cells[c.mods] ?? "").trim() : "",
+      ...(idRaw === "" ? {} : { spectrumId: /^\d+$/.test(idRaw) ? `scan=${idRaw}` : idRaw }),
     });
     maxRt = Math.max(maxRt, rt);
   }
@@ -208,16 +218,20 @@ function parseMztab(text: string): ParseResult {
     const cAcc = col("accession");
     const cMods = col("modifications");
     const cScore = header.findIndex((h) => h.startsWith("search_engine_score[1]") || h.startsWith("best_search_engine_score[1]"));
-    if (cSeq < 0 || cMz < 0 || cRt < 0) continue;
+    const cRef = col("spectra_ref");
+    if (cSeq < 0 || cMz < 0 || (cRt < 0 && cRef < 0)) continue;
     const out: Annotation[] = [];
     let skipped = 0;
     for (const l of lines) {
       if (!l.startsWith(row + "\t")) continue;
       const cells = l.split("\t");
       const mz = num(cells[cMz]);
-      const rt = num((cells[cRt] ?? "").split("|")[0]); // a list of times: take the first
+      const rt = cRt >= 0 ? num((cells[cRt] ?? "").split("|")[0]) : NaN; // a list of times: take the first
       const label = (cells[cSeq] ?? "").trim();
-      if (!Number.isFinite(mz) || !Number.isFinite(rt) || label === "" || label === "null") {
+      // MS2 view 1.5: no retention_time is OK when spectra_ref gives a spectrum ID
+      const ref = cRef >= 0 ? (cells[cRef] ?? "").trim() : "";
+      const specId = ref.includes(":") ? ref.slice(ref.indexOf(":") + 1) : "";
+      if (!Number.isFinite(mz) || (!Number.isFinite(rt) && specId === "") || label === "" || label === "null") {
         skipped++;
         continue;
       }
@@ -230,6 +244,7 @@ function parseMztab(text: string): ParseResult {
         score: Number.isFinite(score) ? score : null,
         accession: cAcc >= 0 ? (cells[cAcc] ?? "").trim().replace(/^null$/, "") : "",
         mods: mods === "null" ? "" : mods,
+        ...(specId === "" ? {} : { spectrumId: specId }),
       });
     }
     return { annotations: out, format: "mztab", skipped, rtUnit: "seconds", warnings: [] };
@@ -266,6 +281,9 @@ function localName(tag: string): string {
 interface Psm {
   rt: number;
   mz: number;
+  /** MS2 view 1.5: the SpectrumIdentificationResult's spectrumID and spectraData_ref */
+  spectrumId: string;
+  spectraDataRef: string;
   peptideRef: string;
   evidenceRefs: string[];
   score: number | null;
@@ -285,6 +303,7 @@ function parseMzid(text: string): ParseResult {
   const peptideMods = new Map<string, string[]>();
   const evidence = new Map<string, { dbRef: string; decoy: boolean }>();
   const dbAccession = new Map<string, string>();
+  const spectraData = new Map<string, { name: string; location: string }>();
   const psms: Psm[] = [];
   let skipped = 0;
 
@@ -294,6 +313,8 @@ function parseMzid(text: string): ParseResult {
   let seqText = "";
   // current SpectrumIdentificationResult: its RT may come before or after its items
   let sirRt = NaN;
+  let sirSpecId = "";
+  let sirDataRef = "";
   let sirItems: Psm[] = [];
   let item: Psm | null = null;
 
@@ -304,10 +325,14 @@ function parseMzid(text: string): ParseResult {
   const finishResult = (): void => {
     for (const p of sirItems) {
       p.rt = sirRt;
+      p.spectrumId = sirSpecId;
+      p.spectraDataRef = sirDataRef;
       psms.push(p);
     }
     sirItems = [];
     sirRt = NaN;
+    sirSpecId = "";
+    sirDataRef = "";
   };
 
   const re = /<(\/?)([A-Za-z_][\w:.-]*)((?:[^>"]|"[^"]*")*?)(\/?)>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>/g;
@@ -346,9 +371,14 @@ function parseMzid(text: string): ParseResult {
       case "DBSequence":
         if (a.id) dbAccession.set(a.id, a.accession ?? a.id);
         break;
+      case "SpectraData":
+        if (a.id) spectraData.set(a.id, { name: a.name ?? "", location: a.location ?? "" });
+        break;
       case "SpectrumIdentificationResult":
         sirItems = [];
         sirRt = NaN;
+        sirSpecId = a.spectrumID ?? "";
+        sirDataRef = a.spectraData_ref ?? "";
         break;
       case "SpectrumIdentificationItem":
         item = null;
@@ -357,6 +387,8 @@ function parseMzid(text: string): ParseResult {
           item = {
             rt: NaN,
             mz: num(a.experimentalMassToCharge),
+            spectrumId: "",
+            spectraDataRef: "",
             peptideRef: a.peptide_ref ?? "",
             evidenceRefs: [],
             score: null,
@@ -403,11 +435,15 @@ function parseMzid(text: string): ParseResult {
   for (const p of psms) {
     const seq = peptideSeq.get(p.peptideRef);
     const evs = p.evidenceRefs.map((r) => evidence.get(r)).filter((e) => e !== undefined);
-    if (!p.pass || !Number.isFinite(p.rt) || !Number.isFinite(p.mz) || !seq || (evs.length > 0 && evs.every((e) => e.decoy))) {
+    // MS2 view 1.5: no RT (or no m/z) is OK when a spectrumID can place it later
+    const placeable = p.spectrumId !== "";
+    if (!p.pass || (!placeable && (!Number.isFinite(p.rt) || !Number.isFinite(p.mz))) || !seq || (evs.length > 0 && evs.every((e) => e.decoy))) {
       skipped++;
       continue;
     }
     const acc = [...new Set(evs.filter((e) => !e.decoy).map((e) => dbAccession.get(e.dbRef) ?? e.dbRef))].join("; ");
+    const sd = spectraData.get(p.spectraDataRef);
+    const sdName = sd ? sd.name || (sd.location.split(/[\\/]/).pop() ?? "") : "";
     out.push({
       mz: p.mz,
       rt: p.rt,
@@ -415,6 +451,8 @@ function parseMzid(text: string): ParseResult {
       score: p.score,
       accession: acc,
       mods: (peptideMods.get(p.peptideRef) ?? []).join(", "),
+      ...(p.spectrumId === "" ? {} : { spectrumId: p.spectrumId }),
+      ...(sdName === "" ? {} : { spectraData: sdName }),
     });
   }
   return { annotations: out, format: "mzid", skipped, rtUnit: "seconds", warnings: [] };

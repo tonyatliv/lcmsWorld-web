@@ -11,6 +11,12 @@ The minor fixes listed in `fixes.md` (F1-F5) are done and have been reviewed by 
 `PLAN_SERVER.md` (K0–K8) is complete: scan-stream input, server-side conversion,
 multi-threaded builds, the .NET raw2scans reader, the PHP server stub and the
 deployment bundle. See "Server plan — summary" in `PROGRESS.md`.
+**Current work: `PLAN_MS2_CONVERT.md` (C0–C9), then straight on to `PLAN_MS2_VIEW.md`
+(V0–V9).** MS2 spectra, native spectrum IDs and torn-read detection in the `.lcms` format,
+then the spectrum pane and identifications placed by spectrum ID in the viewer.
+**Unsupervised overnight run (user instruction, 2026-11-17):** commit each stage when its
+checks pass, without waiting for review; do not stop between the two plans. The test data
+for these plans is in `testdata/ms2/` (gitignored, never commit or delete it).
 For the older plan,
 `PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
 decisions that stage names. `PLAN.md` remains the reference for the file format, the builder

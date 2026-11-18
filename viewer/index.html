@@ -34,7 +34,8 @@
       #buildprog { width: 40%; }
       /* main row: canvas stage + information panel */
       #main { flex: 1; display: flex; min-height: 0; }
-      #stage { position: relative; flex: 1; min-width: 0; min-height: 0; background: var(--bg); }
+      #stage { position: relative; flex: 1; min-width: 0; min-height: 0; background: var(--bg);
+        display: flex; flex-direction: column; }
       /* drag-mode switch (touch screens have no right-button drag) */
       #drag-mode { position: absolute; right: 10px; bottom: 10px; z-index: 6; padding: 8px 12px; font: 13px system-ui, sans-serif;
         color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%); border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 6px; opacity: .85; cursor: pointer; }
@@ -47,7 +48,24 @@
     #pick-marker i { position: absolute; display: block; background: var(--ink); box-shadow: 0 0 0 1px var(--bg); }
     #pick-marker i:first-child { left: 0; top: 3.75px; width: 9px; height: 1.5px; }
     #pick-marker i:last-child { top: 0; left: 3.75px; width: 1.5px; height: 9px; }
-      #gl { width: 100%; height: 100%; display: block; background: var(--bg); }
+      #gl { width: 100%; flex: 1 1 auto; min-height: 0; display: block; background: var(--bg); }
+      /* MS2 spectrum pane (PLAN_MS2_VIEW 1.1): below the 3D view, draggable divider */
+      #ms2divider { display: none; height: 7px; flex: none; cursor: row-resize; touch-action: none;
+        background: color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); }
+      #ms2divider.on { display: block; }
+      #ms2pane .ms2-box, #stage .ms2-box { position: absolute; border: 1px dashed #e8590c;
+        background: rgba(232, 89, 12, 0.12); pointer-events: none; z-index: 4; }
+      #ms2pane { display: none; flex: none; min-height: 80px; position: relative;
+        flex-direction: column; background: var(--bg); border-top: 1px solid color-mix(in srgb, var(--bg) 70%, var(--ink) 30%); }
+      #ms2pane.on { display: flex; }
+      .ms2-title { font: 12px monospace; padding: 3px 6px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+      .ms2-sub { font: 11px monospace; padding: 0 6px; opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+      .ms2-mode { position: absolute; right: 6px; top: 4px; z-index: 2; font: 11px system-ui, sans-serif;
+        color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%);
+        border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+      .ms2-canvas { flex: 1 1 auto; min-height: 0; width: 100%; display: block; touch-action: none; }
+      .ms2-tip { position: absolute; background: var(--ink); color: var(--bg); padding: 2px 5px;
+        font: 11px monospace; border-radius: 3px; pointer-events: none; z-index: 3; }
       #axes { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
       /* annotation labels (PLAN_ANNOTATIONS M3) */
       #annotations { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
@@ -142,6 +160,8 @@
           </div>
           <div id="stored"></div>
         </div>
+        <div id="ms2divider"></div>
+        <section id="ms2pane"></section>
       </div>
       <aside id="infopanel" hidden></aside>
     </div>

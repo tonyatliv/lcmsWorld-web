@@ -115,6 +115,12 @@ export function visibleRegion(input: AxesInput): { mz0: number; mz1: number; rt0
 /** step re-pick throttle (C++ caches its grid range between frames; ~250 ms) */
 const lastStep: { mz?: { step: number | null; time?: number }; rt?: { step: number | null; time?: number } } = {};
 const lastEdge: { mz?: ScreenEdge; rt?: ScreenEdge } = {};
+const lastSide: { mz?: "left" | "right"; rt?: "left" | "right" } = {};
+let lastMzBottom: boolean | undefined;
+/** the raised label row (CSS px) an axis was last numbered on, when the bottom border had too few lines */
+const lastRow: { mz?: number; rt?: number } = {};
+/** fewest numbers on a chain before the bottom axis moves to a raised row */
+const MIN_CHAIN = 2;
 
 /** clear the cross-frame caches (tests; also called on mode switches) */
 export function resetAxesState(): void {
@@ -122,6 +128,11 @@ export function resetAxesState(): void {
   delete lastStep.rt;
   delete lastEdge.mz;
   delete lastEdge.rt;
+  delete lastSide.mz;
+  delete lastSide.rt;
+  lastMzBottom = undefined;
+  delete lastRow.mz;
+  delete lastRow.rt;
 }
 
 export function layoutAxes(input: AxesInput): AxesLayout {
@@ -243,20 +254,19 @@ export function layoutAxes(input: AxesInput): AxesLayout {
   // the chain, and the DOM renderer anchors text against the chain's edge so
   // right-edge numbers are not cut off by the window.
   const inset = 10;
-  const borderOf = (q: [number, number]): ScreenEdge =>
-    q[0] <= inset + 2 ? "left"
-      : q[0] >= viewW - inset - 2 ? "right"
-      : q[1] <= viewH / 2 ? "top"
-      : "bottom";
-  interface LineEnds {
+  /** one axis line's on-screen ground segment, clipped to the inset stage */
+  interface Seg {
     v: number;
-    base: [number, number];
-    other: [number, number];
-    edge: ScreenEdge;
-    clipped: boolean;
+    qa: [number, number];
+    qb: [number, number];
+    aClipped: boolean;
+    bClipped: boolean;
+    aEdge: ScreenEdge; // the data (floor) edge each end runs to
+    bEdge: ScreenEdge;
+    nearIsA: boolean; // end a is nearer the camera
   }
-  const place = (axis: "mz" | "rt", values: number[]): LabelSpec[] => {
-    const lines: LineEnds[] = [];
+  const segments = (axis: "mz" | "rt", values: number[]): Seg[] => {
+    const segs: Seg[] = [];
     for (const v of values) {
       const fixed = axis === "mz" ? mzToWorld(v, target.mz, t) : rtToWorld(v, target.rt, t);
       const sLo = axis === "mz" ? rtToWorld(meta.rt_min, target.rt, t) : mzToWorld(meta.mz_min, target.mz, t);
@@ -286,49 +296,149 @@ export function layoutAxes(input: AxesInput): AxesLayout {
       if (!clip(-dx, pa[0] - inset) || !clip(dx, viewW - inset - pa[0]) || !clip(-dy, pa[1] - inset) || !clip(dy, viewH - inset - pa[1])) continue;
       const qa: [number, number] = [pa[0] + t0 * dx, pa[1] + t0 * dy];
       const qb: [number, number] = [pa[0] + t1 * dx, pa[1] + t1 * dy];
-      // the end nearer the camera (the chain runs along the camera-facing side
-      // of the floor); stable tiebreak when the ends are nearly equidistant
-      // (view straight down an axis): prefer the lower, then more rightward,
-      // end - depth alone flip-flops with tiny camera moves there
       const e0 = axis === "mz" ? worldToRt(sp[0], target.rt, t) : worldToMz(sp[0], target.mz, t);
       const e1 = axis === "mz" ? worldToRt(sp[1], target.rt, t) : worldToMz(sp[1], target.mz, t);
       const dd = (mz: number, rt: number): number =>
         (mzToWorld(mz, target.mz, t) - eye[0]) ** 2 + eye[1] ** 2 + (rtToWorld(rt, target.rt, t) - eye[2]) ** 2;
       const dA = axis === "mz" ? dd(v, e0) : dd(e0, v);
       const dB = axis === "mz" ? dd(v, e1) : dd(e1, v);
-      let nearIsA = dA <= dB;
-      if (Math.abs(dA - dB) < 0.03 * Math.max(dA, dB)) {
-        // ends equidistant (view straight down an axis): prefer the more
-        // rightward end, then the lower - deterministic chain side
-        nearIsA = Math.abs(qa[0] - qb[0]) > 2 ? qa[0] > qb[0] : qa[1] > qb[1];
-      }
-      const aClipped = t0 > 1e-9;
-      const bClipped = t1 < 1 - 1e-9;
-      const base = nearIsA ? qa : qb;
-      const clipped = nearIsA ? aClipped : bClipped;
-      // chain key: the stage border a clipped end sits on, else which floor
-      // (data) end the line runs to - the identity, not the projected
-      // position: a stripe running off to the side keeps its whole chain on
-      // that side even when its far members sit mid-screen
-      const edge: ScreenEdge = clipped
-        ? borderOf(base)
-        : axis === "mz"
-        ? nearIsA
-          ? "rt-min"
-          : "rt-max"
-        : nearIsA
-        ? "mz-min"
-        : "mz-max";
-      lines.push({ v, base, other: nearIsA ? qb : qa, edge, clipped });
+      segs.push({
+        v,
+        qa,
+        qb,
+        aClipped: t0 > 1e-9,
+        bClipped: t1 < 1 - 1e-9,
+        aEdge: axis === "mz" ? "rt-min" : "mz-min",
+        bEdge: axis === "mz" ? "rt-max" : "mz-max",
+        nearIsA: dA <= dB,
+      });
     }
-    // dominant edge: label only the chain on the stage edge most lines cross
-    // (no 90-degree bend through the corner); previous edge keeps the chain
-    // while within one line of the leader so nudges do not swap it
+    return segs;
+  };
+
+  /** mean |sin| of the segments' screen angle: 1 = all vertical, 0 = all horizontal */
+  const verticality = (segs: Seg[]): number => {
+    let sum = 0;
+    let n = 0;
+    for (const g of segs) {
+      const len = Math.hypot(g.qb[0] - g.qa[0], g.qb[1] - g.qa[1]);
+      if (len < 1) continue;
+      sum += Math.abs(g.qb[1] - g.qa[1]) / len;
+      n++;
+    }
+    return n > 0 ? sum / n : 0.5;
+  };
+
+  /**
+   * Label roles (axes fix 2): the axis whose lines run more upright on screen is
+   * numbered along the BOTTOM (its lines' lower ends); the other along ONE SIDE
+   * (left or right, the side its camera-near ends are on). The previous rule
+   * (label each axis on whichever stage edge most of its lines crossed) put m/z
+   * numbers on the left edge when zoomed in, where perspective makes the near
+   * m/z lines splay out through the side of the window.
+   */
+  type Role = "bottom" | "side";
+  const place = (axis: "mz" | "rt", segs: Seg[], role: Role): LabelSpec[] => {
+    let side: "left" | "right" = "right";
+    if (role === "side") {
+      // which side the camera-near ends are on, with hysteresis
+      let lv = 0;
+      let rv = 0;
+      for (const g of segs) {
+        const near = g.nearIsA ? g.qa : g.qb;
+        const far = g.nearIsA ? g.qb : g.qa;
+        if (Math.abs(near[0] - far[0]) < 2) continue;
+        if (near[0] < far[0]) lv++;
+        else rv++;
+      }
+      const prev = lastSide[axis];
+      side = lv > rv ? "left" : rv > lv ? "right" : (prev ?? "right");
+      if (prev !== undefined && prev !== side && Math.abs(lv - rv) <= 1) side = prev;
+      lastSide[axis] = side;
+    }
+    const borderOf = (q: [number, number]): ScreenEdge | null => {
+      const atL = q[0] <= inset + 2;
+      const atR = q[0] >= viewW - inset - 2;
+      const atT = q[1] <= inset + 2;
+      const atB = q[1] >= viewH - inset - 2;
+      if (role === "bottom") return atB ? "bottom" : atL ? "left" : atR ? "right" : atT ? "top" : null;
+      return atL ? "left" : atR ? "right" : atB ? "bottom" : atT ? "top" : null;
+    };
+    const lines: { v: number; base: [number, number]; other: [number, number]; edge: ScreenEdge; clipped: boolean }[] = [];
+    for (const g of segs) {
+      let useA: boolean;
+      if (role === "bottom") useA = Math.abs(g.qa[1] - g.qb[1]) > 2 ? g.qa[1] > g.qb[1] : g.nearIsA;
+      else useA = Math.abs(g.qa[0] - g.qb[0]) > 2 ? (side === "left" ? g.qa[0] < g.qb[0] : g.qa[0] > g.qb[0]) : g.nearIsA;
+      const base = useA ? g.qa : g.qb;
+      const other = useA ? g.qb : g.qa;
+      const clipped = useA ? g.aClipped : g.bClipped;
+      let edge: ScreenEdge;
+      if (clipped) {
+        const b = borderOf(base);
+        // only the role's own border: a line leaving through another border is not numbered
+        if (b === null || (role === "bottom" ? b !== "bottom" : b !== side)) continue;
+        edge = b;
+      } else {
+        edge = useA ? g.aEdge : g.bEdge; // ends on the data edge: number it there
+      }
+      lines.push({ v: g.v, base, other, edge, clipped });
+    }
+    // one chain per axis: the edge most labelled lines share; the previous
+    // chain is kept while within one line of the leader so nudges do not swap it
     const count = new Map<ScreenEdge, number>();
     for (const ln of lines) count.set(ln.edge, (count.get(ln.edge) ?? 0) + 1);
     let best: ScreenEdge | undefined;
     for (const [edge, c] of count) {
       if (best === undefined || c > (count.get(best) ?? 0)) best = edge;
+    }
+    if (role === "bottom" && (best === undefined || (count.get(best) ?? 0) < MIN_CHAIN)) {
+      // zoomed in at a low angle, perspective spreads the lines so far apart at
+      // the bottom of the window that few reach the bottom border: number them
+      // on a horizontal row a little higher up, the lowest one at least
+      // MIN_CHAIN lines cross (the previous row is kept while it still works)
+      const crossings = (y: number): typeof lines => {
+        const out: typeof lines = [];
+        for (const g of segs) {
+          const ya = g.qa[1];
+          const yb = g.qb[1];
+          if ((ya - y) * (yb - y) > 0 || Math.abs(yb - ya) < 1e-6) continue;
+          const f = (y - ya) / (yb - ya);
+          const x = g.qa[0] + f * (g.qb[0] - g.qa[0]);
+          if (x < inset + 20 || x > viewW - inset - 20) continue;
+          const up = ya < yb ? g.qa : g.qb; // the end higher on screen
+          out.push({ v: g.v, base: [x, y], other: up, edge: "bottom", clipped: true });
+        }
+        return out;
+      };
+      const yLow = viewH - inset - 2;
+      const prevRow = lastRow[axis];
+      let row: typeof lines | null = null;
+      let rowY = NaN;
+      if (prevRow !== undefined && prevRow <= yLow && crossings(prevRow).length >= MIN_CHAIN) {
+        rowY = prevRow;
+        row = crossings(prevRow);
+      } else {
+        for (let y = yLow; y >= viewH * 0.5; y -= 8) {
+          const c = crossings(y);
+          if (c.length >= MIN_CHAIN) {
+            rowY = y;
+            row = c;
+            break;
+          }
+        }
+      }
+      if (row !== null && row.length > (best === undefined ? 0 : (count.get(best) ?? 0))) {
+        lastRow[axis] = rowY;
+        lines.length = 0;
+        lines.push(...row);
+        count.clear();
+        count.set("bottom", row.length);
+        best = "bottom";
+      } else {
+        delete lastRow[axis];
+      }
+    } else {
+      delete lastRow[axis];
     }
     if (best === undefined) return [];
     const prev = lastEdge[axis];
@@ -355,8 +465,16 @@ export function layoutAxes(input: AxesInput): AxesLayout {
     return out;
   };
 
-  const mzLabels = place("mz", mzLines);
-  const rtLabels = place("rt", rtLines);
+  const mzSegs = segments("mz", mzLines);
+  const rtSegs = segments("rt", rtLines);
+  // which axis gets the bottom: the more upright one, with hysteresis
+  const vm = verticality(mzSegs);
+  const vr = verticality(rtSegs);
+  let mzBottom = vm >= vr;
+  if (lastMzBottom !== undefined && lastMzBottom !== mzBottom && Math.abs(vm - vr) < 0.15) mzBottom = lastMzBottom;
+  lastMzBottom = mzBottom;
+  const mzLabels = place("mz", mzSegs, mzBottom ? "bottom" : "side");
+  const rtLabels = place("rt", rtSegs, mzBottom ? "side" : "bottom");
   const labels = [...mzLabels, ...rtLabels];
 
   // titles: midpoint of first and last number of an axis, 26 px further out,

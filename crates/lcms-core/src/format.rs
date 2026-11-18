@@ -54,6 +54,11 @@ pub enum FormatError {
     BadGridValues { values: usize, w: usize, h: usize },
     #[error("exact tile scan ids are not ascending")]
     ScanNotAscending,
+    #[error("{section}: {field} values are not ascending and unique")]
+    NotSorted {
+        section: &'static str,
+        field: &'static str,
+    },
     #[error(
         "exact tile scan point range [{offset}, {offset} + {count}) exceeds {n_points} points"
     )]
@@ -85,6 +90,21 @@ pub const TAG_TIDX: [u8; 4] = *b"TIDX";
 pub const TAG_SCAN: [u8; 4] = *b"SCAN";
 /// K2b part C: source-metadata JSON section (final tail only).
 pub const TAG_SRCM: [u8; 4] = *b"SRCM";
+/// MS2 plan 1.5: native spectrum IDs (MS1 kept + every MS2 in M2IX).
+pub const TAG_SIDS: [u8; 4] = *b"SIDS";
+/// MS2 plan 1.5: MS2 index, one record per MS2 spectrum.
+pub const TAG_M2IX: [u8; 4] = *b"M2IX";
+/// MS2 plan 1.5: DIA window table (only when ms2.acquisition == "dia").
+pub const TAG_M2WN: [u8; 4] = *b"M2WN";
+/// MS2 plan 1.5: MS2 peak block table.
+pub const TAG_M2BK: [u8; 4] = *b"M2BK";
+
+/// MS2 plan 1.3: CRC-32 (IEEE 802.3, the zlib crc32) of a byte slice.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
+}
 
 /// Cursor over a byte slice that turns every read into a bounds-checked fallible read.
 struct Cursor<'a> {
@@ -168,6 +188,11 @@ pub struct Header {
     pub flags: u32,
     pub tail_offset: u64,
     pub minor_version: u32,
+    /// MS2 plan 1.3: 1 for the first tail written, +1 for every later tail
+    /// (checkpoints, then the final one). 0 in files older than minor 2.
+    pub generation: u32,
+    /// MS2 plan 1.3: CRC-32 (zlib) of the directory bytes; 0 before minor 2.
+    pub dir_crc32: u32,
 }
 
 impl Header {
@@ -183,7 +208,8 @@ impl Header {
         b.extend_from_slice(&self.flags.to_le_bytes());
         b.extend_from_slice(&self.tail_offset.to_le_bytes());
         b.extend_from_slice(&self.minor_version.to_le_bytes());
-        b.extend_from_slice(&[0u8; 8]); // reserved
+        b.extend_from_slice(&self.generation.to_le_bytes());
+        b.extend_from_slice(&self.dir_crc32.to_le_bytes());
         debug_assert_eq!(b.len(), consts::HEADER_SIZE);
         b
     }
@@ -223,6 +249,8 @@ impl Header {
             flags: c.u32("flags")?,
             tail_offset: c.u64("tail_offset")?,
             minor_version: c.u32("minor_version")?,
+            generation: c.u32("generation")?,
+            dir_crc32: c.u32("dir_crc32")?,
         })
     }
 }
@@ -317,6 +345,58 @@ pub struct ProvisionalInfo {
     pub source_size_bytes: u64,
 }
 
+/// MS2 plan 1.4: acquisition details, so a later live view can fix its axes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetaAcquisition {
+    /// "complete" now; "acquiring" is reserved for live viewing.
+    pub status: String,
+    /// Instrument MS1 scan window, m/z; null if unknown.
+    pub scan_range: Option<[f64; 2]>,
+    /// Seconds; null if unknown.
+    pub planned_rt_max: Option<f64>,
+}
+
+/// MS2 plan 1.8: which MS1 scan type was kept, and what was skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetaMs1Selection {
+    pub key: String,
+    pub kept: u64,
+    pub skipped: u64,
+    /// At most 10 entries, counted per skipped type key.
+    pub others: std::collections::BTreeMap<String, u64>,
+}
+
+/// MS2 plan 1.4/1.7: how MS2 was acquired and filtered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetaMs2 {
+    pub acquisition: Ms2Acquisition,
+    pub peaks: Ms2PeaksMode,
+    /// Per 100 m/z window; null unless peaks == Top.
+    pub top_n: Option<u32>,
+    pub window_mz: f64,
+    /// MS2 spectra in the index.
+    pub spectra: u64,
+    /// Peaks before filtering.
+    pub peaks_source: u64,
+    pub peaks_stored: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ms2Acquisition {
+    Dda,
+    Dia,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ms2PeaksMode {
+    Top,
+    All,
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub format_version: u32,
@@ -340,6 +420,15 @@ pub struct Meta {
     /// Decoders must ignore unknown keys; serde's default handles missing here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisional: Option<ProvisionalInfo>,
+    /// MS2 plan 1.4: absent in old files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition: Option<MetaAcquisition>,
+    /// MS2 plan 1.8: absent when no MS1 scan was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms1_selection: Option<MetaMs1Selection>,
+    /// MS2 plan 1.4: absent in files without MS2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms2: Option<MetaMs2>,
 }
 
 impl Meta {
@@ -593,6 +682,285 @@ pub fn decode_scans(buf: &[u8]) -> Result<Vec<ScanRecord>, FormatError> {
     buf[c.pos..]
         .chunks(record_size as usize)
         .map(|r| ScanRecord::decode(&r[..consts::SCAN_RECORD_SIZE as usize]))
+        .collect::<Result<Vec<_>, _>>()
+}
+
+// --- SIDS: native spectrum IDs (MS2 plan 1.5) -------------------------------------
+
+/// One native spectrum ID. `id` is UTF-8 bytes, cut to 1000 bytes when writing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeId {
+    pub spectrum_index: u32,
+    pub id: Vec<u8>,
+}
+
+/// Encodes the whole SIDS section (8-byte prefix + variable-length records).
+pub fn encode_sids(items: &[NativeId]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    b.extend_from_slice(&consts::SIDS_RECORD_SIZE.to_le_bytes()); // 0 = variable-length
+    for it in items {
+        b.extend_from_slice(&it.spectrum_index.to_le_bytes());
+        b.extend_from_slice(&(it.id.len() as u16).to_le_bytes());
+        b.extend_from_slice(&it.id);
+    }
+    b
+}
+
+/// Decodes the whole SIDS section; checks ascending unique indices and full coverage.
+pub fn decode_sids(buf: &[u8]) -> Result<Vec<NativeId>, FormatError> {
+    let mut c = Cursor::new(buf);
+    let count = c.u32("sids count")?;
+    let record_size = c.u32("sids record_size")?;
+    if record_size != consts::SIDS_RECORD_SIZE {
+        return Err(FormatError::BadRecordSize {
+            section: "SIDS",
+            expected: consts::SIDS_RECORD_SIZE,
+            got: record_size,
+        });
+    }
+    let mut items: Vec<NativeId> = Vec::with_capacity((count as usize).min(buf.len() / 6));
+    for _ in 0..count {
+        let spectrum_index = c.u32("sids spectrum_index")?;
+        let len = c.u16("sids byte_length")? as usize;
+        if !items.is_empty() && spectrum_index <= items[items.len() - 1].spectrum_index {
+            return Err(FormatError::NotSorted {
+                section: "SIDS",
+                field: "spectrum_index",
+            });
+        }
+        items.push(NativeId {
+            spectrum_index,
+            id: c.take(len, "sids id bytes")?.to_vec(),
+        });
+    }
+    if c.remaining() != 0 {
+        return Err(FormatError::CountMismatch {
+            what: "SIDS trailing bytes",
+            declared: 0,
+            actual: c.remaining() as u64,
+        });
+    }
+    Ok(items)
+}
+
+// --- M2IX: MS2 index (MS2 plan 1.5) -----------------------------------------------
+
+pub const MS2_FLAG_CENTROID: u8 = 1;
+pub const MS2_FLAG_PEAKS: u8 = 2;
+/// The precursor_mz is the isolation target; the source had no selected ion.
+pub const MS2_FLAG_TARGET: u8 = 4;
+pub const MS2_NO_WINDOW: u16 = 0xFFFF;
+pub const MS2_NO_PARENT: u32 = 0xFFFF_FFFF;
+pub const MS2_NO_BLOCK: u32 = 0xFFFF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ms2Record {
+    pub rt: f64,
+    /// Selected ion m/z; else the isolation target; NaN if neither.
+    pub precursor_mz: f64,
+    /// Isolation window bounds, absolute m/z (NaN if unknown).
+    pub iso_lo: f32,
+    pub iso_hi: f32,
+    pub spectrum_index: u32,
+    /// spectrum_index of the precursor MS1 scan; `MS2_NO_PARENT` unknown.
+    pub parent_index: u32,
+    /// Index into M2WN; `MS2_NO_WINDOW` = none.
+    pub window: u16,
+    pub charge: u8,
+    /// bit0 centroid; bit1 peaks stored; bit2 precursor_mz is the isolation target.
+    pub flags: u8,
+    /// Index into M2BK; `MS2_NO_BLOCK` when no peaks are stored.
+    pub block: u32,
+    pub first_peak: u32,
+    pub n_peaks: u32,
+    pub collision_energy: f32,
+    pub precursor_intensity: f32,
+}
+
+impl Ms2Record {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(consts::M2IX_RECORD_SIZE as usize);
+        b.extend_from_slice(&self.rt.to_le_bytes());
+        b.extend_from_slice(&self.precursor_mz.to_le_bytes());
+        b.extend_from_slice(&self.iso_lo.to_le_bytes());
+        b.extend_from_slice(&self.iso_hi.to_le_bytes());
+        b.extend_from_slice(&self.spectrum_index.to_le_bytes());
+        b.extend_from_slice(&self.parent_index.to_le_bytes());
+        b.extend_from_slice(&self.window.to_le_bytes());
+        b.push(self.charge);
+        b.push(self.flags);
+        b.extend_from_slice(&self.block.to_le_bytes());
+        b.extend_from_slice(&self.first_peak.to_le_bytes());
+        b.extend_from_slice(&self.n_peaks.to_le_bytes());
+        b.extend_from_slice(&self.collision_energy.to_le_bytes());
+        b.extend_from_slice(&self.precursor_intensity.to_le_bytes());
+        debug_assert_eq!(b.len(), consts::M2IX_RECORD_SIZE as usize);
+        b
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Ms2Record, FormatError> {
+        let mut c = Cursor::new(buf);
+        Ok(Ms2Record {
+            rt: c.f64("m2ix rt")?,
+            precursor_mz: c.f64("m2ix precursor_mz")?,
+            iso_lo: c.f32("m2ix iso_lo")?,
+            iso_hi: c.f32("m2ix iso_hi")?,
+            spectrum_index: c.u32("m2ix spectrum_index")?,
+            parent_index: c.u32("m2ix parent_index")?,
+            window: c.u16("m2ix window")?,
+            charge: c.u8("m2ix charge")?,
+            flags: c.u8("m2ix flags")?,
+            block: c.u32("m2ix block")?,
+            first_peak: c.u32("m2ix first_peak")?,
+            n_peaks: c.u32("m2ix n_peaks")?,
+            collision_energy: c.f32("m2ix collision_energy")?,
+            precursor_intensity: c.f32("m2ix precursor_intensity")?,
+        })
+    }
+}
+
+/// Encodes the whole M2IX section (8-byte prefix + records).
+pub fn encode_m2ix(records: &[Ms2Record]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    b.extend_from_slice(&consts::M2IX_RECORD_SIZE.to_le_bytes());
+    for r in records {
+        b.extend_from_slice(&r.encode());
+    }
+    b
+}
+
+/// Decodes the whole M2IX section (tolerant: a larger record_size is walked past).
+pub fn decode_m2ix(buf: &[u8]) -> Result<Vec<Ms2Record>, FormatError> {
+    decode_fixed_section(buf, "M2IX", consts::M2IX_RECORD_SIZE, Ms2Record::decode)
+}
+
+// --- M2WN: DIA window table (MS2 plan 1.5) ----------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiaWindow {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+pub fn encode_m2wn(windows: &[DiaWindow]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(windows.len() as u32).to_le_bytes());
+    b.extend_from_slice(&consts::M2WN_RECORD_SIZE.to_le_bytes());
+    for w in windows {
+        b.extend_from_slice(&w.lo.to_le_bytes());
+        b.extend_from_slice(&w.hi.to_le_bytes());
+    }
+    b
+}
+
+pub fn decode_m2wn(buf: &[u8]) -> Result<Vec<DiaWindow>, FormatError> {
+    decode_fixed_section(buf, "M2WN", consts::M2WN_RECORD_SIZE, |r| {
+        let mut c = Cursor::new(r);
+        Ok(DiaWindow {
+            lo: c.f64("m2wn lo")?,
+            hi: c.f64("m2wn hi")?,
+        })
+    })
+}
+
+// --- M2BK: MS2 peak block table (MS2 plan 1.5) ------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ms2Block {
+    /// Offset of the block payload in the file.
+    pub offset: u64,
+    /// Bytes in the file.
+    pub length: u32,
+    /// Bytes after decoding.
+    pub raw_length: u32,
+    /// Index into M2IX of the first spectrum in the block.
+    pub first_spectrum: u32,
+    pub spectrum_count: u32,
+    pub peak_count: u32,
+    /// 1 = zlib of [peak_count x f64 m/z, then peak_count x f32 intensity].
+    pub encoding: u8,
+}
+
+impl Ms2Block {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(consts::M2BK_RECORD_SIZE as usize);
+        b.extend_from_slice(&self.offset.to_le_bytes());
+        b.extend_from_slice(&self.length.to_le_bytes());
+        b.extend_from_slice(&self.raw_length.to_le_bytes());
+        b.extend_from_slice(&self.first_spectrum.to_le_bytes());
+        b.extend_from_slice(&self.spectrum_count.to_le_bytes());
+        b.extend_from_slice(&self.peak_count.to_le_bytes());
+        b.push(self.encoding);
+        b.extend_from_slice(&[0u8; 3]); // zero
+        debug_assert_eq!(b.len(), consts::M2BK_RECORD_SIZE as usize);
+        b
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Ms2Block, FormatError> {
+        let mut c = Cursor::new(buf);
+        Ok(Ms2Block {
+            offset: c.u64("m2bk offset")?,
+            length: c.u32("m2bk length")?,
+            raw_length: c.u32("m2bk raw_length")?,
+            first_spectrum: c.u32("m2bk first_spectrum")?,
+            spectrum_count: c.u32("m2bk spectrum_count")?,
+            peak_count: c.u32("m2bk peak_count")?,
+            encoding: c.u8("m2bk encoding")?,
+        })
+    }
+}
+
+pub fn encode_m2bk(blocks: &[Ms2Block]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    b.extend_from_slice(&consts::M2BK_RECORD_SIZE.to_le_bytes());
+    for r in blocks {
+        b.extend_from_slice(&r.encode());
+    }
+    b
+}
+
+pub fn decode_m2bk(buf: &[u8]) -> Result<Vec<Ms2Block>, FormatError> {
+    decode_fixed_section(buf, "M2BK", consts::M2BK_RECORD_SIZE, Ms2Block::decode)
+}
+
+/// Shared codec for the fixed-record MS2 sections (same tolerant rules as TIDX/SCAN:
+/// a smaller record_size is refused, a larger one is walked with the stored size).
+fn decode_fixed_section<T>(
+    buf: &[u8],
+    section: &'static str,
+    record_size: u32,
+    decode_record: fn(&[u8]) -> Result<T, FormatError>,
+) -> Result<Vec<T>, FormatError> {
+    let mut c = Cursor::new(buf);
+    let count = c.u32("count")?;
+    let stored = c.u32("record_size")?;
+    if stored < record_size {
+        return Err(FormatError::BadRecordSize {
+            section,
+            expected: record_size,
+            got: stored,
+        });
+    }
+    let want = (count as u64)
+        .checked_mul(stored as u64)
+        .ok_or(FormatError::CountMismatch {
+            what: section,
+            declared: u64::MAX,
+            actual: 0,
+        })?;
+    if c.remaining() as u64 != want {
+        return Err(FormatError::CountMismatch {
+            what: section,
+            declared: count as u64,
+            actual: c.remaining() as u64 / stored as u64,
+        });
+    }
+    buf[c.pos..]
+        .chunks(stored as usize)
+        .map(|r| decode_record(&r[..record_size as usize]))
         .collect::<Result<Vec<_>, _>>()
 }
 
@@ -887,6 +1255,8 @@ mod tests {
             flags: FLAG_BUILD_COMPLETE,
             tail_offset: 4096,
             minor_version: 0, // K2b: a pre-K2b file has 0 here
+            generation: 0,    // MS2 plan 1.3: 0 here keeps the golden hex (all-zero tail)
+            dir_crc32: 0,
         }
     }
 
@@ -1034,6 +1404,9 @@ mod tests {
             leaf_max_points: consts::LEAF_MAX_POINTS as u32,
             gap_mz: 0.03,
             provisional: None,
+            acquisition: None,
+            ms1_selection: None,
+            ms2: None,
         }
     }
 
@@ -1058,6 +1431,254 @@ mod tests {
     fn meta_missing_key_errors() {
         assert!(Meta::decode(br#"{"format_version":1}"#).is_err());
         assert!(Meta::decode(b"not json").is_err());
+    }
+
+    #[test]
+    fn header_round_trip_keeps_generation_and_crc() {
+        let mut h = sample_header();
+        h.minor_version = consts::FORMAT_MINOR;
+        h.generation = 4;
+        h.dir_crc32 = 0xDEAD_BEEF;
+        let b = h.encode();
+        assert_eq!(Header::decode(&b).unwrap(), h);
+        // offsets: minor 52, generation 56, dir_crc32 60 (MS2 plan 1.3)
+        assert_eq!(&b[56..60], &4u32.to_le_bytes());
+        assert_eq!(&b[60..64], &0xDEAD_BEEFu32.to_le_bytes());
+    }
+
+    #[test]
+    fn crc32_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn meta_without_new_keys_decodes_and_unknown_keys_are_ignored() {
+        let m = meta_samples();
+        let b = m.encode().unwrap();
+        let d = Meta::decode(&b).unwrap();
+        assert!(d.acquisition.is_none() && d.ms1_selection.is_none() && d.ms2.is_none());
+        // an unknown extra key must not break the decoder
+        let text = String::from_utf8(b.clone()).unwrap();
+        let extended = text.replacen(
+            "\"format_version\"",
+            "\"future_key\":{\"a\":1},\"format_version\"",
+            1,
+        );
+        let d2 = Meta::decode(extended.as_bytes()).unwrap();
+        assert_eq!(d2, m);
+    }
+
+    #[test]
+    fn meta_ms2_new_keys_round_trip() {
+        let mut m = meta_samples();
+        m.acquisition = Some(MetaAcquisition {
+            status: "complete".to_string(),
+            scan_range: Some([350.0, 1800.0]),
+            planned_rt_max: Some(7200.0),
+        });
+        m.ms1_selection = Some(MetaMs1Selection {
+            key: "FTMS + p NSI Full ms [350.0000-1800.0000]".to_string(),
+            kept: 8530,
+            skipped: 8529,
+            others: [(
+                "FTMS - p NSI Full ms [350.0000-1800.0000]".to_string(),
+                8529,
+            )]
+            .into_iter()
+            .collect(),
+        });
+        m.ms2 = Some(MetaMs2 {
+            acquisition: Ms2Acquisition::Dda,
+            peaks: Ms2PeaksMode::Top,
+            top_n: Some(20),
+            window_mz: 100.0,
+            spectra: 78836,
+            peaks_source: 170_000_000,
+            peaks_stored: 12_000_000,
+        });
+        let b = m.encode().unwrap();
+        assert_eq!(Meta::decode(&b).unwrap(), m);
+        let text = String::from_utf8(b).unwrap();
+        assert!(text.contains("\"acquisition\":\"dda\""));
+        assert!(text.contains("\"peaks\":\"top\""));
+        assert!(text.contains("\"status\":\"complete\""));
+    }
+
+    #[test]
+    fn sids_round_trip_and_rules() {
+        let items = vec![
+            NativeId {
+                spectrum_index: 0,
+                id: b"controllerType=0 controllerNumber=1 scan=1".to_vec(),
+            },
+            NativeId {
+                spectrum_index: 5,
+                id: "id with é (two bytes)".as_bytes().to_vec(),
+            },
+            NativeId {
+                spectrum_index: 9000,
+                id: vec![],
+            },
+        ];
+        let b = encode_sids(&items);
+        assert_eq!(decode_sids(&b).unwrap(), items);
+        assert!(decode_sids(&b[..b.len() - 1]).is_err());
+        // not ascending / duplicate index
+        let bad = encode_sids(&[items[1].clone(), items[0].clone()]);
+        assert!(matches!(
+            decode_sids(&bad),
+            Err(FormatError::NotSorted { .. })
+        ));
+        let dup = encode_sids(&[items[0].clone(), items[0].clone()]);
+        assert!(matches!(
+            decode_sids(&dup),
+            Err(FormatError::NotSorted { .. })
+        ));
+        // a non-zero record_size is refused for the variable-length section
+        let mut padded = b.clone();
+        padded[4] = 8;
+        assert!(matches!(
+            decode_sids(&padded),
+            Err(FormatError::BadRecordSize { .. })
+        ));
+    }
+
+    fn sample_m2ix() -> Ms2Record {
+        Ms2Record {
+            rt: 1234.5,
+            precursor_mz: 456.78,
+            iso_lo: 455.78,
+            iso_hi: 457.78,
+            spectrum_index: 17,
+            parent_index: 3,
+            window: MS2_NO_WINDOW,
+            charge: 2,
+            flags: MS2_FLAG_CENTROID | MS2_FLAG_PEAKS,
+            block: 9,
+            first_peak: 4096,
+            n_peaks: 20,
+            collision_energy: f32::NAN,
+            precursor_intensity: 1.5e6,
+        }
+    }
+
+    #[test]
+    fn m2ix_round_trip() {
+        let records = vec![
+            sample_m2ix(),
+            Ms2Record {
+                precursor_mz: f64::NAN,
+                iso_lo: f32::NAN,
+                iso_hi: f32::NAN,
+                parent_index: MS2_NO_PARENT,
+                window: 3,
+                charge: 0,
+                flags: MS2_FLAG_TARGET,
+                block: MS2_NO_BLOCK,
+                first_peak: 0,
+                n_peaks: 0,
+                precursor_intensity: f32::NAN,
+                ..sample_m2ix()
+            },
+        ];
+        let b = encode_m2ix(&records);
+        assert_eq!(b.len(), 8 + 2 * 56);
+        let d = decode_m2ix(&b).unwrap();
+        assert_eq!(d.len(), 2);
+        for (a, e) in d.iter().zip(&records) {
+            assert_eq!(a.rt.to_bits(), e.rt.to_bits());
+            assert_eq!(a.precursor_mz.to_bits(), e.precursor_mz.to_bits());
+            assert_eq!(a.iso_lo.to_bits(), e.iso_lo.to_bits());
+            assert_eq!(a.collision_energy.to_bits(), e.collision_energy.to_bits());
+            assert_eq!(a.spectrum_index, e.spectrum_index);
+            assert_eq!(a.parent_index, e.parent_index);
+            assert_eq!(a.window, e.window);
+            assert_eq!(a.charge, e.charge);
+            assert_eq!(a.flags, e.flags);
+            assert_eq!(a.block, e.block);
+            assert_eq!(a.first_peak, e.first_peak);
+            assert_eq!(a.n_peaks, e.n_peaks);
+        }
+        assert!(decode_m2ix(&b[..b.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn m2ix_padded_record_size_decodes_the_same() {
+        // record_size 64 (8 unknown bytes per record) must decode (K2b rule A2).
+        let records = vec![sample_m2ix()];
+        let plain = encode_m2ix(&records);
+        let mut padded = plain[..8].to_vec();
+        padded[4] = 64;
+        for r in &records {
+            padded.extend_from_slice(&r.encode());
+            padded.extend_from_slice(&[0u8; 8]);
+        }
+        let d = decode_m2ix(&padded).unwrap();
+        assert_eq!(d[0].rt.to_bits(), records[0].rt.to_bits());
+        assert_eq!(
+            d[0].collision_energy.to_bits(),
+            records[0].collision_energy.to_bits()
+        );
+        assert_eq!(d[0].flags, records[0].flags);
+        // smaller record size refused
+        let mut small = plain.clone();
+        small[4] = 48;
+        assert!(matches!(
+            decode_m2ix(&small),
+            Err(FormatError::BadRecordSize {
+                section: "M2IX",
+                expected: 56,
+                got: 48
+            })
+        ));
+    }
+
+    #[test]
+    fn m2wn_round_trip() {
+        let windows = vec![
+            DiaWindow {
+                lo: 400.0,
+                hi: 420.0,
+            },
+            DiaWindow {
+                lo: 420.0,
+                hi: 440.0,
+            },
+        ];
+        let b = encode_m2wn(&windows);
+        assert_eq!(b.len(), 8 + 2 * 16);
+        assert_eq!(decode_m2wn(&b).unwrap(), windows);
+        assert!(decode_m2wn(&b[..b.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn m2bk_round_trip() {
+        let blocks = vec![
+            Ms2Block {
+                offset: 1_099_511_627_776,
+                length: 123_456,
+                raw_length: 654_321,
+                first_spectrum: 0,
+                spectrum_count: 2048,
+                peak_count: 999_999,
+                encoding: 1,
+            },
+            Ms2Block {
+                offset: 0,
+                length: 0,
+                raw_length: 0,
+                first_spectrum: 2048,
+                spectrum_count: 1,
+                peak_count: 1,
+                encoding: 0,
+            },
+        ];
+        let b = encode_m2bk(&blocks);
+        assert_eq!(b.len(), 8 + 2 * 32);
+        assert_eq!(&b[8 + 32 - 3..8 + 32], &[0, 0, 0]); // 3 zero bytes
+        assert_eq!(decode_m2bk(&b).unwrap(), blocks);
+        assert!(decode_m2bk(&b[..b.len() - 1]).is_err());
     }
 
     fn sample_tile_record() -> TileRecord {

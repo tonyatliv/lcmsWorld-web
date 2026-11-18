@@ -125,24 +125,33 @@ describe("annotation parsers (PLAN_ANNOTATIONS L1)", () => {
     <PeptideEvidenceRef peptideEvidence_ref="PE_3"/>
    </SpectrumIdentificationItem>
   </SpectrumIdentificationResult>
+  <SpectrumIdentificationResult id="R5">
+   <SpectrumIdentificationItem id="I5" rank="1" passThreshold="true" experimentalMassToCharge="480" peptide_ref="PEP_3">
+    <PeptideEvidenceRef peptideEvidence_ref="PE_3"/>
+   </SpectrumIdentificationItem>
+  </SpectrumIdentificationResult>
  </SpectrumIdentificationList></AnalysisData></DataCollection>
 </MzIdentML>`;
 
   it("mzIdentML: rank 1 only, decoys, threshold and missing RT are skipped; RT units", () => {
     const r = parseAnnotations("a.mzid", u8(MZID), RUN);
     expect(r.format).toBe("mzid");
+    // MS2 view 1.5: R4 has a spectrumID but no RT -> kept with rt NaN (placed later)
     expect(r.annotations).toEqual([
-      { mz: 500.25, rt: 750, label: "PEPTIDEK", score: 120, accession: "sp|P12345|PROT_HUMAN", mods: "Oxidation" },
+      { mz: 500.25, rt: 750, label: "PEPTIDEK", score: 120, accession: "sp|P12345|PROT_HUMAN", mods: "Oxidation", spectrumId: "scan=1" },
+      { mz: 470, rt: NaN, label: "LOWK", score: null, accession: "sp|P12345|PROT_HUMAN", mods: "", spectrumId: "scan=4" },
     ]);
-    // R2 decoy, R3 failed threshold, R4 no retention time
+    // R2 decoy, R3 failed threshold, R5 no retention time AND no spectrumID
     expect(r.skipped).toBe(3);
   });
 
   it("mzIdentML with a namespace prefix and gzip", () => {
     const prefixed = MZID.replace(/<(\/?)([A-Z])/g, "<$1mzid:$2");
     const r = parseAnnotations("a.mzid.gz", gzipSync(u8(prefixed)), RUN);
-    expect(r.annotations).toHaveLength(1);
+    expect(r.annotations).toHaveLength(2);
     expect(r.annotations[0].label).toBe("PEPTIDEK");
+    expect(r.annotations[1].spectrumId).toBe("scan=4");
+    expect(Number.isNaN(r.annotations[1].rt)).toBe(true);
   });
 });
 

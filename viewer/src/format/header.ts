@@ -22,6 +22,10 @@ export interface Header {
   flags: number;
   tailOffset: number;
   minorVersion: number;
+  /** C2/1.3 (minor >= 2): tail write counter, 1 for the first tail written. */
+  generation: number;
+  /** C2/1.3 (minor >= 2): CRC-32 of the directory bytes; 0 in older files. */
+  dirCrc32: number;
 }
 
 export class FormatError extends Error {}
@@ -53,8 +57,10 @@ export function decodeHeader(buf: ArrayBuffer): Header {
     sectionCount: v.getUint32(28, true),
     fileLength: Number(v.getBigUint64(32, true)),
     flags: v.getUint32(40, true),
-    tailOffset: Number(v.getBigUint64(48, true)),
+    tailOffset: Number(v.getBigUint64(44, true)),
     minorVersion: v.getUint32(52, true),
+    generation: v.getUint32(56, true),
+    dirCrc32: v.getUint32(60, true),
   };
 }
 
