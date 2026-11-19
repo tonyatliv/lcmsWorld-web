@@ -87,7 +87,7 @@ describe("OrbitCamera", () => {
   });
 });
 
-import { easeFraction } from "../src/camera/input.ts";
+import { easeFraction, wantsPointerLock } from "../src/camera/input.ts";
 
 describe("camera smoothing (easeFraction)", () => {
   it("applies everything at once when smoothing is off", () => {
@@ -102,5 +102,28 @@ describe("camera smoothing (easeFraction)", () => {
     // remaining after two 8 ms frames equals remaining after one 16 ms frame
     const two = (1 - easeFraction(8, 60)) * (1 - easeFraction(8, 60));
     expect(two).toBeCloseTo(1 - easeFraction(16, 60), 12);
+  });
+});
+
+describe("wantsPointerLock (PLAN_CAMERA 1.6)", () => {
+  it("never locks under automated browsers", () => {
+    expect(wantsPointerLock(0, false, false, true)).toBe(false);
+    expect(wantsPointerLock(2, false, false, true)).toBe(false);
+    expect(wantsPointerLock(0, true, true, true)).toBe(false);
+  });
+  it("Shift+left with box select is the box path: no lock (the bug)", () => {
+    expect(wantsPointerLock(0, true, true, false)).toBe(false);
+  });
+  it("Shift+left with no box select falls through to rotate: lock", () => {
+    expect(wantsPointerLock(0, true, false, false)).toBe(true);
+  });
+  it("plain left and right drags lock", () => {
+    expect(wantsPointerLock(0, false, true, false)).toBe(true);
+    expect(wantsPointerLock(2, false, true, false)).toBe(true);
+    expect(wantsPointerLock(2, true, true, false)).toBe(true);
+  });
+  it("middle and other buttons never lock", () => {
+    expect(wantsPointerLock(1, false, false, false)).toBe(false);
+    expect(wantsPointerLock(4, false, false, false)).toBe(false);
   });
 });

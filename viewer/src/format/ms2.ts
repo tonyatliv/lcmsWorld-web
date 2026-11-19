@@ -1,6 +1,13 @@
 // MS2 sections of format v0.2 (PLAN_MS2_VIEW 1.2, mirrors crates/lcms-core/src/format.rs).
 // Little-endian throughout; tolerant fixed-record rule as for TIDX/SCAN.
 
+import {
+  decodeIntColumn,
+  decodeMzColumn,
+  f64At,
+  PACK_VERSION,
+} from "./pack.ts";
+
 export const M2IX_RECORD_SIZE = 56;
 export const M2BK_RECORD_SIZE = 32;
 export const M2WN_RECORD_SIZE = 16;
@@ -198,4 +205,41 @@ export function lowerBoundRt(rt: Float64Array, target: number): number {
     else hi = mid;
   }
   return lo;
+}
+
+/** Decode one encoding-2 M2BK payload (after inflate), PLAN_COMPRESS 1.4. */
+export function decodeMs2BlockPeaksPacked(
+  buf: ArrayBuffer,
+  peakCount: number,
+): { mz: Float64Array; inten: Float32Array } {
+  const bytes = new Uint8Array(buf);
+  if (bytes.byteLength < 8) throw new Error("packed M2BK payload: truncated header");
+  const v = new DataView(buf);
+  const version = v.getUint8(0);
+  if (version !== PACK_VERSION) {
+    throw new Error(`stored in a newer packing (${version})`);
+  }
+  const mzKind = v.getUint8(1);
+  const intKind = v.getUint8(2);
+  if (v.getUint8(3) !== 0) throw new Error("packed M2BK payload: reserved not zero");
+  const count = v.getUint32(4, true);
+  if (count !== peakCount) {
+    throw new Error(`packed M2BK payload: peak_count ${count} != table ${peakCount}`);
+  }
+  let off = 8;
+  let l0 = 0;
+  let step = 0;
+  if (intKind === 1) {
+    l0 = f64At(bytes, off);
+    step = f64At(bytes, off + 8);
+    off += 16;
+  }
+  const mz = decodeMzColumn(bytes, off, mzKind, count);
+  off += count * (mzKind === 1 ? 4 : 8);
+  const inten = decodeIntColumn(bytes, off, intKind, count, l0, step);
+  off += count * (intKind === 1 ? 2 : 4);
+  if (buf.byteLength !== off) {
+    throw new Error(`packed M2BK payload: ${buf.byteLength} bytes, expected ${off}`);
+  }
+  return { mz, inten };
 }

@@ -526,3 +526,192 @@ dist-hosted runs share one entry per dataset.
   `viewer/public/local/` - vite dev refuses symlinks outside the root;
   `PXD000001.lcms`, `dia_c5_top.lcms`); V5's note about the old 350 MB
   datasetB_centroid.lcms still stands.
+
+## 2026-11-19 — PLAN_COMPRESS P1: pack.rs (2026-11-18)
+
+- `libm = "0.2"` added to `lcms-core` per PLAN_COMPRESS 1.3 ("add the allowed
+  dependency"). Natural log is `libm::log` (C naming); `libm::exp` for decode.
+- `pack.rs` API (not fixed by the plan, smallest that fits P2's needs):
+  `encode_mz_column -> (kind, bytes)`, `decode_mz_column(kind, n, bytes)`,
+  `encode_int_column(values, rel_error) -> IntColumn { kind, l0, step, bytes }`,
+  `decode_int_column(kind, n, l0, step, bytes)`. Grid values reuse the
+  intensity codec with `e = 0.001` (the caller passes it).
+- Codes saturate before the `> 65535` fallback check: `round((ln v - L0)/step)`
+  can reach u32::MAX for extreme ratios (e.g. `rel_error` tiny), and `1 +`
+  would overflow; `saturating_add` then trips the fallback (plan: "largest
+  code would exceed 65535" -> kind 0).
+- Empty intensity column and all-zero column both fall back to kind 0
+  (plan: "Empty column -> kind 0"; all-zero has no `min ln(v)`).
+
+## 2026-11-19 — PLAN_COMPRESS P2: encoding 2 in format.rs/reader.rs
+
+- Payload codecs live in format.rs per plan 1.7 (`encode/decode_exact_packed`,
+  `encode/decode_grid_packed`, `encode/decode_ms2_packed`); grid values always
+  log16 with `SCHEME1_REL_ERROR` (1.3), exact tiles and MS2 blocks take an
+  `IntensityStorage` from the caller.
+- `FormatError::Pack(#[from] PackError)` maps column-level decode errors;
+  `NewerPacking(u8)` prints exactly "stored in a newer packing (N)" (1.2).
+- `tile_payload` now inflates whenever `encoding != ENCODING_RAW` (1.2: an
+  encoding-2 payload is zlib-wrapped like encoding 1; only raw is bare).
+- `decode_ms2_packed` also checks the payload's `peak_count` against the M2BK
+  record (cheap, and turns a mismatched table entry into a named error).
+- Reserved fields in the packed layouts are written 0 and ignored on read
+  (tolerant-reader rule A1 for future use), but lengths are checked exactly
+  (1.4).
+
+## 2026-11-19 - PLAN_COMPRESS P3: builder encoding 2, verify tolerance
+
+- `verify_structure`'s grid-cell-max check uses the tolerance whenever the
+  tile's encoding is PACK, not `meta.storage.losstype`: grid values are
+  log16 in every encoding-2 payload (1.3) even when intensities are lossless.
+- Unit tests that assert C2 payload byte-identity or exact decoded values
+  (builder/reader/verify mod-tests) are pinned to encoding 1 with the
+  test-only `BuilderOptions::encoding_override: Some(1)`; the scheme-1
+  default path is covered by `crates/lcms-core/tests/packing.rs` and the
+  CLI `--lossless` test. `check_invariants` became encoding-aware
+  (packed grid/exact decoders; `max_intensity` and TIC checks tolerant by
+  `SCHEME1_REL_ERROR + 1e-6` for packed tiles, exact elsewhere).
+- WASM-vs-native identity for P3 is checked byte-for-byte only
+  (`viewer/e2e/p3.spec.ts`, `lcmsSaveCopy` download); rendering encoding 2
+  is P4. The committed `viewer/src/wasm-pkg` must be regenerated with
+  `npm run wasm` after touching lcms-wasm (npm run build does not).
+- The packed grid payload reuses the GridTile layout with log16 value codes;
+  `encode_grid_packed` hard-codes SCHEME1_REL_ERROR (grids are never
+  lossless, 1.3).
+
+## 2026-11-19 — PLAN_COMPRESS P4: viewer packing decoders and fixtures
+
+- Added the decode-only viewer mirror `viewer/src/format/pack.ts` (f64/f32
+  byte-plane columns, log16 intensities) and routed encoding 2 through
+  `payloads`, `ms2`, `open`, `tidx` and `tileWorker`.
+- Added a hidden CLI helper `lcms values <file>` that emits every decoded tile
+  and MS2 block as JSON for cross-language fixtures. Non-finite decoded values
+  (ghost `NaN`s) are serialized as `null`, not invalid JSON, and the Vitest
+  decoders treat `null` as `NaN`.
+- `viewer/tests/pack.test.ts` compares every decoded m/z bit-for-bit and every
+  intensity with a one-ulp f32 bit-distance test.
+- The regenerated default fixtures are encoding 2, so `format.test.ts` now
+  decodes `tiny.lcms` with the packed decoder and allows one f32 ulp from the
+  Rust fixture values. Its "rebuilt fixture" minor-version assertion became
+  `>= 2` so `tiny_v1.lcms` and the old `small_ms2_v2.lcms` still cover minors 0
+  and 2 while the regenerated `tiny.lcms` is minor 3.
+- The old MS2 unknown-encoding test used encoding 2 as a future value. That is
+  now supported, so the test uses future encoding 3.
+- `small_ms2.lcms` was regenerated from `gen-mzml --preset small-dda --scans
+  120` with `--source-name small_dda.mzML`, not from the current 300-scan
+  `testdata/synth/small_dda.mzML`, to preserve the fixture geometry expected by
+  the MS2 e2e suite. The pre-regeneration minor-2 file was kept as
+  `viewer/public/fixtures/small_ms2_v2.lcms`, with `viewer/e2e/p4.spec.ts`
+  proving it still opens.
+
+## 2026-11-19 — PLAN_COMPRESS P5: storage UI and build options
+
+- `Meta.storage` is optional in TS. The info panel uses the short plan wording
+  (`±0.1 % (scheme1)` or `exact`), while Properties uses the CLI-compatible
+  storage line (`intensities …; m/z lossless; grids log16`).
+- The browser build worker now has an explicit `lossless` message field, but
+  the existing `window.lcmsBuildOptions` hook still forwards `lossless` into the
+  WASM options JSON as well. No separate in-browser checkbox was added; the plan
+  only requires a convert-page checkbox for the server path plus a worker option.
+- The server convert API uses `lossless=1` because the existing API uses query
+  parameters, not a JSON body.
+- Annotation fly-to sets the camera animation target directly to
+  `min(current distance, 0.15)`. The previous multiplicative
+  `zoomToward(wanted / current)` multiplied `distanceTarget`, which could leave
+  a stale target slightly above the intended `0.15` when `distance` and
+  `distanceTarget` differed.
+- `viewer/e2e/m3.spec.ts` had the "Show all restores the earlier value" count
+  captured *after* "Show only these", so it compared the restored full-view
+  count with the filtered only-view count. The captured value now comes from
+  before "Show only these". The deep-zoom convergence timeout was also raised on
+  this VM; the assertion `camera.distance <= 0.15` is unchanged.
+- `server/api.php` treats an empty `.exit` file as still running. PHP's job
+  status check could race with `echo $? > file`, which truncates/creates the
+  file before writing the exit code.
+
+## 2026-11-19 — P5 follow-up: mzML URLs and non-blocking notices
+
+- A `?url=...mzML` link now fetches the mzML and starts the in-browser build
+  instead of passing it to the `.lcms` parser and showing "bad magic". URLs over
+  256 MB are reported in the status notice and must be downloaded/dropped.
+- The F3 overlay banner is now a menu-bar status notice (`#banner` moved into
+  `#menubar`). It is not a modal dialog, has no Dismiss button, and does not
+  cover the data screen. Existing tests that inspect `#banner` remain valid.
+
+## 2026-11-19 — PLAN_COMPRESS P6: real-data timing and worker decode stats
+
+- Worker tile-decode timing is measured around inflate + payload decode + GPU
+  buffer construction (not network fetch time). `Loader` keeps only the last 200
+  samples for the median.
+- The P6 real-data targets were met without packing-format changes or build
+  tuning: no lossless fallback or encoding downgrade was used.
+- `viewer/public/local/` was replaced with the new default builds for the @slow
+  v5/v8 specs. The local `.lcms` files remain gitignored and are not committed.
+
+## 2026-11-19 — MS-Numpress mzML reader support
+
+- The MS-Numpress decoder follows the bundled reference in
+  `$LCMS_CPP_SRC/mzParser/MSNumpress.cpp`: Linear, Pic and Slof half-byte
+  decoders.
+- **The fixed point (first 8 bytes of Linear and Slof) is big-endian on disk.**
+  The reference's `is_big_endian()` returns true on x86, so it byte-swaps on
+  PCs; files written by msconvert therefore store it big-endian. Verified by
+  compiling the reference: its bytes and decoded values are fixed test vectors
+  in `mzml.rs` (`REF_LINEAR`, `REF_PIC`, `REF_SLOF`). (Review fix 2026-11-19:
+  the first version read it little-endian and its own test encoder made the
+  same mistake, so real files would have decoded to wrong values.)
+- Accessions (normative): `MS:1002312/3/4` = Linear / Pic / Slof;
+  `MS:1002746/7/8` = the same **followed by zlib**, which msconvert writes for
+  Numpress+zlib with no separate `MS:1000574` term — inflate first. A separate
+  `MS:1000574` also inflates first.
+- Only for a Numpress term with an unknown accession is the `name` used
+  (linear prediction / positive integer / short logged float, "zlib" in the
+  name = inflate first). Any other Numpress term is an explicit "unsupported
+  variant" error, never a guess.
+- The WASM package was regenerated because the web file loader shares the Rust
+  `MzmlReader`.
+
+## 2026-11-19 — PLAN_CAMERA L1: wantsPointerLock
+
+- `hasBoxSelect` is `h.onBoxSelect || h.onClick` (the exact condition of the box
+  branch in `pointerdown`): Shift+left with only a click handler still takes the
+  box branch (Shift+click), so it must not lock either.
+- Pointer lock is no longer requested for the middle or other buttons: the plan
+  fixes lock to the rotate/pan path, and the middle button never starts a drag
+  (`dragging` stays null), so locking it had no purpose.
+
+## 2026-11-19 — PLAN_CAMERA L2: link.ts
+
+- A window ticks the check item with no file open: the `lock on:true` message is
+  posted **without** a pose (there is nothing to send); receivers apply a pose
+  only when the message carries one. When the ticking window later opens a file
+  the normal file-open rule applies (1.5).
+- The `hello` of 1.5 is sent from the `CameraLink` constructor, since the link
+  is constructed at boot and `hello` is a boot message.
+- A locked window also updates its stored shared pose when it **posts** one
+  (`lastShared` in `frame()`), so View ▸ Reset camera offset always jumps to the
+  current shared view, not to a stale received one.
+
+## 2026-11-19 — PLAN_CAMERA L3: wiring and UI
+
+- The 1.5 "end of showFile, after the saved view is restored" hook sits at the
+  end of `installFile`, which is where the saved view is restored (`showFile`
+  only wraps it with the error banner). `swapFile` (build checkpoints) does not
+  call it: swapping keeps the camera (F12), and the link already tracks the pose.
+- `MenuItem` gained an optional `title` (action/check), used for the disabled
+  "Link cameras across windows" item: "Not supported by this browser".
+- The `#cam-link` span lives in index.html next to `#banner` and is moved into
+  the menu bar in `wireMenus`, exactly as the banner is (F2 pattern).
+
+## 2026-11-19 — PLAN_CAMERA L4: two-page e2e findings
+
+- Headless Chromium starves a second live WebGL page: without
+  `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding
+  --disable-background-timer-throttling` (added to playwright.config.ts) the
+  non-active tab's RAF and BroadcastChannel delivery are throttled to ~1 Hz,
+  and at 1280x720 (swiftshader) the background page's BeginFrames stop
+  entirely. The l4 context uses a 640x480 viewport so both pages keep ~60 Hz.
+- The l4 spec's drags are sized so every pose stays inside BOTH files' clamp
+  ranges (small_ms2's RT range is 2.4x shorter): a pose legitimately outside
+  the receiving file's bbox must clamp, and the clamped pose is the correct
+  result (verified in the probe: mz matched bit-exactly, rt clamped to rt_max).

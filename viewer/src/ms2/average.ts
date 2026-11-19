@@ -45,3 +45,62 @@ export function averageSpectra(
   if (max > 0) for (let i = 0; i < inten.length; i++) inten[i] /= max;
   return { mz, intensity: inten };
 }
+
+/**
+ * Merge spectra (user, 2026-11-18): sum the raw intensities (so the spectra
+ * near the elution apex weigh most) into bins MERGE_BIN_PPM wide on a log m/z
+ * scale; each bin's m/z is the intensity-weighted mean of its peaks. `fraction`
+ * is the share of the merged spectra that have a peak in the bin, so peaks seen
+ * in only one or two spectra can be drawn fainter. Sorted by m/z.
+ */
+export const MERGE_BIN_PPM = 10;
+
+export function mergeSpectra(
+  spectra: SimpleSpectrum[],
+  binPpm = MERGE_BIN_PPM,
+): { mz: Float64Array; intensity: Float32Array; fraction: Float32Array } {
+  const empty = { mz: new Float64Array(0), intensity: new Float32Array(0), fraction: new Float32Array(0) };
+  if (spectra.length === 0) return empty;
+  // all peaks, sorted by m/z; a peak joins the current group while it is within
+  // binPpm of the group's intensity-weighted mean (no fixed bin edges to split on)
+  const mzs: number[] = [];
+  const vs: number[] = [];
+  const src: number[] = [];
+  spectra.forEach((sp, s) => {
+    for (let i = 0; i < sp.mz.length; i++) {
+      const v = sp.intensity[i];
+      if (v > 0 && sp.mz[i] > 0) {
+        mzs.push(sp.mz[i]);
+        vs.push(v);
+        src.push(s);
+      }
+    }
+  });
+  const order = mzs.map((_, i) => i).sort((a, b) => mzs[a] - mzs[b]);
+  const oMz: number[] = [];
+  const oInt: number[] = [];
+  const oFrac: number[] = [];
+  let w = 0;
+  let sum = 0;
+  let seen = new Set<number>();
+  const flush = (): void => {
+    if (sum <= 0) return;
+    oMz.push(w / sum);
+    oInt.push(sum);
+    oFrac.push(seen.size / spectra.length);
+  };
+  for (const k of order) {
+    const mean = sum > 0 ? w / sum : 0;
+    if (sum > 0 && ((mzs[k] - mean) / mean) * 1e6 > binPpm) {
+      flush();
+      w = 0;
+      sum = 0;
+      seen = new Set<number>();
+    }
+    w += mzs[k] * vs[k];
+    sum += vs[k];
+    seen.add(src[k]);
+  }
+  flush();
+  return { mz: Float64Array.from(oMz), intensity: Float32Array.from(oInt), fraction: Float32Array.from(oFrac) };
+}

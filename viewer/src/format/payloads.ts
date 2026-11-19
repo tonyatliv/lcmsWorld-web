@@ -1,4 +1,5 @@
 import { FormatError } from "./header.ts";
+import { decodeIntColumn, decodeMzColumn, f64At, PACK_VERSION } from "./pack.ts";
 
 export interface GridTile {
   w: number;
@@ -87,6 +88,109 @@ export function decodeExactTile(payload: Uint8Array): ExactTile {
     for (let i = 0; i < nScans; i++) ghostMz[i] = v.getFloat64(ghostStart + 8 * i, true);
     const gi = ghostStart + 8 * nScans;
     for (let i = 0; i < nScans; i++) ghostIntensity[i] = v.getFloat32(gi + 4 * i, true);
+  }
+  return { scans, mz, intensity, ghostMz, ghostIntensity };
+}
+
+function checkPackVersion(v: DataView): void {
+  const version = v.getUint8(0);
+  if (version !== PACK_VERSION) {
+    throw new FormatError(`stored in a newer packing (${version})`);
+  }
+}
+
+/** Encoding 2 grid tile (PLAN_COMPRESS 1.4): header, row_rt, log16 values. */
+export function decodeGridTilePacked(payload: Uint8Array): GridTile {
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (payload.byteLength < 8) throw new FormatError("packed grid: truncated header");
+  checkPackVersion(v);
+  const valKind = v.getUint8(1);
+  if (valKind !== 0 && valKind !== 1) throw new FormatError(`packed grid: bad val_kind ${valKind}`);
+  if (v.getUint16(2, true) !== 0) throw new FormatError("packed grid: reserved not zero");
+  const w = v.getUint16(4, true);
+  const h = v.getUint16(6, true);
+  if (w === 0 || h === 0) throw new FormatError("grid tile with zero width or height");
+  let off = 8;
+  const rowRt = new Float32Array(h);
+  for (let i = 0; i < h; i++) rowRt[i] = v.getFloat32(off + 4 * i, true);
+  off += 4 * h;
+  let l0 = 0;
+  let step = 0;
+  if (valKind === 1) {
+    if (payload.byteLength < off + 16) throw new FormatError("packed grid: truncated L0/step");
+    l0 = f64At(payload, off);
+    step = f64At(payload, off + 8);
+    off += 16;
+  }
+  const n = w * h;
+  const colWidth = n * (valKind === 1 ? 2 : 4);
+  if (payload.byteLength !== off + colWidth) {
+    throw new FormatError(`packed grid: ${payload.byteLength} bytes, expected ${off + colWidth}`);
+  }
+  const value = decodeIntColumn(payload, off, valKind, n, l0, step);
+  return { w, h, rowRt, value };
+}
+
+/** Encoding 2 exact tile (PLAN_COMPRESS 1.4): packed columns, no padding. */
+export function decodeExactTilePacked(payload: Uint8Array): ExactTile {
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (payload.byteLength < 12) throw new FormatError("packed exact: truncated header");
+  checkPackVersion(v);
+  const mzKind = v.getUint8(1);
+  const intKind = v.getUint8(2);
+  const flags = v.getUint8(3);
+  const nScans = v.getUint32(4, true);
+  const nPoints = v.getUint32(8, true);
+  if (nPoints > payload.byteLength) {
+    throw new FormatError(`packed exact: n_points ${nPoints} exceeds payload`);
+  }
+  const recordsEnd = 12 + nScans * 12;
+  if (payload.byteLength < recordsEnd) {
+    throw new FormatError(`packed exact: records need ${recordsEnd}, got ${payload.byteLength}`);
+  }
+  const scans: ExactScan[] = [];
+  let lastScanId = -1;
+  for (let i = 0; i < nScans; i++) {
+    const b = 12 + i * 12;
+    const scanId = v.getUint32(b + 0, true);
+    const pointOffset = v.getUint32(b + 4, true);
+    const pointCount = v.getUint32(b + 8, true);
+    if (scanId <= lastScanId) throw new FormatError("exact tile scan ids are not ascending");
+    lastScanId = scanId;
+    if (pointOffset + pointCount > nPoints) {
+      throw new FormatError(
+        `packed exact: scan ${scanId} points ${pointOffset}+${pointCount} exceed ${nPoints}`,
+      );
+    }
+    scans.push({ scanId, pointOffset, pointCount });
+  }
+  let off = recordsEnd;
+  let l0 = 0;
+  let step = 0;
+  if (intKind === 1) {
+    if (payload.byteLength < off + 16) throw new FormatError("packed exact: truncated L0/step");
+    l0 = f64At(payload, off);
+    step = f64At(payload, off + 8);
+    off += 16;
+  }
+  const mz = decodeMzColumn(payload, off, mzKind, nPoints);
+  off += nPoints * (mzKind === 1 ? 4 : 8);
+  const intensity = decodeIntColumn(payload, off, intKind, nPoints, l0, step);
+  off += nPoints * (intKind === 1 ? 2 : 4);
+  let ghostMz: Float64Array | null = null;
+  let ghostIntensity: Float32Array | null = null;
+  if ((flags & 1) !== 0) {
+    const need = off + 12 * nScans;
+    if (payload.byteLength !== need) {
+      throw new FormatError(`packed exact: ${payload.byteLength} bytes, expected ${need}`);
+    }
+    ghostMz = new Float64Array(nScans);
+    ghostIntensity = new Float32Array(nScans);
+    for (let i = 0; i < nScans; i++) ghostMz[i] = v.getFloat64(off + 8 * i, true);
+    const gi = off + 8 * nScans;
+    for (let i = 0; i < nScans; i++) ghostIntensity[i] = v.getFloat32(gi + 4 * i, true);
+  } else if (payload.byteLength !== off) {
+    throw new FormatError(`packed exact: ${payload.byteLength} bytes, expected ${off}`);
   }
   return { scans, mz, intensity, ghostMz, ghostIntensity };
 }

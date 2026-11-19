@@ -36,13 +36,14 @@ use thiserror::Error;
 use crate::consts;
 use crate::format::{
     self, DiaWindow, DirEntry, ExactScan, ExactTile, GridTile, Header, Meta, MetaAcquisition,
-    MetaMs1Selection, MetaMs2, MetaOptions, MetaSource, Ms2Acquisition, Ms2Block, Ms2PeaksMode,
-    Ms2Record, NativeId, ProvisionalInfo, ScanRecord, SpectrumMode as MetaMode, TileRecord,
-    ENCODING_RAW, ENCODING_ZLIB, FLAG_BUILD_COMPLETE, MS2_FLAG_CENTROID, MS2_FLAG_PEAKS,
-    MS2_FLAG_TARGET, MS2_NO_BLOCK, MS2_NO_PARENT, MS2_NO_WINDOW, TAG_M2BK, TAG_M2IX, TAG_M2WN,
-    TAG_META, TAG_SCAN, TAG_SIDS, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
+    MetaMs1Selection, MetaMs2, MetaOptions, MetaSource, MetaStorage, Ms2Acquisition, Ms2Block,
+    Ms2PeaksMode, Ms2Record, NativeId, ProvisionalInfo, ScanRecord, SpectrumMode as MetaMode,
+    TileRecord, ENCODING_RAW, ENCODING_ZLIB, FLAG_BUILD_COMPLETE, MS2_FLAG_CENTROID,
+    MS2_FLAG_PEAKS, MS2_FLAG_TARGET, MS2_NO_BLOCK, MS2_NO_PARENT, MS2_NO_WINDOW, TAG_M2BK,
+    TAG_M2IX, TAG_M2WN, TAG_META, TAG_SCAN, TAG_SIDS, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
 };
 use crate::mzml::{MzmlReader, Scan, SpectrumMode};
+use crate::pack;
 use crate::scanstream::ScanStreamReader;
 
 #[derive(Debug, Error)]
@@ -268,6 +269,12 @@ pub struct BuilderOptions {
     /// MS2 plan 1.5: block close limits (overridable for tests).
     pub m2bk_max_spectra: usize,
     pub m2bk_max_peaks: usize,
+    /// PLAN_COMPRESS 1.5: intensity storage for tiles and MS2 blocks
+    /// (grids are always log-scaled).
+    pub intensity: pack::IntensityStorage,
+    /// Test-only: force the tile/block payload encoding (1 = the pre-P3
+    /// encoding, for bit-identity tests). None = encoding 2 (PLAN_COMPRESS).
+    pub encoding_override: Option<u8>,
 }
 
 impl Default for BuilderOptions {
@@ -288,6 +295,10 @@ impl Default for BuilderOptions {
             ms2: Ms2Mode::Top(None),
             m2bk_max_spectra: consts::M2BK_MAX_SPECTRA,
             m2bk_max_peaks: consts::M2BK_MAX_PEAKS,
+            intensity: pack::IntensityStorage::Log {
+                rel_error: pack::SCHEME1_REL_ERROR,
+            },
+            encoding_override: None,
         }
     }
 }
@@ -349,6 +360,7 @@ struct NodeDraft {
     offset: u64,
     length: u32,
     raw_length: u32,
+    encoding: u8,
     children: Vec<usize>,
     level: u16,
 }
@@ -674,7 +686,12 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
                     self.finish_ms2_input()?;
                     return Ok(StepStatus::InputEnded);
                 }
-                Some(scan) => scan,
+                Some(mut scan) => {
+                    if scan.ms_level == 1 {
+                        scan.type_key = normalize_ms1_key(&scan.type_key);
+                    }
+                    scan
+                }
             };
             match scan.ms_level {
                 1 => {
@@ -1160,7 +1177,8 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
 
         let tile = GridTile::new(self.options.grid_w, h as u16, row_rt, values)?;
-        let (offset, length, raw_length) = self.put_payload(&tile.encode())?;
+        let (payload, enc) = grid_payload(&self.options, &tile);
+        let (offset, length, raw_length) = self.put_payload(&payload)?;
         let children: Vec<usize> = chunk.iter().map(|r| r.node).collect();
         self.nodes.push(NodeDraft {
             kind: TILE_KIND_GRID,
@@ -1175,6 +1193,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             offset,
             length,
             raw_length,
+            encoding: enc,
             children,
             level: 0,
         });
@@ -1241,7 +1260,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
                 length: n.length,
                 raw_length: n.raw_length,
                 kind: n.kind,
-                encoding: 1,
+                encoding: n.encoding,
                 level,
                 first_child,
                 child_count: n.children.len() as u16,
@@ -1306,7 +1325,28 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             None
         };
 
+        let storage = if payload_encoding(&self.options) == format::ENCODING_PACK {
+            Some(match self.options.intensity {
+                pack::IntensityStorage::Log { rel_error } => MetaStorage {
+                    losstype: "scheme1".to_string(),
+                    intensity_rel_error: Some(rel_error),
+                    mz: "lossless".to_string(),
+                    grid: "log16".to_string(),
+                },
+                pack::IntensityStorage::Lossless => MetaStorage {
+                    losstype: "none".to_string(),
+                    intensity_rel_error: None,
+                    mz: "lossless".to_string(),
+                    grid: "log16".to_string(),
+                },
+            })
+        } else {
+            None
+        };
+
         let meta = Meta {
+            storage,
+
             format_version: consts::FORMAT_VERSION,
             builder: format!("lcms-core {}", env!("CARGO_PKG_VERSION")),
             source: MetaSource {
@@ -1592,28 +1632,15 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     /// 1.6: round bounds to 0.01 m/z; DIA when (w <= 1000 and every pair
     /// occurs >= 3 times) or (n / w >= 5); no bounds at all -> Unknown.
     fn decide_ms2(&mut self) -> Result<(), BuildError> {
-        let mut round: HashMap<(i64, i64), u32> = HashMap::new();
-        let mut n = 0usize;
-        for p in &self.ms2_pending {
-            let info = p.scan.ms2.unwrap();
-            if info.iso_lo.is_finite() && info.iso_hi.is_finite() {
-                n += 1;
-                *round
-                    .entry((
-                        (info.iso_lo * 100.0).round() as i64,
-                        (info.iso_hi * 100.0).round() as i64,
-                    ))
-                    .or_insert(0) += 1;
-            }
-        }
-        let w = round.len();
-        let acq = if n == 0 || w == 0 {
-            Ms2Acquisition::Unknown
-        } else if (w <= 1000 && round.values().all(|c| *c >= 3)) || n / w >= 5 {
-            Ms2Acquisition::Dia
-        } else {
-            Ms2Acquisition::Dda
-        };
+        let bounds: Vec<(f64, f64)> = self
+            .ms2_pending
+            .iter()
+            .map(|p| {
+                let info = p.scan.ms2.unwrap();
+                (info.iso_lo, info.iso_hi)
+            })
+            .collect();
+        let acq = classify_ms2(&bounds);
         self.ms2_decided = Some(acq);
         let pending = std::mem::take(&mut self.ms2_pending);
         for p in pending {
@@ -1773,14 +1800,22 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         if open.first_ix >= self.m2ix.len() {
             return Ok(()); // no spectra in the block
         }
-        let raw_len = open.mz.len() * 8 + open.intensity.len() * 4;
-        let mut raw = Vec::with_capacity(raw_len);
-        for v in &open.mz {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in &open.intensity {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
+        let (raw, enc) = if payload_encoding(&self.options) == format::ENCODING_PACK {
+            (
+                format::encode_ms2_packed(&open.mz, &open.intensity, self.options.intensity),
+                format::ENCODING_PACK,
+            )
+        } else {
+            let raw_len = open.mz.len() * 8 + open.intensity.len() * 4;
+            let mut raw = Vec::with_capacity(raw_len);
+            for v in &open.mz {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in &open.intensity {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            (raw, 1)
+        };
         let (offset, length, raw_length) = self.put_payload(&raw)?;
         let spectrum_count = (self.m2ix.len() - open.first_ix) as u32;
         let peak_count = open.mz.len() as u32;
@@ -1798,7 +1833,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             first_spectrum: open.first_ix as u32,
             spectrum_count,
             peak_count,
-            encoding: 1, // zlib
+            encoding: enc,
         });
         Ok(())
     }
@@ -1849,6 +1884,31 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             .collect()
     }
 }
+/// PLAN_COMPRESS 1.2: encoding 2 for tiles and MS2 blocks unless the
+/// test-only override asks for the old encoding 1.
+fn payload_encoding(options: &BuilderOptions) -> u8 {
+    options.encoding_override.unwrap_or(format::ENCODING_PACK)
+}
+
+fn grid_payload(options: &BuilderOptions, tile: &GridTile) -> (Vec<u8>, u8) {
+    if payload_encoding(options) == format::ENCODING_PACK {
+        (format::encode_grid_packed(tile), format::ENCODING_PACK)
+    } else {
+        (tile.encode(), 1)
+    }
+}
+
+fn exact_payload(options: &BuilderOptions, tile: &ExactTile) -> (Vec<u8>, u8) {
+    if payload_encoding(options) == format::ENCODING_PACK {
+        (
+            format::encode_exact_packed(tile, options.intensity),
+            format::ENCODING_PACK,
+        )
+    } else {
+        (tile.encode(), 1)
+    }
+}
+
 /// K3 step 3: the context for building one strip slice without touching the
 /// builder's shared state (only `&BuilderOptions`).
 #[derive(Clone, Copy)]
@@ -1984,7 +2044,7 @@ impl SliceCtx<'_> {
             row_rt[r] = ((strip[a].rt + strip[b - 1].rt_end) * 0.5 - rt_min) as f32;
         }
         let tile = GridTile::new(self.options.grid_w, h as u16, row_rt, values.clone())?;
-        let raw = tile.encode();
+        let (raw, enc) = grid_payload(self.options, &tile);
         let z = format::compress(&raw);
         let length = z.len() as u32;
         let raw_length = raw.len() as u32;
@@ -2003,6 +2063,7 @@ impl SliceCtx<'_> {
             offset: 0, // assigned at merge time
             length,
             raw_length,
+            encoding: enc,
             children: Vec::new(),
             level: 0,
         });
@@ -2050,7 +2111,7 @@ impl SliceCtx<'_> {
             ghost_mz,
             ghost_intensity,
         };
-        let raw = tile.encode();
+        let (raw, enc) = exact_payload(self.options, &tile);
         let z = format::compress(&raw);
         let length = z.len() as u32;
         let raw_length = raw.len() as u32;
@@ -2083,6 +2144,7 @@ impl SliceCtx<'_> {
             offset: 0, // assigned at merge time
             length,
             raw_length,
+            encoding: enc,
             children: Vec::new(),
             level: 0,
         });
@@ -2132,6 +2194,67 @@ fn root_hi(lo: f64, hi: f64) -> f64 {
 }
 
 // --- Tests -----------------------------------------------------------------------------
+
+/// MS1 type keys differ between scans of one scan type in ways that do not
+/// matter: Thermo filter strings say `lock` only on scans where the lock mass
+/// was found ("FTMS + p NSI Full lock ms [400-1000]" vs "... Full ms ..."), so
+/// that token is removed before keys are compared (user check, 2026-11-18:
+/// without this a DIA run kept 1186 of 2920 MS1 scans).
+pub fn normalize_ms1_key(key: &str) -> String {
+    key.split(' ')
+        .filter(|t| !t.eq_ignore_ascii_case("lock"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// MS2 plan 1.6 DDA/DIA decision from the buffered spectra's isolation bounds.
+/// Bounds are rounded to 0.01 m/z; `w` = distinct pairs, `n` = spectra with bounds.
+/// DIA needs the windows to repeat ((w <= 1000 and every pair >= 3 times) or
+/// n / w >= 5) AND to tile the m/z range they span: the union of the distinct
+/// windows covers at least half of [min lo, max hi]. The coverage test was
+/// added after a DDA run (datasetB 2011, +-0.8 m/z windows) picked the same
+/// background ions again and again at the start of the gradient: 98 distinct
+/// windows in 500 spectra passed the repeat test alone.
+pub fn classify_ms2(bounds: &[(f64, f64)]) -> Ms2Acquisition {
+    let mut round: HashMap<(i64, i64), u32> = HashMap::new();
+    let mut n = 0usize;
+    for &(lo, hi) in bounds {
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            n += 1;
+            *round
+                .entry(((lo * 100.0).round() as i64, (hi * 100.0).round() as i64))
+                .or_insert(0) += 1;
+        }
+    }
+    let w = round.len();
+    if n == 0 || w == 0 {
+        return Ms2Acquisition::Unknown;
+    }
+    let repeats = (w <= 1000 && round.values().all(|c| *c >= 3)) || n / w >= 5;
+    if !repeats {
+        return Ms2Acquisition::Dda;
+    }
+    let mut pairs: Vec<(i64, i64)> = round.keys().copied().collect();
+    pairs.sort();
+    let span = (pairs.iter().map(|p| p.1).max().unwrap() - pairs[0].0) as f64;
+    let mut covered = 0i64;
+    let (mut cur_lo, mut cur_hi) = pairs[0];
+    for &(lo, hi) in &pairs[1..] {
+        if lo <= cur_hi {
+            cur_hi = cur_hi.max(hi);
+        } else {
+            covered += cur_hi - cur_lo;
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    covered += cur_hi - cur_lo;
+    if span > 0.0 && covered as f64 >= 0.5 * span {
+        Ms2Acquisition::Dia
+    } else {
+        Ms2Acquisition::Dda
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2280,17 +2403,35 @@ mod tests {
         for (i, t) in d.tiles.iter().enumerate() {
             // payload decodes; kind matches
             let payload = tile_payload(d, t);
+            let packed = t.encoding == format::ENCODING_PACK;
+            let rel = crate::pack::SCHEME1_REL_ERROR as f32 + 1e-6;
             if t.kind == TILE_KIND_GRID {
                 grid_seen += 1;
-                let g = GridTile::decode(&payload).expect("grid payload");
+                let g = if packed {
+                    format::decode_grid_packed(&payload).expect("packed grid payload")
+                } else {
+                    GridTile::decode(&payload).expect("grid payload")
+                };
                 assert_eq!(g.w, t.grid_w);
                 assert_eq!(g.h, t.grid_h);
                 let cell_max = g.value.iter().copied().fold(0.0f32, f32::max);
-                assert_eq!(cell_max, t.max_intensity, "grid cell max != max_intensity");
+                if packed && t.max_intensity > 0.0 {
+                    assert!(
+                        (cell_max - t.max_intensity).abs() <= rel * t.max_intensity,
+                        "grid cell max {cell_max} vs max_intensity {}",
+                        t.max_intensity
+                    );
+                } else {
+                    assert_eq!(cell_max, t.max_intensity, "grid cell max != max_intensity");
+                }
                 assert!(t.child_count >= 1, "grid tile without children");
             } else {
                 exact_seen += 1;
-                let e = ExactTile::decode(&payload).expect("exact payload");
+                let e = if packed {
+                    format::decode_exact_packed(&payload).expect("packed exact payload")
+                } else {
+                    ExactTile::decode(&payload).expect("exact payload")
+                };
                 assert_eq!(t.child_count, 0, "exact tile with children");
                 assert_eq!(t.grid_w, 0);
                 let n: u32 = e.scans.iter().map(|x| x.point_count).sum();
@@ -2321,9 +2462,16 @@ mod tests {
                             t.mz_min,
                             t.mz_max
                         );
-                        assert!(*i <= t.max_intensity);
+                        assert!(
+                            *i <= t.max_intensity * (1.0 + rel) || packed && *i == 0.0,
+                            "point above tile max: {i} > {}",
+                            t.max_intensity
+                        );
                         let sc_rec = &d.scans[sc.scan_id as usize];
-                        assert!(*i <= sc_rec_tic_max(*i, sc_rec));
+                        assert!(
+                            *i <= sc_rec_tic_max(*i, sc_rec) * (1.0 + rel),
+                            "point above scan tic max"
+                        );
                     }
                 }
                 let rt0 = d.scans[e.scans[0].scan_id as usize].rt;
@@ -2416,6 +2564,8 @@ mod tests {
     #[test]
     fn small_build_with_tiny_constants_deepens_the_tree_and_pyramid() {
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_points: 100_000,
             strip_max_scans: 8,
             leaf_max_points: 512,
@@ -2448,6 +2598,8 @@ mod tests {
     #[test]
     fn every_grid_tile_has_at_most_two_children() {
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_points: 100_000,
             strip_max_scans: 8,
             leaf_max_points: 512,
@@ -2495,6 +2647,8 @@ mod tests {
     fn strip_slices_line_up_across_strips() {
         // PLAN_FIX5: no pyramid (root_max huge), so the roots ARE the strip slices
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_points: 100_000,
             strip_max_scans: 8,
             leaf_max_points: 512,
@@ -2532,6 +2686,8 @@ mod tests {
     fn root_pyramid_merges_in_time_and_in_mz() {
         // PLAN_FIX5: root_max = 1 forces the pyramid all the way up to one root
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_points: 100_000,
             strip_max_scans: 8,
             leaf_max_points: 512,
@@ -2574,6 +2730,8 @@ mod tests {
     #[test]
     fn ghosts_are_the_next_point_of_the_scan() {
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_points: 100_000,
             strip_max_scans: 8,
             leaf_max_points: 512,
@@ -2671,6 +2829,8 @@ mod tests {
         p.n_scans = 4;
         p.mz_step = 1.5;
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_scans: 2,
             strip_max_points: 60_000,
             leaf_max_points: 8192,
@@ -2693,6 +2853,8 @@ mod tests {
     fn all_empty_scans_is_no_ms1_data() {
         // profile preset but min_intensity filters out everything
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             min_intensity: Some(f32::MAX),
             ..Default::default()
         };
@@ -2732,6 +2894,8 @@ mod tests {
 
     fn opts_with_strips(buf_len: usize, strip_max_scans: usize) -> BuilderOptions {
         BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             source_name: "test.mzml".into(),
             source_size_bytes: buf_len as u64,
             strip_max_scans,
@@ -2966,6 +3130,8 @@ mod tests {
     #[test]
     fn min_intensity_drops_points_and_clears_faithful() {
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             min_intensity: Some(100.0),
             ..Default::default()
         };
@@ -3001,6 +3167,8 @@ mod tests {
         let reader = MzmlReader::new(&buf[..]).unwrap();
         let sink = VecSink::default();
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_scans: 10,
             ..Default::default()
         };
@@ -3042,6 +3210,8 @@ mod tests {
         p.n_scans = 1000;
         p.scan_spacing_seconds = 1.0;
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             strip_max_scans: 100,
             ..Default::default()
         };
@@ -3201,6 +3371,8 @@ mod tests {
 
     fn ms2_opts(ms2: Ms2Mode) -> BuilderOptions {
         BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             ms2,
             ..Default::default()
         }
@@ -3301,6 +3473,45 @@ mod tests {
             let kept = peaks[i].1.iter().copied().fold(0.0f32, f32::max);
             assert_eq!(kept, src, "record {i}: brightest source peak lost");
         }
+    }
+
+    #[test]
+    fn ms1_key_ignores_lock() {
+        assert_eq!(
+            normalize_ms1_key("FTMS + p NSI Full lock ms [400.0000-1000.0000]"),
+            normalize_ms1_key("FTMS + p NSI Full ms [400.0000-1000.0000]")
+        );
+        assert_eq!(normalize_ms1_key("+|SIM|x"), "+|SIM|x");
+        assert_ne!(
+            normalize_ms1_key("FTMS + p NSI Full ms [400.0000-1000.0000]"),
+            normalize_ms1_key("FTMS - p NSI Full ms [400.0000-1000.0000]")
+        );
+    }
+
+    #[test]
+    fn classify_ms2_repeated_dda_precursors_are_dda() {
+        // 500 DDA spectra cycling over 98 background ions, +-0.8 m/z
+        let mut b = Vec::new();
+        for i in 0..500 {
+            let t = 320.0 + 7.3 * (i % 98) as f64;
+            b.push((t - 0.8, t + 0.8));
+        }
+        assert_eq!(classify_ms2(&b), Ms2Acquisition::Dda);
+    }
+
+    #[test]
+    fn classify_ms2_tiling_windows_are_dia() {
+        let mut b = Vec::new();
+        for i in 0..500 {
+            let lo = 400.0 + 23.0 * (i % 26) as f64;
+            b.push((lo, lo + 24.0)); // 1 m/z overlap
+        }
+        assert_eq!(classify_ms2(&b), Ms2Acquisition::Dia);
+        assert_eq!(classify_ms2(&[]), Ms2Acquisition::Unknown);
+        assert_eq!(
+            classify_ms2(&[(f64::NAN, f64::NAN)]),
+            Ms2Acquisition::Unknown
+        );
     }
 
     #[test]
@@ -3427,6 +3638,8 @@ mod tests {
         synth::write_mzml(&mzml, &mut buf, &synth::WriteOptions::default()).unwrap();
         // small block cap so mid-build checkpoints actually list closed blocks
         let opts = BuilderOptions {
+            encoding_override: Some(1),
+            intensity: pack::IntensityStorage::Lossless,
             m2bk_max_spectra: 50,
             ..opts_with_strips(buf.len(), 10)
         };

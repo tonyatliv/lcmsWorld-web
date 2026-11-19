@@ -141,9 +141,12 @@ test("H4 lighting: lit ground at the plane centre, bright tops, darker sides", a
   });
   expect(block, "no tall wide block found").not.toBeNull();
   // top face centre (a hair above the plane of the top quad); front side face
-  // at half height, 1 s inside the front edge (the eye sits at +rt, az 0)
+  // at half height, half-way between the front and back edges (the eye sits at +rt, az 0)
   const topPx = await page.evaluate((b) => window.lcmsProject(b.mz, b.rt, b.y + 0.0005), block!);
-  const sidePx = await page.evaluate((b) => window.lcmsProject(b.mz, b.rtEnd - 1, b.y * 0.5), block!);
+  const sidePx = await page.evaluate(
+    (b) => window.lcmsProject(b.mz, b.rt + (b.rtEnd - b.rt) * 0.5, b.y * 0.25),
+    block!,
+  );
   expect(topPx, "block top not on screen").not.toBeNull();
   expect(sidePx, "block side not on screen").not.toBeNull();
   const got2 = await shot(page, [topPx!, sidePx!]);

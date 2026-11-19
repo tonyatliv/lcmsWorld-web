@@ -23,8 +23,11 @@ pub enum MzmlError {
     Xml { message: String },
     #[error("mzML ended unexpectedly while inside a spectrum")]
     UnexpectedEof,
-    #[error("spectrum {spectrum_index}: unsupported MS-Numpress compression")]
-    Numpress { spectrum_index: u32 },
+    #[error("spectrum {spectrum_index}: {message}")]
+    Numpress {
+        spectrum_index: u32,
+        message: String,
+    },
     #[error(
         "spectrum {spectrum_index}: m/z array has {mz_len} points but intensity array has {int_len}"
     )]
@@ -119,12 +122,22 @@ enum ArrayKind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumpressKind {
+    Linear,
+    Pic,
+    Slof,
+    Unsupported,
+}
+
 #[derive(Debug)]
 struct ArrayState {
     kind: ArrayKind,
     bit64: Option<bool>,
     compressed: Option<bool>,
-    numpress: bool,
+    numpress: Option<NumpressKind>,
+    /// MS:1002746-8: Numpress "followed by zlib" (inflate before decoding)
+    numpress_zlib: bool,
     b64: String,
 }
 
@@ -134,7 +147,8 @@ impl Default for ArrayState {
             kind: ArrayKind::Other,
             bit64: None,
             compressed: None,
-            numpress: false,
+            numpress: None,
+            numpress_zlib: false,
             b64: String::new(),
         }
     }
@@ -608,10 +622,19 @@ impl<R: Read> MzmlReader<R> {
                 }
                 "MS:1002312" | "MS:1002313" | "MS:1002314" | "MS:1002746" | "MS:1002747"
                 | "MS:1002748" => {
-                    arr.numpress = true;
+                    let (kind, zlib) = numpress_from_accession(accession);
+                    arr.numpress = Some(kind);
+                    arr.numpress_zlib = zlib;
                     return Ok(());
                 }
-                _ => {}
+                _ => {
+                    // an MS-Numpress term this reader does not know by accession
+                    if let Some((kind, zlib)) = numpress_from_name(name) {
+                        arr.numpress = Some(kind);
+                        arr.numpress_zlib = zlib;
+                        return Ok(());
+                    }
+                }
             }
         }
         match accession {
@@ -794,6 +817,200 @@ fn parse_num(value: Option<&str>) -> Option<f64> {
     value.and_then(|v| v.trim().parse().ok())
 }
 
+/// Fallback for MS-Numpress terms with an accession not listed in
+/// `numpress_from_accession`: `(kind, followed by zlib)` from the term name.
+/// Anything else naming MS-Numpress is reported as unsupported, never guessed.
+fn numpress_from_name(name: Option<&str>) -> Option<(NumpressKind, bool)> {
+    let name = name?.to_lowercase();
+    if !name.contains("numpress") {
+        return None;
+    }
+    let zlib = name.contains("zlib");
+    let kind = if name.contains("linear prediction") {
+        NumpressKind::Linear
+    } else if name.contains("positive integer") {
+        NumpressKind::Pic
+    } else if name.contains("short logged float") {
+        NumpressKind::Slof
+    } else {
+        NumpressKind::Unsupported
+    };
+    Some((kind, zlib))
+}
+
+/// PSI-MS accessions: MS:1002312-4 (linear, positive integer, short logged
+/// float) and MS:1002746-8 (the same, followed by zlib compression).
+fn numpress_from_accession(accession: &str) -> (NumpressKind, bool) {
+    match accession {
+        "MS:1002312" => (NumpressKind::Linear, false),
+        "MS:1002313" => (NumpressKind::Pic, false),
+        "MS:1002314" => (NumpressKind::Slof, false),
+        "MS:1002746" => (NumpressKind::Linear, true),
+        "MS:1002747" => (NumpressKind::Pic, true),
+        "MS:1002748" => (NumpressKind::Slof, true),
+        _ => (NumpressKind::Unsupported, false),
+    }
+}
+
+fn decode_numpress(kind: NumpressKind, bytes: &[u8]) -> Result<Vec<f64>, String> {
+    match kind {
+        NumpressKind::Linear => decode_numpress_linear(bytes),
+        NumpressKind::Pic => decode_numpress_pic(bytes),
+        NumpressKind::Slof => decode_numpress_slof(bytes),
+        NumpressKind::Unsupported => {
+            Err("MS-Numpress: unsupported compression variant".to_string())
+        }
+    }
+}
+
+/// The fixed point is stored big-endian: the reference `MSNumpress.cpp`
+/// byte-swaps it on little-endian machines (its `is_big_endian()` returns
+/// true on x86), so files written by msconvert on PCs have it big-endian.
+/// Checked against the compiled reference in the tests below.
+fn fixed_point_at(data: &[u8], at: usize) -> f64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&data[at..at + 8]);
+    f64::from_be_bytes(a)
+}
+
+fn u32_from_le_at(data: &[u8], at: usize) -> u32 {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&data[at..at + 4]);
+    u32::from_le_bytes(a)
+}
+
+fn u16_from_le_at(data: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([data[at], data[at + 1]])
+}
+
+struct NumpressHalfBytes<'a> {
+    data: &'a [u8],
+    di: usize,
+    half: usize,
+}
+
+impl<'a> NumpressHalfBytes<'a> {
+    fn new(data: &'a [u8], di: usize) -> Self {
+        NumpressHalfBytes { data, di, half: 0 }
+    }
+
+    /// Reverses MS-Numpress::decodeInt (the half-byte integer used by Linear/Pic).
+    fn next(&mut self) -> Result<u32, String> {
+        if self.di >= self.data.len() {
+            return Err("MS-Numpress: corrupt input data".to_string());
+        }
+        let head = if self.half == 0 {
+            self.data[self.di] >> 4
+        } else {
+            self.di += 1;
+            self.data[self.di - 1] & 0xf
+        };
+        self.half = 1 - self.half;
+        let mut res: u32 = 0;
+        let n = if head <= 8 {
+            head as usize
+        } else {
+            let n = (head - 8) as usize;
+            for i in 0..n {
+                res |= 0xf000_0000u32 >> (4 * i);
+            }
+            n
+        };
+        if n == 8 {
+            return Ok(res);
+        }
+        if self.di + ((8 - n) - (1 - self.half)) / 2 >= self.data.len() {
+            return Err("MS-Numpress: corrupt input data".to_string());
+        }
+        for i in n..8 {
+            if self.di >= self.data.len() {
+                return Err("MS-Numpress: corrupt input data".to_string());
+            }
+            let hb = if self.half == 0 {
+                self.data[self.di] >> 4
+            } else {
+                self.di += 1;
+                self.data[self.di - 1] & 0xf
+            };
+            res |= (hb as u32) << ((i - n) * 4);
+            self.half = 1 - self.half;
+        }
+        Ok(res)
+    }
+}
+
+fn decode_numpress_linear(data: &[u8]) -> Result<Vec<f64>, String> {
+    if data.len() == 8 {
+        return Ok(Vec::new());
+    }
+    if data.len() < 8 {
+        return Err("MS-Numpress: corrupt input data: not enough bytes to read fixed point".into());
+    }
+    let fixed_point = fixed_point_at(data, 0);
+    if fixed_point == 0.0 {
+        return Err("MS-Numpress: corrupt fixed point".into());
+    }
+    if data.len() < 12 {
+        return Err("MS-Numpress: corrupt input data: not enough bytes to read first value".into());
+    }
+    let mut ints = [0i64, u32_from_le_at(data, 8) as i64, 0i64];
+    let mut out = vec![ints[1] as f64 / fixed_point];
+    if data.len() == 12 {
+        return Ok(out);
+    }
+    if data.len() < 16 {
+        return Err(
+            "MS-Numpress: corrupt input data: not enough bytes to read second value".into(),
+        );
+    }
+    ints[2] = u32_from_le_at(data, 12) as i64;
+    out.push(ints[2] as f64 / fixed_point);
+    let mut hb = NumpressHalfBytes::new(data, 16);
+    while hb.di < data.len() {
+        if hb.di == data.len() - 1 && hb.half == 1 && (data[hb.di] & 0xf) == 0 {
+            break;
+        }
+        ints[0] = ints[1];
+        ints[1] = ints[2];
+        let diff = hb.next()? as i32 as i64;
+        let extrapol = ints[1].wrapping_add(ints[1].wrapping_sub(ints[0]));
+        let y = extrapol.wrapping_add(diff);
+        out.push(y as f64 / fixed_point);
+        ints[2] = y;
+    }
+    Ok(out)
+}
+
+fn decode_numpress_pic(data: &[u8]) -> Result<Vec<f64>, String> {
+    let mut hb = NumpressHalfBytes::new(data, 0);
+    let mut out = Vec::new();
+    while hb.di < data.len() {
+        if hb.di == data.len() - 1 && hb.half == 1 && (data[hb.di] & 0xf) == 0 {
+            break;
+        }
+        out.push(hb.next()? as f64);
+    }
+    Ok(out)
+}
+
+fn decode_numpress_slof(data: &[u8]) -> Result<Vec<f64>, String> {
+    if data.len() < 8 {
+        return Err("MS-Numpress: corrupt input data: not enough bytes to read fixed point".into());
+    }
+    let fixed_point = fixed_point_at(data, 0);
+    if fixed_point == 0.0 || !(data.len() - 8).is_multiple_of(2) {
+        return Err("MS-Numpress: corrupt Slof input data".into());
+    }
+    let mut out = Vec::with_capacity((data.len() - 8) / 2);
+    let mut at = 8;
+    while at + 2 <= data.len() {
+        let x = u16_from_le_at(data, at);
+        out.push((x as f64 / fixed_point).exp() - 1.0);
+        at += 2;
+    }
+    Ok(out)
+}
+
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Result<Option<String>, MzmlError> {
     let found = e.try_get_attribute(key).map_err(|e| MzmlError::Xml {
         message: e.to_string(),
@@ -813,11 +1030,6 @@ fn finish_array(cur: &mut SpectrumState, arr: ArrayState) -> Result<(), MzmlErro
     }
     if arr.kind == ArrayKind::Other {
         return Ok(());
-    }
-    if arr.numpress {
-        return Err(MzmlError::Numpress {
-            spectrum_index: cur.index,
-        });
     }
     let already = match arr.kind {
         ArrayKind::Mz => cur.mz.is_some(),
@@ -839,7 +1051,7 @@ fn finish_array(cur: &mut SpectrumState, arr: ArrayState) -> Result<(), MzmlErro
             message: e.to_string(),
         })?;
     // Defaults when the params are absent follow the C++ (MzmlLoader.h:31-34).
-    let bytes = if arr.compressed == Some(true) {
+    let bytes = if arr.compressed == Some(true) || arr.numpress_zlib {
         let mut out = Vec::new();
         let mut dec = ZlibDecoder::new(&raw[..]);
         dec.read_to_end(&mut out).map_err(|e| MzmlError::Inflate {
@@ -850,6 +1062,20 @@ fn finish_array(cur: &mut SpectrumState, arr: ArrayState) -> Result<(), MzmlErro
     } else {
         raw
     };
+    if let Some(kind) = arr.numpress {
+        let vals = decode_numpress(kind, &bytes).map_err(|message| MzmlError::Numpress {
+            spectrum_index: cur.index,
+            message,
+        })?;
+        match arr.kind {
+            ArrayKind::Mz => cur.mz = Some(vals),
+            ArrayKind::Intensity => {
+                cur.intensity = Some(vals.into_iter().map(|x| x as f32).collect())
+            }
+            ArrayKind::Other => {}
+        }
+        return Ok(());
+    }
     if arr.bit64 == Some(true) {
         let (chunks, rest) = bytes.as_chunks::<8>();
         if !rest.is_empty() {
@@ -1139,22 +1365,364 @@ mod tests {
         assert_eq!(scan.intensity, [1.0, 2.0]);
     }
 
+    const NUM_LINEAR: &str = "MS:1002312";
+    const NUM_PIC: &str = "MS:1002313";
+    const NUM_SLOF: &str = "MS:1002314";
+
+    fn numpress_array(kind: &str, numpress: &str, comp: &str, data: &[u8]) -> String {
+        format!(
+            "<binaryDataArray><cvParam accession=\"{kind}\"/>\
+             <cvParam accession=\"{numpress}\"/><cvParam accession=\"{comp}\"/>\
+             <binary>{}</binary></binaryDataArray>",
+            b64(data)
+        )
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-6 * b.abs().max(1.0)
+    }
+
+    fn encode_int_half_bytes(x: u32, out: &mut [u8], len: &mut usize) {
+        let mask = 0xf000_0000u32;
+        let init = x & mask;
+        let start = *len;
+        if init == 0 {
+            let mut l = 8usize;
+            for i in 0..8 {
+                if x & (mask >> (4 * i)) != 0 {
+                    l = i;
+                    break;
+                }
+            }
+            out[start] = l as u8;
+            for i in l..8 {
+                out[start + 1 + i - l] = (x >> (4 * (i - l))) as u8;
+            }
+            *len += 1 + 8 - l;
+        } else if init == mask {
+            let mut l = 7usize;
+            for i in 0..8 {
+                if x & (mask >> (4 * i)) != (mask >> (4 * i)) {
+                    l = i;
+                    break;
+                }
+            }
+            out[start] = (l + 8) as u8;
+            for i in l..8 {
+                out[start + 1 + i - l] = (x >> (4 * (i - l))) as u8;
+            }
+            *len += 1 + 8 - l;
+        } else {
+            out[start] = 0;
+            for i in 0..8 {
+                out[start + 1 + i] = (x >> (4 * i)) as u8;
+            }
+            *len += 9;
+        }
+    }
+
+    fn flush_pic_half_bytes(half: &mut [u8; 10], len: &mut usize, out: &mut Vec<u8>) {
+        let mut hbi = 1;
+        while hbi < *len {
+            out.push((half[hbi - 1] << 4) | (half[hbi] & 0xf));
+            hbi += 2;
+        }
+        if !(*len).is_multiple_of(2) {
+            half[0] = half[*len - 1];
+            *len = 1;
+        } else {
+            *len = 0;
+        }
+    }
+
+    fn encode_numpress_pic_test(data: &[f64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut half = [0u8; 10];
+        let mut len = 0usize;
+        for &x in data {
+            encode_int_half_bytes(x.round() as u32, &mut half, &mut len);
+            flush_pic_half_bytes(&mut half, &mut len, &mut out);
+        }
+        if len == 1 {
+            out.push(half[0] << 4);
+        }
+        out
+    }
+
+    fn encode_numpress_linear_test(data: &[f64], fixed_point: f64) -> Vec<u8> {
+        let mut out = fixed_point.to_be_bytes().to_vec();
+        if data.is_empty() {
+            return out;
+        }
+        let mut ints = [0i64, (data[0] * fixed_point + 0.5) as i64, 0i64];
+        out.extend_from_slice(&(ints[1] as u32).to_le_bytes());
+        if data.len() == 1 {
+            return out;
+        }
+        ints[2] = (data[1] * fixed_point + 0.5) as i64;
+        out.extend_from_slice(&(ints[2] as u32).to_le_bytes());
+        let mut half = [0u8; 10];
+        let mut len = 0usize;
+        for &x in &data[2..] {
+            ints[0] = ints[1];
+            ints[1] = ints[2];
+            ints[2] = (x * fixed_point + 0.5) as i64;
+            let extrapol = ints[1] + (ints[1] - ints[0]);
+            let diff = ints[2] - extrapol;
+            encode_int_half_bytes(diff as u32, &mut half, &mut len);
+            flush_pic_half_bytes(&mut half, &mut len, &mut out);
+        }
+        if len == 1 {
+            out.push(half[0] << 4);
+        }
+        out
+    }
+
+    fn encode_numpress_slof_test(data: &[f64], fixed_point: f64) -> Vec<u8> {
+        let mut out = fixed_point.to_be_bytes().to_vec();
+        for &x in data {
+            let y = ((x + 1.0).ln() * fixed_point + 0.5) as u16;
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        out
+    }
+
     #[test]
-    fn numpress_is_an_error() {
+    fn numpress_linear_zlib_roundtrips() {
+        let mz = [100.25, 200.5, 1000.75];
+        let int = [1.5f32, 2.25, 3.0];
+        let int64 = int.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+        let sp = spectrum(
+            "1",
+            "MS:1000127",
+            "1",
+            Some("UO:0000031"),
+            &(numpress_array(
+                MZ,
+                NUM_LINEAR,
+                ZLIB,
+                &zlib_bytes(&encode_numpress_linear_test(&mz, 1000.0)),
+            ) + &numpress_array(
+                INT,
+                NUM_LINEAR,
+                ZLIB,
+                &zlib_bytes(&encode_numpress_linear_test(&int64, 1000.0)),
+            )),
+        );
+        let xml = doc(&sp, "");
+        let mut r = reader_of(&xml);
+        let scan = r.next_scan().unwrap().unwrap();
+        assert!(mz.iter().zip(scan.mz.iter()).all(|(a, b)| close(*a, *b)));
+        assert!(int
+            .iter()
+            .zip(scan.intensity.iter())
+            .all(|(a, b)| close(*a as f64, *b as f64)));
+    }
+
+    #[test]
+    fn numpress_pic_roundtrips() {
+        let mz = [100.0, 200.0, 300.0];
+        let int = [1.0f32, 2.0, 3.0];
+        let sp = spectrum(
+            "1",
+            "MS:1000127",
+            "1",
+            Some("UO:0000031"),
+            &(numpress_array(MZ, NUM_PIC, NONE, &encode_numpress_pic_test(&mz))
+                + &numpress_array(
+                    INT,
+                    NUM_PIC,
+                    NONE,
+                    &encode_numpress_pic_test(&int.iter().map(|&x| x as f64).collect::<Vec<f64>>()),
+                )),
+        );
+        let xml = doc(&sp, "");
+        let mut r = reader_of(&xml);
+        let scan = r.next_scan().unwrap().unwrap();
+        assert_eq!(scan.mz, mz);
+        assert_eq!(scan.intensity, int);
+    }
+
+    #[test]
+    fn numpress_slof_roundtrips() {
+        let int = [0.0f32, 1.0, 123.5];
+        let int64 = int.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+        let sp = spectrum(
+            "1",
+            "MS:1000127",
+            "1",
+            Some("UO:0000031"),
+            &(numpress_array(
+                MZ,
+                NUM_PIC,
+                NONE,
+                &encode_numpress_pic_test(&[1.0, 2.0, 3.0]),
+            ) + &numpress_array(
+                INT,
+                NUM_SLOF,
+                NONE,
+                &encode_numpress_slof_test(&int64, 10000.0),
+            )),
+        );
+        let xml = doc(&sp, "");
+        let mut r = reader_of(&xml);
+        let scan = r.next_scan().unwrap().unwrap();
+        assert!(int
+            .iter()
+            .zip(scan.intensity.iter())
+            .all(|(a, b)| (*a as f64 - *b as f64).abs() <= 0.01));
+    }
+
+    // Bytes and decoded values from the compiled reference
+    // (lcmsWorld/src/mzParser/MSNumpress.cpp, x86-64, optimal fixed points).
+    const REF_LINEAR: &str =
+        "4138412f00000000f6d7e825b200e9255ac22973e02ae481fd01d7019710c6a9d68e0bcdc3ef70";
+    #[allow(clippy::excessive_precision)] // verbatim %.17g output of the reference
+    const REF_LINEAR_VALUES: [f64; 8] = [
+        400.12344995536478,
+        400.13001029850568,
+        400.13701982509525,
+        401.50000031455426,
+        401.50632977488613,
+        650.2500001572771,
+        650.19999987417827,
+        1999.9876499715958,
+    ];
+    const REF_PIC: &str = "8716116ff400013042e1187a03e573";
+    const REF_PIC_VALUES: [f64; 8] = [0.0, 1.0, 17.0, 255.0, 4096.0, 123456.0, 98765432.0, 3.0];
+    const REF_SLOF: &str = "40ad92000000000000008c0d4c47fe8744ccf6ff9c372600";
+    #[allow(clippy::excessive_precision)] // verbatim %.17g output of the reference
+    const REF_SLOF_VALUES: [f64; 8] = [
+        0.0,
+        1.4998940444226081,
+        123.23722795551537,
+        9875.2325153220991,
+        1000076.2917861221,
+        33000098.5490277,
+        41.998381845584746,
+        0.010090196285550634,
+    ];
+
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn numpress_decoders_match_the_reference_bytes() {
+        assert_eq!(
+            decode_numpress_linear(&unhex(REF_LINEAR)).unwrap(),
+            REF_LINEAR_VALUES
+        );
+        assert_eq!(
+            decode_numpress_pic(&unhex(REF_PIC)).unwrap(),
+            REF_PIC_VALUES
+        );
+        let slof = decode_numpress_slof(&unhex(REF_SLOF)).unwrap();
+        assert_eq!(slof.len(), REF_SLOF_VALUES.len());
+        for (a, b) in slof.iter().zip(REF_SLOF_VALUES.iter()) {
+            // exp() may differ by an ulp between C and Rust/WASM maths libraries
+            assert!((a - b).abs() <= 1e-14 * b.abs().max(1.0), "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn numpress_test_encoders_match_the_reference_bytes() {
+        let fp_lin = fixed_point_at(&unhex(REF_LINEAR), 0);
+        let fp_slof = fixed_point_at(&unhex(REF_SLOF), 0);
+        assert!(fp_lin > 1e5 && fp_slof > 1e3, "{fp_lin} {fp_slof}");
+        let mz = [
+            400.12345, 400.13001, 400.13702, 401.5, 401.50633, 650.25, 650.2, 1999.98765,
+        ];
+        assert_eq!(encode_numpress_linear_test(&mz, fp_lin), unhex(REF_LINEAR));
+        assert_eq!(encode_numpress_pic_test(&REF_PIC_VALUES), unhex(REF_PIC));
+        let sl = [0.0, 1.5, 123.25, 9876.5, 1e6, 3.3e7, 42.0, 0.01];
+        assert_eq!(encode_numpress_slof_test(&sl, fp_slof), unhex(REF_SLOF));
+    }
+
+    #[test]
+    fn numpress_followed_by_zlib_terms_inflate_first() {
+        // MS:1002746 (linear + zlib) and MS:1002748 (slof + zlib), as msconvert
+        // writes them: no separate MS:1000574 term
+        let arr = |kind: &str, acc: &str, data: &[u8]| {
+            format!(
+                "<binaryDataArray><cvParam accession=\"{kind}\"/>\
+                 <cvParam accession=\"{acc}\"/><binary>{}</binary></binaryDataArray>",
+                b64(&zlib_bytes(data))
+            )
+        };
+        let sp = spectrum(
+            "1",
+            "MS:1000127",
+            "1",
+            Some("UO:0000031"),
+            &(arr(MZ, "MS:1002746", &unhex(REF_LINEAR))
+                + &arr(INT, "MS:1002748", &unhex(REF_SLOF))),
+        );
+        let xml = doc(&sp, "");
+        let mut r = reader_of(&xml);
+        let scan = r.next_scan().unwrap().unwrap();
+        // the reader sorts points by m/z (650.25 comes before 650.2 in the input)
+        let mut want: Vec<(f64, f32)> = REF_LINEAR_VALUES
+            .iter()
+            .zip(REF_SLOF_VALUES.iter())
+            .map(|(m, i)| (*m, *i as f32))
+            .collect();
+        want.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let got: Vec<(f64, f32)> = scan
+            .mz
+            .iter()
+            .copied()
+            .zip(scan.intensity.iter().copied())
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn numpress_zlib_by_name_when_the_accession_is_unknown() {
         let sp = spectrum(
             "1",
             "MS:1000127",
             "1",
             Some("UO:0000031"),
             &(format!(
-                "<binaryDataArray><cvParam accession=\"{MZ}\"/><cvParam accession=\"MS:1002313\"/><binary>{}</binary></binaryDataArray>",
+                "<binaryDataArray><cvParam accession=\"{MZ}\"/><cvParam accession=\"MS:1009998\" \
+                 name=\"MS-Numpress linear prediction compression followed by zlib compression\"/>\
+                 <binary>{}</binary></binaryDataArray>",
+                b64(&zlib_bytes(&unhex(REF_LINEAR)))
+            ) + &array(INT, F64, NONE, &i64_bytes(&[1.0; 8]))),
+        );
+        let xml = doc(&sp, "");
+        let mut r = reader_of(&xml);
+        let mut want = REF_LINEAR_VALUES.to_vec();
+        want.sort_by(f64::total_cmp);
+        assert_eq!(r.next_scan().unwrap().unwrap().mz, want);
+    }
+
+    #[test]
+    fn unsupported_numpress_variant_is_an_error() {
+        let sp = spectrum(
+            "1",
+            "MS:1000127",
+            "1",
+            Some("UO:0000031"),
+            &(format!(
+                "<binaryDataArray><cvParam accession=\"{MZ}\"/><cvParam accession=\"MS:1009999\" name=\"MS-Numpress future compression\"/><binary>{}</binary></binaryDataArray>",
                 b64(&[1u8, 2, 3, 4])
             ) + &array(INT, F64, NONE, &i64_bytes(&[1.0]))),
         );
         let xml = doc(&sp, "");
         let mut r = reader_of(&xml);
         let err = r.next_scan().unwrap_err();
-        assert!(matches!(err, MzmlError::Numpress { spectrum_index: 0 }));
+        assert!(matches!(
+            err,
+            MzmlError::Numpress {
+                spectrum_index: 0,
+                ..
+            }
+        ));
         assert!(err.to_string().contains("MS-Numpress"));
     }
 

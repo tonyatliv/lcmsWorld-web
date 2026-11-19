@@ -13,6 +13,8 @@ interface StartMsg {
   // F12 e2e/debug hooks: builder options override (strip_max_scans, ...) and
   // the per-step millisecond budget
   options?: Record<string, unknown>;
+  /** PLAN_COMPRESS P5: build with exact (lossless) intensities. */
+  lossless?: boolean;
   stepMs?: number;
   /** e2e hook: sleep after every time slice so checkpoints spread out */
   delayMs?: number;
@@ -170,7 +172,11 @@ async function run(msg: StartMsg): Promise<void> {
       }
     };
 
-    const options: Record<string, unknown> = { source_name: msg.name, ...(msg.options ?? {}) };
+    const options: Record<string, unknown> = {
+      source_name: msg.name,
+      ...(msg.lossless ? { lossless: true } : {}),
+      ...(msg.options ?? {}),
+    };
     const b = new WasmBuild(read, msg.file.size, write, truncate, JSON.stringify(options));
 
     const stepMs = msg.stepMs ?? 40;

@@ -42,6 +42,23 @@ export function easeFraction(dtMs: number, tauMs: number): number {
 }
 
 /**
+ * PLAN_CAMERA 1.6: pointer lock belongs to the rotate/pan drag path only. Taking it
+ * before the Shift+left-drag box branch made the cursor disappear and clientX/Y freeze
+ * in real browsers, so the MS2 selection box never grew and the release counted as a
+ * click (e2e missed it: lock is skipped under navigator.webdriver).
+ */
+export function wantsPointerLock(
+  button: number,
+  shiftKey: boolean,
+  hasBoxSelect: boolean,
+  webdriver: boolean,
+): boolean {
+  if (webdriver) return false;
+  if (button === 0 && shiftKey && hasBoxSelect) return false;
+  return button === 0 || button === 2;
+}
+
+/**
  * Wire mouse/keyboard camera input to a canvas (S7 step 3, C++ Camera.cpp semantics).
  * Returns the smoothing step: call it once per rendered frame with performance.now();
  * it applies the next part of any pending movement and returns true while more remains.
@@ -164,18 +181,21 @@ export function attachCameraInput(
     }
     const rect = canvas.getBoundingClientRect();
     grabBelow = e.clientY - rect.top > canvas.clientHeight / 2;
+    const boxPath = e.button === 0 && e.shiftKey && (h.onBoxSelect || h.onClick);
     // Pointer lock keeps the cursor inside the window while dragging (the C++
     // app could confine it too). Headless browsers (the e2e run) crash or
     // misreport under pointer lock, so only take it outside automation;
     // setPointerCapture above already keeps the drag itself alive.
-    if (!navigator.webdriver) {
+    // PLAN_CAMERA 1.6: the Shift+drag box path must not take the lock (the
+    // cursor disappears and clientX/Y freeze, so the box never grows).
+    if (wantsPointerLock(e.button, e.shiftKey, h.onBoxSelect !== undefined || h.onClick !== undefined, navigator.webdriver)) {
       try {
         void canvas.requestPointerLock();
       } catch {
         /* refused; capture alone still works */
       }
     }
-    if (e.button === 0 && e.shiftKey && (h.onBoxSelect || h.onClick)) {
+    if (boxPath) {
       // Shift+left-drag: box selection instead of rotating. A press-release
       // under 4 px is a Shift+click (toggle add), not a box.
       boxMode = true;

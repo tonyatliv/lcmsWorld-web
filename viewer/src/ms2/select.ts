@@ -127,3 +127,52 @@ export function reachFor(
     mzReach: acquisition === "dia" ? 0 : Math.max(0.02, 0.03 * mzSpan),
   };
 }
+
+/** Merge neighbours (user, 2026-11-18): DDA repeats of one precursor are matched
+ * within this many ppm ... */
+export const MERGE_PPM = 10;
+/** ... and within this many seconds of the selected spectrum. */
+export const MERGE_RT_S = 60;
+/** At most this many spectra in one merge (the selected one included). */
+export const MERGE_MAX = 50;
+
+/**
+ * Spectra that can be merged with `anchor`, nearest first on each side.
+ * DIA: the same isolation window in the cycles before and after (all of them;
+ * the caller limits the count). DDA / unknown: other spectra of the same
+ * precursor - within MERGE_PPM, the same charge when both are known, and within
+ * MERGE_RT_S; a spectrum without a precursor m/z matches by identical isolation
+ * window instead.
+ */
+export function mergeNeighbours(
+  ix: Ms2Index,
+  anchor: number,
+  acquisition: "dda" | "dia" | "unknown",
+): { before: number[]; after: number[] } {
+  const before: number[] = [];
+  const after: number[] = [];
+  if (anchor < 0 || anchor >= ix.count) return { before, after };
+  const lo = ix.isoLo[anchor];
+  const hi = ix.isoHi[anchor];
+  const sameWindow = (i: number): boolean => {
+    if (acquisition === "dia" && ix.window[anchor] !== 0xffff) return ix.window[i] === ix.window[anchor];
+    return Math.abs(ix.isoLo[i] - lo) < 1e-3 && Math.abs(ix.isoHi[i] - hi) < 1e-3;
+  };
+  if (acquisition === "dia") {
+    for (let i = anchor - 1; i >= 0 && before.length < MERGE_MAX; i--) if (sameWindow(i)) before.push(i);
+    for (let i = anchor + 1; i < ix.count && after.length < MERGE_MAX; i++) if (sameWindow(i)) after.push(i);
+    return { before, after };
+  }
+  const pm = ix.precursorMz[anchor];
+  const z = ix.charge[anchor];
+  const rt = ix.rt[anchor];
+  const match = (i: number): boolean => {
+    if (Number.isNaN(pm)) return !Number.isNaN(lo) && sameWindow(i);
+    const q = ix.precursorMz[i];
+    if (Number.isNaN(q) || (Math.abs(q - pm) / pm) * 1e6 > MERGE_PPM) return false;
+    return !(z > 0 && ix.charge[i] > 0 && ix.charge[i] !== z);
+  };
+  for (let i = anchor - 1; i >= 0 && rt - ix.rt[i] <= MERGE_RT_S; i--) if (match(i)) before.push(i);
+  for (let i = anchor + 1; i < ix.count && ix.rt[i] - rt <= MERGE_RT_S; i++) if (match(i)) after.push(i);
+  return { before, after };
+}

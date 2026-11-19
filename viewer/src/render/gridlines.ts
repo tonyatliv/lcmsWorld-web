@@ -93,7 +93,7 @@ void main() { outColor = uColor; }`;
    * Draw with blending (30 % text colour over the ground). Depth test is on:
    * tiles drawn afterwards are nearer, so peaks hide the lines.
    */
-  draw(vp: Float32Array, vertices: Float32Array, rgb: [number, number, number], alpha = 0.3): void {
+  draw(vp: Float32Array, vertices: Float32Array, rgb: [number, number, number], alpha = 0.3, depth = true): void {
     const gl = this.gl;
     if (vertices.length === 0) return;
     if (vertices.length / 3 > this.capacity) {
@@ -102,11 +102,13 @@ void main() { outColor = uColor; }`;
       gl.bufferData(gl.ARRAY_BUFFER, this.capacity * 3 * 4, gl.DYNAMIC_DRAW);
     }
     gl.useProgram(this.program);
-    gl.enable(gl.DEPTH_TEST);
+    if (depth) gl.enable(gl.DEPTH_TEST);
+    else gl.disable(gl.DEPTH_TEST); // overlays (MS2 markers) drawn on top of the surface
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.uniformMatrix4fv(this.uVP, false, vp);
-    gl.uniform4f(this.uColor, rgb[0], rgb[1], rgb[2], alpha);
+    // rgb is 0..255 (parseHex); the shader wants 0..1 (every line drew white before)
+    gl.uniform4f(this.uColor, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, alpha);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);

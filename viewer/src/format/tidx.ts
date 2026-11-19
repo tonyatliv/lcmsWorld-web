@@ -1,4 +1,5 @@
 import {
+  ENCODING_PACK,
   ENCODING_RAW,
   ENCODING_ZLIB,
   FormatError,
@@ -98,6 +99,7 @@ export function decodeTidx(buf: ArrayBuffer): TileIndex {
 export function tileUnknown(t: TileIndex, i: number): boolean {
   return (
     (t.kind[i] !== TILE_KIND_GRID && t.kind[i] !== TILE_KIND_EXACT) ||
-    (t.encoding[i] !== ENCODING_RAW && t.encoding[i] !== ENCODING_ZLIB)
+    (t.encoding[i] !== ENCODING_RAW && t.encoding[i] !== ENCODING_ZLIB &&
+      t.encoding[i] !== ENCODING_PACK)
   );
 }

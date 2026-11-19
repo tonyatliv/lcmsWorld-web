@@ -26,6 +26,13 @@ export interface Ms2Meta {
   peaks_stored: number;
 }
 
+export interface StorageMeta {
+  losstype: string;
+  intensity_rel_error?: number;
+  mz: string;
+  grid: string;
+}
+
 export interface Meta {
   format_version: number;
   builder: string;
@@ -49,6 +56,7 @@ export interface Meta {
   acquisition?: AcquisitionMeta;
   ms1_selection?: Ms1SelectionMeta;
   ms2?: Ms2Meta;
+  storage?: StorageMeta;
 }
 
 export function decodeMeta(buf: ArrayBuffer): Meta {
@@ -83,6 +91,21 @@ export function decodeMeta(buf: ArrayBuffer): Meta {
   return m;
 }
 
+function storagePct(rel: number): string {
+  return String(Math.round(rel * 10000) / 100);
+}
+
+export function intensityStorageText(storage?: StorageMeta): string {
+  if (!storage || storage.losstype === "none") return "exact";
+  return `±${storagePct(storage.intensity_rel_error ?? 0.001)} % (${storage.losstype})`;
+}
+
+export function storageLine(storage?: StorageMeta): string {
+  if (!storage) return "exact (no storage key: pre-v0.3 file)";
+  if (storage.losstype === "none") return "intensities exact (none); m/z lossless; grids log16";
+  return `intensities ±${storagePct(storage.intensity_rel_error ?? 0.001)} % (${storage.losstype}); m/z lossless; grids log16`;
+}
+
 export function metaText(m: Meta): string {
   const lines = [
     `source:   ${m.source.name} (${m.source.size_bytes} bytes)`,
@@ -95,6 +118,7 @@ export function metaText(m: Meta): string {
     `points:   ${m.point_count}`,
       `grid ${m.grid_w}x${m.grid_h}  leaf_max ${m.leaf_max_points}  gap_mz ${m.gap_mz}  ` +
       `min_intensity ${m.options.min_intensity}`,
+    `storage:  ${storageLine(m.storage)}`,
   ];
   if (m.ms1_selection) {
     const s = m.ms1_selection;

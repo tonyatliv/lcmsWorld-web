@@ -7,7 +7,25 @@ export default defineConfig({
   // GPU process on this VM and starve each other when run in parallel
   workers: 1,
   fullyParallel: false,
-  projects: [{ name: "chromium", use: { browserName: "chromium", baseURL: "http://localhost:5173" } }],
+  projects: [
+    {
+      name: "chromium",
+      use: {
+        browserName: "chromium",
+        baseURL: "http://localhost:5173",
+        // l4.spec drives two live pages in one browser: without these, the
+        // background tab's RAF and message delivery are throttled to ~1 Hz
+        // and camera-link messages arrive as stale echoes seconds late.
+        launchOptions: {
+          args: [
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+          ],
+        },
+      },
+    },
+  ],
   webServer: {
     command: "npm run dev",
     url: "http://localhost:5173",

@@ -8,6 +8,18 @@ export interface PaneSpectrum {
   intensity: Float32Array;
   centroid: boolean;
   color?: string;
+  /** 0..1 per peak: share of merged spectra with the peak (drawn fainter when low) */
+  fraction?: Float32Array;
+}
+
+/** The merge bar under the title (user, 2026-11-18). */
+export interface MergeInfo {
+  before: number;
+  after: number;
+  /** how many more could be added on each side */
+  moreBefore: number;
+  moreAfter: number;
+  label: string;
 }
 
 export interface PaneInfo {
@@ -21,6 +33,7 @@ export interface PaneHandle {
   show(spectra: PaneSpectrum[], info: PaneInfo): void;
   clear(): void;
   resize(): void;
+  setMerge(info: MergeInfo | null): void;
 }
 
 const SERIES_COLORS = [
@@ -42,6 +55,32 @@ function toMzCss(cssX: number, cssWidth: number, x0: number, x1: number): number
   return x0 + ((cssX - ML_CSS) / (cssWidth - ML_CSS - MR_CSS)) * (x1 - x0);
 }
 
+function enableDragScroll(el: HTMLElement): void {
+  let dragging = false;
+  let startX = 0;
+  let startScroll = 0;
+  el.addEventListener("pointerdown", (ev: PointerEvent) => {
+    if (ev.button !== 0 || el.scrollWidth <= el.clientWidth) return;
+    dragging = true;
+    startX = ev.clientX;
+    startScroll = el.scrollLeft;
+    el.setPointerCapture(ev.pointerId);
+    el.classList.add("drag-scrolling");
+  });
+  el.addEventListener("pointermove", (ev: PointerEvent) => {
+    if (!dragging) return;
+    el.scrollLeft = startScroll - (ev.clientX - startX);
+  });
+  const end = (ev: PointerEvent): void => {
+    if (!dragging) return;
+    dragging = false;
+    el.releasePointerCapture(ev.pointerId);
+    el.classList.remove("drag-scrolling");
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+}
+
 function cssVar(name: string, fallback: string): string {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   return v === "" ? fallback : v;
@@ -59,7 +98,14 @@ export function axisStep(span: number, minLabels = 5): number {
 
 export function attachSpectrumPane(
   root: HTMLElement,
-  ctx: { mode: PaneMode; onMode: (m: PaneMode) => void },
+  ctx: {
+    mode: PaneMode;
+    onMode: (m: PaneMode) => void;
+    /** add (+n) or remove (-n) spectra on one side of the merge */
+    onMerge?: (side: "before" | "after", delta: number) => void;
+    onMergeReset?: () => void;
+    onClose?: () => void;
+  },
 ): PaneHandle {
   const titleEl = document.createElement("div");
   titleEl.className = "ms2-title";
@@ -73,7 +119,33 @@ export function attachSpectrumPane(
   const tip = document.createElement("div");
   tip.className = "ms2-tip";
   tip.hidden = true;
-  root.append(titleEl, subEl, modeBtn, canvas, tip);
+  const mergeEl = document.createElement("div");
+  mergeEl.className = "ms2-merge";
+  mergeEl.hidden = true;
+  const mkBtn = (text: string, title: string, on: (shift: boolean) => void): HTMLButtonElement => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    b.title = title;
+    b.addEventListener("click", (ev) => on(ev.shiftKey));
+    return b;
+  };
+  const addBefore = mkBtn("\u25c0 earlier", "Merge one more earlier spectrum (Shift+click: 5; key Shift+[)", (s) =>
+    ctx.onMerge?.("before", s ? 5 : 1),
+  );
+  const subBefore = mkBtn("\u2212", "Remove the earliest merged spectrum", () => ctx.onMerge?.("before", -1));
+  const mergeLabel = document.createElement("span");
+  mergeLabel.className = "ms2-merge-label";
+  const subAfter = mkBtn("\u2212", "Remove the latest merged spectrum", () => ctx.onMerge?.("after", -1));
+  const addAfter = mkBtn("later \u25b6", "Merge one more later spectrum (Shift+click: 5; key Shift+])", (s) =>
+    ctx.onMerge?.("after", s ? 5 : 1),
+  );
+  const resetBtn = mkBtn("reset", "Back to the selected spectrum only", () => ctx.onMergeReset?.());
+  const closeBtn = mkBtn("\u00d7", "Close the spectrum pane", () => ctx.onClose?.());
+  mergeEl.append(addBefore, subBefore, mergeLabel, subAfter, addAfter, resetBtn, closeBtn);
+  root.append(titleEl, subEl, mergeEl, modeBtn, canvas, tip);
+  enableDragScroll(titleEl);
+  enableDragScroll(subEl);
 
   let spectra: PaneSpectrum[] = [];
   let domain: [number, number] | null = null; // m/z view; null = auto
@@ -129,7 +201,7 @@ export function attachSpectrumPane(
     const dpr = window.devicePixelRatio || 1;
     const mL = ML_CSS * dpr;
     const mR = MR_CSS * dpr;
-    const mT = 6 * dpr;
+    const mT = 20 * dpr; // room for an m/z label above a 100 % peak
     const mB = 22 * dpr;
     const pw = w - mL - mR;
     const ph = h - mT - mB;
@@ -171,7 +243,21 @@ export function attachSpectrumPane(
       g.strokeStyle = sp.color ?? SERIES_COLORS[s % SERIES_COLORS.length];
       g.lineWidth = 1.4 * dpr;
       g.beginPath();
-      if (sp.centroid) {
+      if (sp.centroid && sp.fraction) {
+        // merged: peaks present in few of the spectra are drawn fainter
+        g.stroke();
+        for (let i = 0; i < sp.mz.length; i++) {
+          const px = X(sp.mz[i]);
+          if (px < mL - 1 || px > mL + pw + 1) continue;
+          g.globalAlpha = 0.2 + 0.8 * sp.fraction[i];
+          g.beginPath();
+          g.moveTo(px, Y(0));
+          g.lineTo(px, Y(sp.intensity[i] / yMax));
+          g.stroke();
+        }
+        g.globalAlpha = 1;
+        g.beginPath();
+      } else if (sp.centroid) {
         for (let i = 0; i < sp.mz.length; i++) {
           const px = X(sp.mz[i]);
           if (px < mL - 1 || px > mL + pw + 1) continue;
@@ -292,8 +378,9 @@ export function attachSpectrumPane(
 
   modeBtn.addEventListener("click", () => {
     const next: PaneMode = ctx.mode === "overlay" ? "average" : "overlay";
+    ctx.mode = next;
     ctx.onMode(next);
-    modeBtn.textContent = next === "overlay" ? "Overlay" : "Average";
+    modeBtn.textContent = next === "overlay" ? "Overlay" : "Merged";
   });
 
   return {
@@ -303,7 +390,7 @@ export function attachSpectrumPane(
       titleEl.textContent = info.title;
       subEl.textContent = info.subtitle ?? "";
       modeBtn.hidden = sp.length <= 1;
-      modeBtn.textContent = ctx.mode === "overlay" ? "Overlay" : "Average";
+      modeBtn.textContent = ctx.mode === "overlay" ? "Overlay" : "Merged";
       resize();
     },
     clear() {
@@ -313,8 +400,24 @@ export function attachSpectrumPane(
       subEl.textContent = "";
       modeBtn.hidden = true;
       tip.hidden = true;
+      mergeEl.hidden = true;
       draw();
     },
     resize,
+    setMerge(info) {
+      const was = mergeEl.hidden;
+      mergeEl.hidden = info === null;
+      const showMerge = info !== null && info.label !== "";
+      for (const b of [addBefore, subBefore, mergeLabel, subAfter, addAfter, resetBtn]) b.hidden = !showMerge;
+      if (info) {
+        mergeLabel.textContent = info.label;
+        addBefore.disabled = info.moreBefore <= 0;
+        addAfter.disabled = info.moreAfter <= 0;
+        subBefore.disabled = info.before <= 0;
+        subAfter.disabled = info.after <= 0;
+        resetBtn.disabled = info.before + info.after === 0;
+      }
+      if (was !== mergeEl.hidden) resize();
+    },
   };
 }

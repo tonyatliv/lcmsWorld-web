@@ -1,5 +1,13 @@
-import { OrbitCamera } from "./camera/OrbitCamera.ts";
+import { MAX_DISTANCE, MIN_DISTANCE, OrbitCamera } from "./camera/OrbitCamera.ts";
 import { attachCameraInput } from "./camera/input.ts";
+import {
+  CAMERA_CHANNEL_NAME,
+  CameraLink,
+  offsetIsZero,
+  wireCameraLinkInput,
+  type Offset,
+  type Pose,
+} from "./camera/link.ts";
 import { layoutAxes, renderAxesDom, type AxesLayout } from "./ui/axes.ts";
 import { loadView, saveView } from "./ui/store.ts";
 import { attachBuildUi } from "./ui/build.ts";
@@ -14,17 +22,18 @@ import {
 } from "./annotations/companion.ts";
 import { loadSettings, saveSettings, settings, subscribe, type AppSettings } from "./ui/settings.ts";
 import { buildMenuBar, type MenuItem } from "./ui/menu.ts";
-import { attachSpectrumPane, type PaneHandle, type PaneMode } from "./ui/spectrumPane.ts";
+import { attachSpectrumPane, type PaneHandle, type PaneMode, type MergeInfo } from "./ui/spectrumPane.ts";
 import { MS2_FLAG_PEAKS, type Ms2Index } from "./format/ms2.ts";
 import { placeBySpectrum } from "./annotations/place.ts";
-import { boxSelect, nearestSpectrum, reachFor, stepSpectrum } from "./ms2/select.ts";
-import { averageSpectra } from "./ms2/average.ts";
+import { boxSelect, MERGE_MAX, mergeNeighbours, nearestSpectrum, reachFor, stepSpectrum } from "./ms2/select.ts";
+import { mergeSpectra } from "./ms2/average.ts";
 import type { PaneSpectrum } from "./ui/spectrumPane.ts";
 import { HIGHLIGHT } from "./ui/theme.ts";
 import { visibleRegion } from "./ui/axes.ts";
-import { MS2_DOT_CAP, visibleMs2Count, visibleMs2Points } from "./ms2/dots.ts";
+import { visibleMs2Count, type GroundProjection, buildPrecursorTree, type PrecursorTree, thinToTarget } from "./ms2/dots.ts";
 import type { Ms2Data } from "./format/open.ts";
 import { showDialog, type DialogButton } from "./ui/dialog.ts";
+import { buildLabel } from "./buildInfo.ts";
 import {
   applyTheme,
   groundOutlineColor,
@@ -202,10 +211,62 @@ let infoRefresh: (() => void) | null = null;
 let orientMarker: ReturnType<typeof createOrientationMarker> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-/* F3: dismissible banner for errors and build messages (replaces #app text). */
+// PLAN_CAMERA: linked cameras across viewer windows; null when this browser has
+// no BroadcastChannel (the menu item is then disabled, 1.5).
+let camLink: CameraLink | null = null;
+const camLinkEl = document.querySelector<HTMLElement>("#cam-link");
+
+/** this window's camera pose in data units (1.2); null while no file is open */
+function camPose(): Pose | null {
+  if (!state.file) return null;
+  const t = makeTransform(viewMeta(), state.ui.sx, state.ui.sz);
+  return {
+    mz: state.target.mz,
+    rt: state.target.rt,
+    az: state.camera.azimuth,
+    el: state.camera.elevation,
+    dMz: state.camera.distance / (t.kx * t.sx),
+  };
+}
+
+/** apply a pose: instant (not the wheel animation), clamped like every move (1.2) */
+function applyCamPose(p: Pose): void {
+  const vm = viewMeta();
+  const t = makeTransform(vm, state.ui.sx, state.ui.sz);
+  const c = clampTarget(p.mz, p.rt, vm);
+  state.target = { mz: c.mz, rt: c.rt };
+  state.camera.setAzimuth(p.az);
+  state.camera.setElevation(p.el);
+  state.camera.setDistance(p.dMz * t.kx * t.sx); // setDistance clamps to [MIN, MAX]
+  requestRender();
+}
+
+function updateCamLinkLabel(): void {
+  if (!camLinkEl) return;
+  const linked = camLink !== null && camLink.locked;
+  camLinkEl.hidden = !linked;
+  if (linked && camLink) {
+    camLinkEl.textContent = offsetIsZero(camLink.offset) ? "linked" : "linked (offset)";
+    camLinkEl.title = "Cameras linked across windows. Alt+drag / Alt+wheel moves this window only.";
+  }
+}
+
+function initCamLink(): void {
+  if (typeof BroadcastChannel === "undefined") return;
+  camLink = new CameraLink(new BroadcastChannel(CAMERA_CHANNEL_NAME), {
+    currentPose: camPose,
+    applyPose: applyCamPose,
+    updateLabel: updateCamLinkLabel,
+  });
+  if (canvas) wireCameraLinkInput(canvas, camLink);
+  updateCamLinkLabel();
+}
+
+/** Menu-bar status notice for build/file messages. */
 function showBanner(message: string): void {
   if (!bannerEl || !bannerText) return;
   bannerText.textContent = message;
+  bannerEl.title = message;
   bannerEl.hidden = false;
 }
 
@@ -236,11 +297,16 @@ function diagnosticsLine(): string {
   if (!state.cache || !state.loader) return "";
   const c = state.cache;
   const l = state.loader;
+  const decode =
+    l.decodeSampleCount > 0
+      ? ` | tile decode median ${l.medianDecodeMs.toFixed(1)} ms (${l.decodeSampleCount})`
+      : "";
   return (
     `${state.label} | ` +
     `tiles resident: ${c.gridResident} grid / ${c.exactResident} exact ` +
     `(${(c.exactBytes / 2 ** 20).toFixed(1)} MB exact, ${c.gridLayers} layers) | ` +
     `in flight: ${l.inFlight} queued: ${l.pending} | fetched: ${(l.bytesFetched / 2 ** 20).toFixed(1)} MB` +
+    decode +
     (state.pick ? ` | ${fmtMz(state.pick.mz)} m/z @ ${fmtRtMin(state.pick.rt)} min` : "")
   );
 }
@@ -415,6 +481,7 @@ function render(): void {
   state.needRender = false;
   if (state.camera.stepZoom()) requestRender(); // keep frames coming while wheel-zoom settles
   if (cameraStep?.(performance.now())) requestRender(); // ... and while a drag eases out
+  camLink?.frame(); // PLAN_CAMERA 1.3: linked-camera check (one boolean when unlinked)
   const renderT0 = performance.now();
   const gpu = state.gpu;
   if (!gpu || !canvas) return;
@@ -553,13 +620,16 @@ function render(): void {
   lastT = t;
   lastVp = vp;
 
-  // MS2 view 1.4: ground boxes + precursor markers for the selection,
-  // drawn with the ground line program after the grid, before the tiles.
+  // MS2 overlays (selection boxes, precursor crosses, DIA window lines) are
+  // collected here and drawn AFTER the tiles with the depth test off: on the
+  // ground they sat under the surface's own zero-intensity floor and were never
+  // visible (user check 2026-11-18), and a precursor is usually under a peak.
+  const ms2Overlay: { verts: Float32Array; rgb: [number, number, number]; alpha: number }[] = [];
+  // MS2 view 1.4: ground boxes + precursor markers for the selection.
   if (state.ms2Avail && ms2Data && state.ms2Sel.length) {
     const verts = ms2SelVertices(ms2Data.index, state.ms2Sel, vm, t, state.target, state.ui.sy);
     if (verts.length > 0) {
-      if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
-      state.gridLines.draw(vp, verts, parseHex(HIGHLIGHT), 0.85);
+      ms2Overlay.push({ verts, rgb: parseHex(HIGHLIGHT), alpha: 0.95 });
     }
   }
 
@@ -577,25 +647,111 @@ function render(): void {
     if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
     const acq = vm.ms2?.acquisition ?? "unknown";
     if (acq === "dda" || acq === "unknown") {
-      const n = visibleMs2Count(ms2Data.index, region);
-      lastMs2DotCount = n <= MS2_DOT_CAP ? n : 0;
-      if (lastMs2DotCount > 0) {
-        const pts = visibleMs2Points(ms2Data.index, region);
-        const hw = (region.mz1 - region.mz0) / 400;
-        const ht = (region.rt1 - region.rt0) / 400;
-        const verts = new Float32Array(pts.length * 12);
-        let o = 0;
-        for (const p of pts) {
-          const x = mzToWorld(p.mz, state.target.mz, t);
-          const z = rtToWorld(p.rt, state.target.rt, t);
-          const dx = mzToWorld(p.mz + hw, state.target.mz, t) - x;
-          const dz = rtToWorld(p.rt + ht, state.target.rt, t) - z;
-          verts[o++] = x - dx; verts[o++] = 0; verts[o++] = z;
-          verts[o++] = x + dx; verts[o++] = 0; verts[o++] = z;
-          verts[o++] = x; verts[o++] = 0; verts[o++] = z - dz;
-          verts[o++] = x; verts[o++] = 0; verts[o++] = z + dz;
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      const pr = groundProjection(vp, t, state.target, cw, ch);
+      // While the view moves the markers fade out and are not recomputed; once it
+      // has moved less than half a pixel per frame for MS2_DOT_SETTLE_MS they are
+      // recomputed and fade back in (user, 2026-11-18: thinning made them jump
+      // about during camera moves). Pixels, not "camera animating": wheel-zoom
+      // easing has a long, invisible tail.
+      const now = performance.now();
+      const dtFade = Math.min(100, Math.max(0, now - ms2FadeT));
+      ms2FadeT = now;
+      const ix0 = ms2Data.index;
+      // reference points: the ground under four fixed screen positions around the
+      // centre in the previous frame (the centre itself does not move under
+      // rotation or zoom about it)
+      const refs: [number, number][] = [];
+      if (ms2PrevPr) {
+        for (const [fx, fy] of [[0.3, 0.5], [0.7, 0.5], [0.5, 0.35], [0.5, 0.65]]) {
+          const g = unprojectGround(ms2PrevPr, fx * cw, fy * ch);
+          if (g) refs.push(g);
         }
-        state.gridLines.draw(vp, verts, parseHex(HIGHLIGHT), 0.5);
+      }
+      const shift = ms2PrevPr && ms2PrevW === cw && ms2PrevH === ch ? viewShiftPx(ms2PrevPr, pr, refs) : Infinity;
+      ms2PrevPr = pr;
+      ms2LastShift = shift;
+      ms2PrevW = cw;
+      ms2PrevH = ch;
+      if (ms2ThinIndex !== ix0) {
+        // new file: nothing drawn yet; show markers once the view is still
+        ms2ThinIndex = ix0;
+        ms2ThinRows = [];
+        ms2Moved = true;
+        ms2LastMoveAt = now;
+      } else if (shift > 0.5) {
+        ms2Moved = true;
+        ms2LastMoveAt = now;
+      }
+      if (ms2Moved && now - ms2LastMoveAt < MS2_DOT_SETTLE_MS) {
+        ms2DotAlpha = Math.max(0, ms2DotAlpha - dtFade / MS2_DOT_FADE_MS);
+        if (ms2SettleTimer === null) {
+          ms2SettleTimer = setTimeout(() => {
+            ms2SettleTimer = null;
+            requestRender();
+          }, MS2_DOT_SETTLE_MS + 10);
+        }
+        if (ms2DotAlpha > 0) requestRender();
+      } else if (ms2Moved) {
+        ms2Moved = false;
+        ms2DotAlpha = 0;
+        if (ms2TreeIndex !== ix0) {
+          const tTree = performance.now();
+          ms2Tree = buildPrecursorTree(ix0); // once per file
+          ms2TreeIndex = ix0;
+          lastMs2TreeMs = performance.now() - tTree;
+        }
+        const tThin = performance.now();
+        ms2ThinRows = thinToTarget(ix0, region, pr, cw, ch, ms2Tree!).rows;
+        lastMs2ThinMs = performance.now() - tThin;
+        ms2ThinIndex = ix0;
+        requestRender();
+      } else if (ms2DotAlpha < 1) {
+        ms2DotAlpha = Math.min(1, ms2DotAlpha + dtFade / MS2_DOT_FADE_MS);
+        requestRender();
+      }
+      const rows = ms2DotAlpha > 0 ? ms2ThinRows : [];
+      lastMs2DotCount = rows.length;
+      if (lastMs2DotCount > 0) {
+        const ix = ms2Data.index;
+        // a cross (+-6 px) and a diamond (4 px) per precursor, sized on screen:
+        // data units per pixel come from the ground projection at each point
+        const CROSS_PX = 6;
+        const DIAMOND_PX = 4;
+        const verts = new Float32Array(rows.length * 3 * 2 * 6);
+        let o = 0;
+        const put = (mz: number, rt: number): void => {
+          verts[o++] = mzToWorld(mz, state.target.mz, t);
+          verts[o++] = 0;
+          verts[o++] = rtToWorld(rt, state.target.rt, t);
+        };
+        const scr = (mz: number, rt: number): [number, number] => {
+          const w = pr.wm * mz + pr.wr * rt + pr.w0;
+          return [(pr.xm * mz + pr.xr * rt + pr.x0) / w, (pr.ym * mz + pr.yr * rt + pr.y0) / w];
+        };
+        const dm = Math.max((region.mz1 - region.mz0) / 1000, 1e-9);
+        const dr = Math.max((region.rt1 - region.rt0) / 1000, 1e-9);
+        for (const r of rows) {
+          const mz = ix.precursorMz[r];
+          const rt = ix.rt[r];
+          const p0 = scr(mz, rt);
+          const pm = scr(mz + dm, rt);
+          const pt = scr(mz, rt + dr);
+          const mzPerPx = dm / Math.max(Math.hypot(pm[0] - p0[0], pm[1] - p0[1]), 1e-9);
+          const rtPerPx = dr / Math.max(Math.hypot(pt[0] - p0[0], pt[1] - p0[1]), 1e-9);
+          const hw = CROSS_PX * mzPerPx;
+          const ht = CROSS_PX * rtPerPx;
+          const dw = DIAMOND_PX * mzPerPx;
+          const dt = DIAMOND_PX * rtPerPx;
+          put(mz - hw, rt); put(mz + hw, rt);
+          put(mz, rt - ht); put(mz, rt + ht);
+          put(mz - dw, rt); put(mz, rt - dt);
+          put(mz, rt - dt); put(mz + dw, rt);
+          put(mz + dw, rt); put(mz, rt + dt);
+          put(mz, rt + dt); put(mz - dw, rt);
+        }
+        ms2Overlay.push({ verts: verts.subarray(0, o), rgb: parseHex(HIGHLIGHT), alpha: 0.95 * ms2DotAlpha });
       }
     } else if (acq === "dia") {
       // The M2WN table is the window list; draw the edges of every window that
@@ -618,7 +774,7 @@ function render(): void {
           }
           lastMs2DotCount += 2;
         }
-        if (verts.length > 0) state.gridLines.draw(vp, new Float32Array(verts), parseHex(HIGHLIGHT), 0.3);
+        if (verts.length > 0) ms2Overlay.push({ verts: new Float32Array(verts), rgb: parseHex(HIGHLIGHT), alpha: 0.6 });
       }
     }
   } else {
@@ -632,6 +788,7 @@ function render(): void {
       vp,
       GridLinesRenderer.buildVertices(layout.mzLines, layout.rtLines, vm, t, state.target),
       ink,
+      0.5,
     );
   }
 
@@ -703,6 +860,12 @@ function render(): void {
     drawGrid(vp, t);
     state.lineDraws = drawWire(vp, t);
   } else state.lineDraws = 0;
+
+  if (ms2Overlay.length > 0) {
+    if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
+    for (const o of ms2Overlay) state.gridLines.draw(vp, o.verts, o.rgb, o.alpha, false);
+    gl.enable(gl.DEPTH_TEST);
+  }
 
   const sig = [
     state.camera.azimuth, state.camera.elevation, state.camera.distance,
@@ -1378,6 +1541,7 @@ async function installFile(
       state.camera.setDistance(saved.camera.distance);
       state.target = clampTarget(saved.target.mz, saved.target.rt, file.meta);
     }
+    camLink?.fileOpened(); // PLAN_CAMERA 1.5: adopt the shared view when opening while linked
     infoRefresh?.();
     annotationPanelRefresh();
     requestRender();
@@ -1415,6 +1579,37 @@ function cameraHooks() {
       scheduleSave();
     },
   };
+}
+
+const MZML_URL_RE = /\.(mzml|xml)(\.gz)?$/i;
+const MAX_URL_BUILD_BYTES = 256 * 1024 * 1024;
+
+function urlBaseName(abs: string): string {
+  const path = new URL(abs).pathname;
+  const last = path.slice(path.lastIndexOf("/") + 1);
+  try {
+    return decodeURIComponent(last) || "file.mzML";
+  } catch {
+    return last || "file.mzML";
+  }
+}
+
+function startUrlBuild(abs: string): void {
+  const name = urlBaseName(abs);
+  showBanner(`fetching ${name} for in-browser conversion...`);
+  void fetch(abs)
+    .then(async (r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const len = Number(r.headers.get("content-length") ?? "0");
+      if (len > MAX_URL_BUILD_BYTES) throw new Error(`${name} is too large to fetch directly`);
+      const blob = await r.blob();
+      if (blob.size > MAX_URL_BUILD_BYTES) throw new Error(`${name} is too large to fetch directly`);
+      const file = new File([blob], name, { type: blob.type });
+      if (!buildUi.handleFile(file)) showBanner(`could not convert ${name}`);
+    })
+    .catch((e: unknown) => {
+      showBanner(`could not fetch ${name}: ${e instanceof Error ? e.message : String(e)}`);
+    });
 }
 
 function openBlob(blob: Blob, name: string): void {
@@ -1621,7 +1816,7 @@ function flyTo(a: Annotation): void {
   const c = clampTarget(a.mz, a.rt, viewMeta());
   cameraHooks().setTarget(c.mz, c.rt);
   const wanted = Math.min(state.camera.distance, 0.15);
-  state.camera.zoomToward(wanted / state.camera.distance); // animates (stepZoom)
+  state.camera.distanceTarget = Math.max(MIN_DISTANCE, Math.min(wanted, MAX_DISTANCE));
   requestRender();
 }
 
@@ -1930,6 +2125,20 @@ function viewItems(): MenuItem[] {
       },
       enabled: () => state.file !== null,
     },
+    {
+      kind: "check",
+      label: "Link cameras across windows",
+      get: () => camLink !== null && camLink.locked,
+      set: (v) => camLink?.setLinked(v),
+      enabled: () => camLink !== null,
+      title: camLink === null ? "Not supported by this browser" : undefined,
+    },
+    {
+      kind: "action",
+      label: "Reset camera offset",
+      run: () => camLink?.resetOffset(),
+      enabled: () => camLink !== null && camLink.locked,
+    },
     { kind: "separator" },
     // features land in later stages: present but disabled (F2 rule)
     { kind: "check", label: "Show grid lines", get: () => settings().showGridLines, set: setting("showGridLines") },
@@ -2062,7 +2271,12 @@ function helpItems(): MenuItem[] {
           "Left-drag: rotate\nRight-drag: pan\nWheel: zoom toward the target\n" +
           "Double-click: aim the view at the point under the cursor\n" +
           "Arrow keys: pan    W / S: zoom in / out\n" +
+          "Shift+drag: select MS2 spectra in a box    Shift+click: add/remove one\n" +
           "Ctrl+O: open a file\n\n" +
+          "Cameras linked across windows (View \u25b8 Link cameras across windows):\n" +
+          "  Alt+drag / Alt+wheel: move this window only while cameras are linked\n" +
+          "  Same browser and same site only; a private window does not link to\n" +
+          "  a normal one. Display settings are never shared.\n\n" +
           "Stretch shortcuts (D3):\n" +
           "  Ctrl+Left/Right: m/z stretch down/up\n" +
           "  Ctrl+Up/Down: intensity stretch up/down\n" +
@@ -2079,8 +2293,18 @@ function helpItems(): MenuItem[] {
         pre.textContent =
           "lcmsWorld viewer\nA browser viewer for LC-MS data in the .lcms format.\n" +
           "Drop an mzML file to convert it in the tab, or a .lcms file to open it.\n" +
-          "Files convert in your browser and stay on your machine.";
+          "Files convert in your browser and stay on your machine.\n\n" +
+          `Version: ${buildLabel()}`;
         showDialog("About lcmsWorld", pre);
+      },
+    },
+    { kind: "separator" },
+    {
+      kind: "action",
+      label: `Version ${buildLabel()}`,
+      run: () => {
+        void navigator.clipboard?.writeText(buildLabel()).catch(() => undefined);
+        showBanner(`Version ${buildLabel()} (copied)`);
       },
     },
   ];
@@ -2095,6 +2319,8 @@ function wireMenus(): void {
     { label: "Annotations", items: annotationItems },
     { label: "Help", items: helpItems },
   ]);
+  if (bannerEl && bannerEl.parentElement !== menuRoot) menuRoot.appendChild(bannerEl);
+  if (camLinkEl && camLinkEl.parentElement !== menuRoot) menuRoot.appendChild(camLinkEl);
 }
 
 function acceptFile(f: File): void {
@@ -2134,7 +2360,12 @@ function wireUi(): void {
       fileInput?.click();
     }
     // MS2 view 1.8: [ and ] step to the previous/next spectrum
-    if (e.key === "[") {
+    // Shift+[ / Shift+] ("{" / "}"): merge one more spectrum earlier / later
+    if (e.key === "{" || (e.shiftKey && e.code === "BracketLeft")) {
+      changeMerge("before", 1);
+    } else if (e.key === "}" || (e.shiftKey && e.code === "BracketRight")) {
+      changeMerge("after", 1);
+    } else if (e.key === "[") {
       stepMs2Selection(-1);
     } else if (e.key === "]") {
       stepMs2Selection(1);
@@ -2191,6 +2422,74 @@ let lastT: WorldTransform | null = null;
 let lastVp: Float32Array | null = null;
 let ms2SelEpoch = 0;
 let lastMs2DotCount = 0;
+let lastMs2ThinMs = 0;
+let lastMs2TreeMs = 0;
+let ms2ThinRows: number[] = [];
+let ms2ThinIndex: unknown = null;
+let ms2Tree: PrecursorTree | null = null;
+let ms2TreeIndex: unknown = null;
+/** precursor markers: hidden while the view moves, back after it is still this long */
+const MS2_DOT_SETTLE_MS = 150;
+/** fade in / out time */
+const MS2_DOT_FADE_MS = 200;
+let ms2DotAlpha = 0;
+let ms2FadeT = 0;
+let ms2Moved = true;
+let ms2LastMoveAt = 0;
+let ms2LastShift = 0;
+let ms2PrevPr: GroundProjection | null = null;
+let ms2PrevW = 0;
+let ms2PrevH = 0;
+
+/** Ground (m/z, RT) under CSS pixel (X, Y), or null when that pixel does not see the ground. */
+function unprojectGround(p: GroundProjection, X: number, Y: number): [number, number] | null {
+  // X*W = xm*m + xr*r + x0 and Y*W = ym*m + yr*r + y0, W = wm*m + wr*r + w0
+  const a = p.xm - X * p.wm, b = p.xr - X * p.wr, e = X * p.w0 - p.x0;
+  const c = p.ym - Y * p.wm, d = p.yr - Y * p.wr, f = Y * p.w0 - p.y0;
+  const det = a * d - b * c;
+  if (Math.abs(det) < 1e-30) return null;
+  const mz = (e * d - b * f) / det;
+  const rt = (a * f - e * c) / det;
+  if (!(p.wm * mz + p.wr * rt + p.w0 > 0)) return null;
+  return [mz, rt];
+}
+
+/** Largest on-screen movement (CSS px) of the reference ground points between two projections. */
+function viewShiftPx(a: GroundProjection, b: GroundProjection, pts: [number, number][]): number {
+  let worst = 0;
+  for (const [mz, rt] of pts) {
+    const wa = a.wm * mz + a.wr * rt + a.w0;
+    const wb = b.wm * mz + b.wr * rt + b.w0;
+    if (!(wa > 0) || !(wb > 0)) continue; // behind the camera: not a usable reference
+    const dx = (a.xm * mz + a.xr * rt + a.x0) / wa - (b.xm * mz + b.xr * rt + b.x0) / wb;
+    const dy = (a.ym * mz + a.yr * rt + a.y0) / wa - (b.ym * mz + b.yr * rt + b.y0) / wb;
+    worst = Math.max(worst, Math.hypot(dx, dy));
+  }
+  return worst;
+}
+let ms2SettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** The y = 0 ground plane's (m/z, RT) -> CSS pixel projection as linear forms
+ * (see GroundProjection), from the frame's view-projection matrix. */
+function groundProjection(vp: Float32Array, t: WorldTransform, target: { mz: number; rt: number }, cw: number, ch: number): GroundProjection {
+  const kx = t.kx * t.sx;
+  const kz = t.kz * t.sz;
+  // clip = M * (x, 0, z, 1) with x = kx*(mz - tmz), z = kz*(rt - trt)
+  const lin = (a: number, c: number, d: number): [number, number, number] => [
+    a * kx,
+    c * kz,
+    d - a * kx * target.mz - c * kz * target.rt,
+  ];
+  const [cxm, cxr, cx0] = lin(vp[0], vp[8], vp[12]);
+  const [cym, cyr, cy0] = lin(vp[1], vp[9], vp[13]);
+  const [wm, wr, w0] = lin(vp[3], vp[11], vp[15]);
+  // X = (cx/w * 0.5 + 0.5) * cw ; Y = (0.5 - cy/w * 0.5) * ch
+  return {
+    xm: 0.5 * cw * (cxm + wm), xr: 0.5 * cw * (cxr + wr), x0: 0.5 * cw * (cx0 + w0),
+    ym: 0.5 * ch * (wm - cym), yr: 0.5 * ch * (wr - cyr), y0: 0.5 * ch * (w0 - cy0),
+    wm, wr, w0,
+  };
+}
 let ms2SelNote = "";
 const ms2IdBySpecIdx = new Map<number, string>();
 
@@ -2199,7 +2498,17 @@ function attachMs2Pane(): void {
   if (!el) return;
   paneHandle = attachSpectrumPane(el, {
     mode: settings().ms2Overlay ? "overlay" : "average",
-    onMode: (m: PaneMode) => saveSettings({ ...settings(), ms2Overlay: m === "overlay" }),
+    onMode: (m: PaneMode) => {
+      saveSettings({ ...settings(), ms2Overlay: m === "overlay" });
+      void paintSelection();
+    },
+    onMerge: (side, delta) => changeMerge(side, delta),
+    onMergeReset: () => {
+      if (!ms2Merge) return;
+      ms2Merge = { anchor: ms2Merge.anchor, before: 0, after: 0 };
+      applyMerge();
+    },
+    onClose: () => closeSpectrumPane(),
   });
   const divider = document.querySelector<HTMLElement>("#ms2divider");
   if (divider) {
@@ -2236,7 +2545,8 @@ function attachMs2Pane(): void {
 function applyMs2Pane(): void {
   const el = document.querySelector<HTMLElement>("#ms2pane");
   const divider = document.querySelector<HTMLElement>("#ms2divider");
-  const on = state.ms2Avail && settings().ms2Pane;
+  // hidden until something is selected (user, 2026-11-18)
+  const on = state.ms2Avail && settings().ms2Pane && state.ms2Sel.length > 0;
   if (el) {
     el.classList.toggle("on", on);
     el.style.height = `${settings().ms2PaneFrac * 100}%`;
@@ -2246,15 +2556,27 @@ function applyMs2Pane(): void {
   requestRender();
 }
 
+function closeSpectrumPane(): void {
+  state.ms2Sel = [];
+  ms2Merge = null;
+  ms2MergeNb = null;
+  ms2SelNote = "";
+  void paintSelection().then(() => requestRender());
+}
+
 async function setupMs2Pane(file: LcmsFile): Promise<void> {
   const m = await file.ms2();
+  const ids = await file.ids();
+  // publish the index only once everything is ready, so nothing can select a
+  // spectrum before the selection is reset below
   ms2Data = m;
   ms2IdBySpecIdx.clear();
-  const ids = await file.ids();
   if (ids) for (const [id, si] of ids) ms2IdBySpecIdx.set(si, id);
   state.ms2Avail =
     m !== null && m.index.count > 0 && m.index.flags.some((f) => (f & MS2_FLAG_PEAKS) !== 0);
   state.ms2Sel = [];
+  ms2Merge = null;
+  ms2MergeNb = null;
   if (!state.ms2Avail) paneHandle?.clear();
   applyMs2Pane();
 }
@@ -2284,7 +2606,7 @@ function ms2PanelInfo(): { heading: string; fields: [string, string][] } | null 
   if (!m || !f || !state.ms2Avail || state.ms2Sel.length === 0) return null;
   if (state.ms2Sel.length > 1) {
     return {
-      heading: `${state.ms2Sel.length} spectra selected${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
+      heading: `${state.ms2Sel.length} spectra ${ms2Merge ? "merged" : "selected"}${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
       fields: [],
     };
   }
@@ -2307,6 +2629,84 @@ function ms2PanelInfo(): { heading: string; fields: [string, string][] } | null 
   return { heading: `spectrum ${i}`, fields };
 }
 
+/**
+ * Merge widget (user, 2026-11-18): a single selected spectrum is the anchor;
+ * the arrows add the neighbouring spectra of the same DIA window (adjacent
+ * cycles) or of the same DDA precursor (10 ppm, same charge, +-60 s) before
+ * and after it. The merged set is the selection (ground boxes, info panel).
+ */
+let ms2Merge: { anchor: number; before: number; after: number } | null = null;
+let ms2MergeNb: { anchor: number; before: number[]; after: number[] } | null = null;
+
+function mergeNb(anchor: number): { before: number[]; after: number[] } {
+  if (!ms2Data) return { before: [], after: [] };
+  if (!ms2MergeNb || ms2MergeNb.anchor !== anchor) {
+    const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
+    ms2MergeNb = { anchor, ...mergeNeighbours(ms2Data.index, anchor, acq) };
+  }
+  return ms2MergeNb;
+}
+
+function setMergeAnchor(i: number): void {
+  ms2Merge = i >= 0 ? { anchor: i, before: 0, after: 0 } : null;
+}
+
+function changeMerge(side: "before" | "after", delta: number): void {
+  if (!ms2Merge) return;
+  const nb = mergeNb(ms2Merge.anchor);
+  const cur = { ...ms2Merge };
+  const room = MERGE_MAX - 1 - cur.before - cur.after;
+  const d = delta > 0 ? Math.min(delta, room) : delta;
+  if (side === "before") cur.before = Math.max(0, Math.min(nb.before.length, cur.before + d));
+  else cur.after = Math.max(0, Math.min(nb.after.length, cur.after + d));
+  ms2Merge = cur;
+  applyMerge();
+}
+
+function applyMerge(): void {
+  if (!ms2Merge) return;
+  const nb = mergeNb(ms2Merge.anchor);
+  ms2Merge.before = Math.min(ms2Merge.before, nb.before.length);
+  ms2Merge.after = Math.min(ms2Merge.after, nb.after.length);
+  state.ms2Sel = [...nb.before.slice(0, ms2Merge.before), ms2Merge.anchor, ...nb.after.slice(0, ms2Merge.after)].sort(
+    (a, b) => a - b,
+  );
+  ms2SelNote = "";
+  void paintSelection().then(() => requestRender());
+}
+
+const CLOSE_ONLY_MERGE_INFO: MergeInfo = {
+  before: 0,
+  after: 0,
+  moreBefore: 0,
+  moreAfter: 0,
+  label: "",
+};
+
+function mergeInfo(): MergeInfo | null {
+  if (!ms2Merge || !ms2Data) return null;
+  const nb = mergeNb(ms2Merge.anchor);
+  const ix = ms2Data.index;
+  const room = MERGE_MAX - 1 - ms2Merge.before - ms2Merge.after;
+  const n = 1 + ms2Merge.before + ms2Merge.after;
+  const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
+  const t0 = ms2Merge.before > 0 ? ix.rt[nb.before[ms2Merge.before - 1]] : ix.rt[ms2Merge.anchor];
+  const t1 = ms2Merge.after > 0 ? ix.rt[nb.after[ms2Merge.after - 1]] : ix.rt[ms2Merge.anchor];
+  const what = acq === "dia" ? "cycles of this window" : "spectra of this precursor";
+  const avail = nb.before.length + nb.after.length + 1;
+  const label =
+    n === 1
+      ? `merge: 1 spectrum (${avail - 1} more ${what} available)`
+      : `merged ${n} ${what} (${ms2Merge.before} earlier, ${ms2Merge.after} later) \u00b7 ${(t0 / 60).toFixed(2)}\u2013${(t1 / 60).toFixed(2)} min`;
+  return {
+    before: ms2Merge.before,
+    after: ms2Merge.after,
+    moreBefore: Math.min(room, nb.before.length - ms2Merge.before),
+    moreAfter: Math.min(room, nb.after.length - ms2Merge.after),
+    label,
+  };
+}
+
 /** Paint the pane (and its title) for the current selection. */
 async function paintSelection(): Promise<void> {
   const m = ms2Data;
@@ -2314,33 +2714,45 @@ async function paintSelection(): Promise<void> {
   if (!m || !pane) return;
   const epoch = ++ms2SelEpoch;
   const sel = state.ms2Sel;
+  const paneEl = document.querySelector<HTMLElement>("#ms2pane");
+  if ((sel.length > 0) !== (paneEl?.classList.contains("on") ?? false)) applyMs2Pane();
   if (sel.length === 0) {
     ms2SelNote = "";
+    ms2Merge = null;
     pane.clear();
     return;
   }
+  if (ms2Merge && !sel.includes(ms2Merge.anchor)) ms2Merge = null;
+  pane.setMerge(mergeInfo() ?? CLOSE_ONLY_MERGE_INFO);
   const spectra: PaneSpectrum[] = [];
   const fetched = await Promise.all(sel.map((i) => m.spectrum(i)));
   if (epoch !== ms2SelEpoch) return;
+  // top-N filtered profile spectra are no longer continuous: joining the kept
+  // points with a line would draw peak shapes that are not there, so sticks
+  const filtered = state.file?.meta.ms2?.peaks === "top";
+  const sticks = (c: boolean): boolean => c || filtered;
   if (sel.length === 1) {
     const sp = fetched[0];
-    pane.show([{ mz: sp.mz, intensity: sp.intensity, centroid: sp.centroid }], {
+    pane.show([{ mz: sp.mz, intensity: sp.intensity, centroid: sticks(sp.centroid) }], {
       title: ms2TitleFor(sel[0]),
     });
     return;
   }
   const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
-  if (settings().ms2Overlay) {
+  // merges from the widget always show the merged spectrum; overlay is for box selections
+  if (settings().ms2Overlay && !ms2Merge) {
     for (const sp of fetched.slice(0, 8)) {
-      spectra.push({ mz: sp.mz, intensity: sp.intensity, centroid: sp.centroid });
+      spectra.push({ mz: sp.mz, intensity: sp.intensity, centroid: sticks(sp.centroid) });
     }
     const legend = sel.length > 8 ? `showing first 8 of ${sel.length}` : `${sel.length} spectra - overlay`;
     pane.show(spectra, { title: `${acq.toUpperCase()}`, subtitle: legend });
   } else {
-    const avg = averageSpectra(fetched);
-    pane.show([{ mz: avg.mz, intensity: avg.intensity, centroid: false }], {
-      title: `${acq.toUpperCase()}`,
-      subtitle: `${sel.length} spectra - average${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
+    // summed in 10 ppm bins; peaks seen in few of the spectra drawn fainter
+    const merged = mergeSpectra(fetched);
+    const centroid = fetched.every((sp) => sticks(sp.centroid));
+    pane.show([{ mz: merged.mz, intensity: merged.intensity, centroid, fraction: centroid ? merged.fraction : undefined }], {
+      title: ms2Merge ? ms2TitleFor(ms2Merge.anchor) : `${acq.toUpperCase()}`,
+      subtitle: ms2Merge ? "" : `${sel.length} spectra - merged${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
     });
   }
 }
@@ -2429,10 +2841,13 @@ async function pickSpectrumAt(px: number, py: number, shift: boolean): Promise<v
     const at = state.ms2Sel.indexOf(i);
     if (i >= 0 && at < 0) state.ms2Sel = [...state.ms2Sel, i].sort((a, b) => a - b);
     else if (at >= 0) state.ms2Sel = state.ms2Sel.filter((x) => x !== i);
+    ms2Merge = null;
   } else if (i >= 0) {
     state.ms2Sel = [i];
+    setMergeAnchor(i);
   } else {
     state.ms2Sel = [];
+    ms2Merge = null;
   }
   ms2SelNote = "";
   await paintSelection();
@@ -2467,15 +2882,26 @@ function selectBoxOnGround(x0: number, y0: number, x1: number, y1: number): void
   );
   ms2SelNote = all.length > 50 ? `50 of ${all.length}` : "";
   state.ms2Sel = all.slice(0, 50);
+  ms2Merge = null;
   void paintSelection().then(() => requestRender());
 }
 
 function stepMs2Selection(dir: -1 | 1): void {
-  if (!ms2Data || state.ms2Sel.length !== 1) return;
+  if (!ms2Data) return;
   const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
+  if (ms2Merge) {
+    // step the anchor; keep the merge widths (clamped to what the new one has)
+    const n = stepSpectrum(ms2Data.index, ms2Merge.anchor, dir, acq);
+    if (n < 0) return;
+    ms2Merge = { anchor: n, before: ms2Merge.before, after: ms2Merge.after };
+    applyMerge();
+    return;
+  }
+  if (state.ms2Sel.length !== 1) return;
   const n = stepSpectrum(ms2Data.index, state.ms2Sel[0], dir, acq);
   if (n < 0) return;
   state.ms2Sel = [n];
+  setMergeAnchor(n);
   ms2SelNote = "";
   void paintSelection().then(() => requestRender());
 }
@@ -2483,6 +2909,7 @@ function stepMs2Selection(dir: -1 | 1): void {
 async function selectAnnotationSpectrum(row: number): Promise<void> {
   if (!ms2Data || row < 0 || row >= ms2Data.index.count) return;
   state.ms2Sel = [row];
+  setMergeAnchor(row);
   ms2SelNote = "";
   await paintSelection();
   requestRender();
@@ -2491,6 +2918,7 @@ async function selectAnnotationSpectrum(row: number): Promise<void> {
 async function showSpectrum(i: number): Promise<void> {
   if (!ms2Data || !paneHandle) return;
   state.ms2Sel = [i];
+  setMergeAnchor(i);
   ms2SelNote = "";
   await paintSelection();
   applyMs2Pane();
@@ -2535,10 +2963,8 @@ function boot(): void {
       getMs2: () => ms2PanelInfo(),
     });
   }
-  document.querySelector("#banner-close")?.addEventListener("click", () => {
-    if (bannerEl) bannerEl.hidden = true;
-  });
   applyPanelVisibility();
+  initCamLink(); // PLAN_CAMERA: open the BroadcastChannel at boot (1.5)
   wireMenus();
   wireUi();
   updateLanding();
@@ -2552,6 +2978,10 @@ function boot(): void {
     // ?url= paths and ?url=http://host/file both work from any sub-directory (S14)
     const abs = new URL(url, window.location.href).href;
     openedFromLink = true;
+    if (MZML_URL_RE.test(new URL(abs).pathname)) {
+      startUrlBuild(abs);
+      return;
+    }
     void showFile(new HttpRangeSource(abs), abs).then(() => {
       const ann = params.get("ann");
       if (ann) return loadAnnotationUrlParam(ann);
@@ -2606,6 +3036,8 @@ declare global {
       inFlight: number;
       queued: number;
       bytes: number;
+      decodeMedianMs: number;
+      decodeSamples: number;
       draw: number;
       drawTiles: number;
       evictions: number;
@@ -2628,6 +3060,8 @@ declare global {
       count: number;
       ms: number;
       drawn: number;
+      thinMs: number;
+      treeMs: number;
       region: { mz0: number; mz1: number; rt0: number; rt1: number };
     } | null;
     lcmsGroundCorners: () => number[] | null;
@@ -2643,6 +3077,8 @@ declare global {
     lcmsAxesLayout: () => { mzLines: number[]; rtLines: number[]; labels: unknown[]; titles: unknown[] } | null;
     lcmsSaveCopy: () => boolean;
     lcmsSaveSettings: (partial: Partial<AppSettings>) => void;
+    lcmsCamLink: () => { locked: boolean; offset: Offset; localOnly: boolean; lastPose: Pose | null } | null;
+    lcmsCamPose: () => Pose | null;
   }
 }
 window.lcmsState = state; // e2e/debug hook
@@ -2909,6 +3345,8 @@ window.lcmsStats = () => ({
   inFlight: state.loader?.inFlight ?? 0,
   queued: state.loader?.pending ?? 0,
   bytes: state.loader?.bytesFetched ?? 0,
+  decodeMedianMs: state.loader?.medianDecodeMs ?? 0,
+  decodeSamples: state.loader?.decodeSampleCount ?? 0,
   draw: state.lastDraw.length,
   drawTiles: state.drawItems.length,
   evictions: state.evictions,
@@ -2929,6 +3367,17 @@ window.lcmsGridFreeLayers = () => state.grid?.freeLayers ?? -1;
 window.lcmsSaveCopy = () => buildUi.saveCopy();
 // M3 e2e: change application settings without opening the menus
 window.lcmsSaveSettings = (partial: Partial<AppSettings>) => saveSettings({ ...settings(), ...partial });
+// PLAN_CAMERA 1.7: e2e/debug hooks for the camera link
+window.lcmsCamLink = () =>
+  camLink
+    ? {
+        locked: camLink.locked,
+        offset: { ...camLink.offset },
+        localOnly: camLink.localOnly,
+        lastPose: camLink.lastPose ? { ...camLink.lastPose } : null,
+      }
+    : null;
+window.lcmsCamPose = () => camPose();
 // F3: CPU surface height the ray-march would report at (mz, rt), for e2e probes
 /** N3: surface height query with the transform and pick context built once. */
 function makeSurfaceTop(): ((mz: number, rt: number) => number | null) | null {
@@ -2983,6 +3432,8 @@ window.lcmsMs2Ids = () => {
   return out;
 };
 window.lcmsMs2Dots = () => lastMs2DotCount;
+// marker fade state (e2e/debug): moving flag, alpha, last per-frame shift in px
+(window as unknown as { lcmsMs2Fade: () => object }).lcmsMs2Fade = () => ({ moved: ms2Moved, alpha: ms2DotAlpha, shift: ms2LastShift, sinceMove: performance.now() - ms2LastMoveAt });
 window.lcmsMs2DotsProbe = () => {
   const f = state.file;
   if (!f || !ms2Data || !lastT || !lastVp) return null;
@@ -2999,7 +3450,7 @@ window.lcmsMs2DotsProbe = () => {
   const t0 = performance.now();
   const count = visibleMs2Count(ms2Data.index, region);
   const ms = performance.now() - t0;
-  return { count, ms, drawn: lastMs2DotCount, region };
+  return { count, ms, drawn: lastMs2DotCount, thinMs: lastMs2ThinMs, treeMs: lastMs2TreeMs, region };
 };
 // F3: push a synthetic pick into state + the information panel (e2e hook)
 window.lcmsHoverPick = (mz: number, rt: number, y: number) => {

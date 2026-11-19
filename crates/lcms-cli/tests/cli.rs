@@ -337,3 +337,32 @@ fn thread_count_does_not_change_the_bytes() {
     assert_eq!(a, b, "MS2 bytes differ between --threads 1 and --threads 4");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn lossless_flag_summary_info_and_verify() {
+    // PLAN_COMPRESS P3: --lossless switch, storage line and bytes per kind
+    let dir = temp_dir("pack");
+    gen_mzml(&dir);
+    let def = run(&dir, &["build", "x.mzML", "-o", "def.lcms"]);
+    let loss = run(&dir, &["build", "x.mzML", "-o", "loss.lcms", "--lossless"]);
+    let def_out = String::from_utf8_lossy(&def.stdout).into_owned();
+    let loss_out = String::from_utf8_lossy(&loss.stdout).into_owned();
+    assert!(
+        def_out.contains("intensities +/-0.1 % (scheme1)"),
+        "{def_out}"
+    );
+    assert!(loss_out.contains("intensities exact (none)"), "{loss_out}");
+    for out in [&def_out, &loss_out] {
+        assert!(out.contains("bytes:    grid"), "{out}");
+        assert!(out.contains("ms2"), "{out}");
+        assert!(out.contains("tail"), "{out}");
+    }
+    let info = String::from_utf8_lossy(&run(&dir, &["info", "def.lcms"]).stdout).into_owned();
+    assert!(
+        info.contains("storage:  intensities +/-0.1 % (scheme1)"),
+        "{info}"
+    );
+    run(&dir, &["verify", "def.lcms", "--source", "x.mzML"]);
+    run(&dir, &["verify", "loss.lcms", "--source", "x.mzML"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

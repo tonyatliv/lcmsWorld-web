@@ -21,7 +21,7 @@ async function zoomIn(page: import("@playwright/test").Page, notches: number): P
   }
 }
 
-test("DDA dots: drawn count == visible index count; zoom in narrows it (small_ms2.lcms)", async ({
+test("DDA dots: thinned by screen spacing (drawn <= visible); zoom in narrows the visible set (small_ms2.lcms)", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -32,11 +32,13 @@ test("DDA dots: drawn count == visible index count; zoom in narrows it (small_ms
     window.lcmsState.detail = 1; // coarse tiles only: dots come from the index, not the tiles
   });
 
-  // full view: every stored MS2 (600) is visible and drawn
-  await page.waitForFunction(() => window.lcmsMs2Dots() > 0, undefined, { timeout: 5_000 });
+  // full view: every stored MS2 (600) is visible; crosses closer than 12 px
+  // are thinned (the synthetic precursors sit on a few m/z values)
+  await page.waitForFunction(() => window.lcmsMs2Dots() > 0, undefined, { timeout: 30_000 });
   const full = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
   expect(full.count).toBe(600);
-  expect(full.drawn).toBe(600);
+  expect(full.drawn).toBeGreaterThan(0);
+  expect(full.drawn).toBeLessThanOrEqual(600);
   expect(full.ms).toBeLessThan(2);
 
   // zoom in hard on a known precursor: the visible count shrinks (still >= 1
@@ -46,12 +48,18 @@ test("DDA dots: drawn count == visible index count; zoom in narrows it (small_ms
     window.lcmsState.target = { mz: ix.precursorMz[10], rt: ix.rt[10] };
   });
   await zoomIn(page, 20);
-  // the camera eases; wait until a rendered frame agrees with the probe
+  // markers come back only once the view is still; headless frames are ~1 s, so
+  // finish the wheel-zoom ease-out instead of waiting for it
+  await page.evaluate(() => {
+    const c = window.lcmsState.camera;
+    c.distance = c.distanceTarget;
+  });
+  // wait until a rendered frame agrees with the probe
   await expect
     .poll(() => page.evaluate(() => {
       const p = window.lcmsMs2DotsProbe()!;
-      return p.count > 0 && p.count < 600 && p.drawn === p.count;
-    }), { timeout: 15_000 })
+      return p.count > 0 && p.count < 600 && p.drawn > 0 && p.drawn <= p.count;
+    }), { timeout: 60_000 })  // markers return once the view is still (slow headless frames)
     .toBe(true);
   const z = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
   expect(z.ms).toBeLessThan(2);
@@ -63,41 +71,39 @@ test("DDA dots: drawn count == visible index count; zoom in narrows it (small_ms
     .toBe(0);
   await page.evaluate(() => window.lcmsSaveSettings({ ms2Dots: true }));
   await expect
-    .poll(() => page.evaluate(() => window.lcmsMs2DotsProbe()!.drawn), { timeout: 5_000 })
+    .poll(() => page.evaluate(() => window.lcmsMs2DotsProbe()!.drawn), { timeout: 30_000 })
     .toBeGreaterThan(0);
 });
 
-test("datasetB centroid: 78k MS2, over-cap zoom-out draws nothing and costs < 2 ms", {
+test("datasetB centroid: 78k DDA precursors are thinned, never cut off; thinning < 20 ms", {
   tag: "@slow",
 }, async ({ page }) => {
   test.setTimeout(300_000);
   await page.goto("/?url=/local/datasetB_centroid.lcms");
   await page.waitForFunction(() => window.lcmsState.file !== null, undefined, { timeout: 120_000 });
   await page.waitForFunction(() => window.lcmsMs2Index() !== null, undefined, { timeout: 60_000 });
-
-  // datasetB is DIA: no per-spectrum dots; window lines only appear past the 40 px
-  // threshold, so at full zoom-out nothing is drawn at all.
-  expect(await page.evaluate(() => window.lcmsState.file!.meta.ms2?.acquisition)).toBe("dia");
+  // datasetB is DDA (fixed 2026-11-18: the repeat-only DIA rule misread it)
+  expect(await page.evaluate(() => window.lcmsState.file!.meta.ms2?.acquisition)).toBe("dda");
   expect(await page.evaluate(() => window.lcmsMs2Index()!.count)).toBeGreaterThan(70_000);
-
-  // fully zoomed out: the count stops at cap+1, no dots, count time < 2 ms
-  await page.waitForFunction(() => window.lcmsMs2DotsProbe() !== null, undefined, { timeout: 10_000 });
-  const out = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
-  console.log(`datasetB zoom-out: count=${out.count} drawn=${out.drawn} countMs=${out.ms.toFixed(3)}`);
-  expect(out.count).toBeGreaterThan(3000);
-  expect(out.drawn).toBe(0);
-  expect(out.ms).toBeLessThan(2);
-
-  // zoom in deeply: the count keeps costing < 2 ms, and once windows are wide
-  // enough the DIA cycle lines are drawn (> 0)
-  let p = out;
-  for (let i = 0; i < 6; i++) {
-    await zoomIn(page, 8);
-    p = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
-  }
-  console.log(`datasetB deep zoom: count=${p.count} drawn=${p.drawn} countMs=${p.ms.toFixed(3)} region=${JSON.stringify(p.region)}`);
-  expect(p.ms).toBeLessThan(2);
+  // fully zoomed out: many visible precursors, a thinned set is drawn
   await expect
-    .poll(() => page.evaluate(() => window.lcmsMs2DotsProbe()!.drawn), { timeout: 10_000 })
+    .poll(() => page.evaluate(() => window.lcmsMs2DotsProbe()?.drawn ?? 0), { timeout: 60_000 })
     .toBeGreaterThan(0);
+  const out = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
+  // a second frame at the same view reuses the cache; nudge the view so thinning reruns
+  await zoomIn(page, 1);
+  await page.waitForTimeout(500);
+  const out2 = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
+  console.log(`datasetB zoom-out: visible>=${out.count} drawn=${out.drawn} treeMs=${out.treeMs.toFixed(2)} thinMs=${out.thinMs.toFixed(2)} then ${out2.thinMs.toFixed(2)}`);
+  expect(out2.thinMs).toBeLessThan(20);
+  expect(out.count).toBeGreaterThan(3000);
+  expect(out.drawn).toBeLessThan(out.count);
+  expect(out.drawn).toBeLessThanOrEqual(300);
+  // zoom in: still drawn, still cheap
+  for (let i = 0; i < 6; i++) await zoomIn(page, 8);
+  const p = await page.evaluate(() => window.lcmsMs2DotsProbe()!);
+  const stats = await page.evaluate(() => window.lcmsStats());
+  console.log(`datasetB deep zoom: visible=${p.count} drawn=${p.drawn} thinMs=${p.thinMs.toFixed(2)}`);
+  console.log(`datasetB tile decode: median=${stats.decodeMedianMs.toFixed(1)} ms samples=${stats.decodeSamples}`);
+  expect(p.thinMs).toBeLessThan(20);
 });

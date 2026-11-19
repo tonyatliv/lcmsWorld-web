@@ -30,6 +30,7 @@ export class TileLoader {
   readonly maxInFlight: number;
   bytesFetched = 0;
   onDone: (idx: number, reply: FetchReply) => void = () => {};
+  static readonly maxDecodeSamples = 200;
 
   private workers: Worker[] = [];
   private idle: number[] = [];
@@ -40,6 +41,8 @@ export class TileLoader {
   private failedUntil = new Map<number, number>();
   private reqIdSeq = 1;
   private disposed = false;
+  private decodeSamples: number[] = [];
+  private decodeMedianCache: number | null = null;
 
   private source: LoaderSource;
   private tidx: TileIndex;
@@ -122,6 +125,22 @@ export class TileLoader {
     return this.queue.length;
   }
 
+  get decodeSampleCount(): number {
+    return this.decodeSamples.length;
+  }
+
+  get medianDecodeMs(): number {
+    if (this.decodeMedianCache !== null) return this.decodeMedianCache;
+    if (this.decodeSamples.length === 0) {
+      this.decodeMedianCache = 0;
+      return 0;
+    }
+    const s = [...this.decodeSamples].sort((a, b) => a - b);
+    const mid = s.length >> 1;
+    this.decodeMedianCache = s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+    return this.decodeMedianCache;
+  }
+
   isResidentLike = (idx: number): boolean => idx < 0; // set by the controller (cache.has)
 
   /** Rebuild the queue from the selector's wanted list each frame. */
@@ -188,6 +207,12 @@ export class TileLoader {
     }
   }
 
+  private recordDecode(ms: number): void {
+    this.decodeSamples.push(ms);
+    if (this.decodeSamples.length > TileLoader.maxDecodeSamples) this.decodeSamples.shift();
+    this.decodeMedianCache = null;
+  }
+
   private handleReply(reply: FetchReply): void {
     const fly = this.inflight.get(reply.id);
     if (fly === undefined) return; // stale
@@ -197,6 +222,7 @@ export class TileLoader {
     if (fly.cancelled) return; // aborted: reply dropped
     if ("ok" in reply && reply.ok === true) {
       this.bytesFetched += reply.bytes;
+      if ("decodeMs" in reply && typeof reply.decodeMs === "number") this.recordDecode(reply.decodeMs);
       this.onDone(fly.idx, reply);
     } else {
       const err = "err" in reply ? reply.err : "unknown";

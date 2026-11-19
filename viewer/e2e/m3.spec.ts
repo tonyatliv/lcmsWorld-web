@@ -101,9 +101,10 @@ test("annotation labels are drawn over the demo view", async ({ page }) => {
 
 // N7: the Annotations panel replaces the M4 Find dialog
 test("Annotations panel: filter, show only these, checkboxes, fly to, slider", async ({ page }) => {
-  // deep-zoom frames under swiftshader run ~1 per 2 s, so the 20 %-per-frame zoom
-  // animation needs well over the default 180 s budget end to end
-  test.setTimeout(600_000);
+  // deep-zoom frames under swiftshader run ~1 per 2 s (and slower still on the
+  // CI VM), so the 20 %-per-frame zoom animation needs well over the default
+  // 180 s budget end to end
+  test.setTimeout(900_000);
   await page.goto("/?url=demo/small.lcms&ann=demo/small-annotations.csv");
   await settled(page);
   await page.evaluate(() => {
@@ -132,7 +133,9 @@ test("Annotations panel: filter, show only these, checkboxes, fly to, slider", a
   await expect(rows.first().locator(".ann-text")).toHaveText("Peak 1");
 
   // "Show only these": every visible label contains Peak 1 (the view is still at
-  // distance 3 with the whole file on screen, as in the label test above)
+  // distance 3 with the whole file on screen, as in the label test above). The
+  // count before Show only is the count that Show all has to restore.
+  const before = await page.evaluate(() => window.__visAnnLabels());
   await panel.locator('button[data-act="only"]').click();
   await page.waitForFunction(
     () => {
@@ -145,7 +148,6 @@ test("Annotations panel: filter, show only these, checkboxes, fly to, slider", a
   expect(await visTexts()).toContain("Peak 1");
 
   // clear the filter, "Show all": the label count is back to the earlier value
-  const before = await page.evaluate(() => window.__visAnnLabels());
   await panel.locator(".ann-filter").fill("");
   await page.waitForTimeout(300); // the 150 ms filter debounce
   await expect(panel.locator(".ann-row")).toHaveCount(12);
@@ -173,13 +175,14 @@ test("Annotations panel: filter, show only these, checkboxes, fly to, slider", a
   // frames during a deep zoom take hundreds of ms to 2 s, so wait for convergence,
   // not a fixed 1 s (the assertion itself - distance at most 0.15 - is the plan's)
   await page.waitForFunction(() => window.lcmsState.camera.distance <= 0.15, undefined, {
-    timeout: 400_000,
+    timeout: 800_000,
     polling: 1000,
   }).catch(async (e) => {
     console.log("M3CAM:", JSON.stringify(await page.evaluate(() => ({
       d: window.lcmsState.camera.distance,
+      dt: window.lcmsState.camera.distanceTarget,
       frame: window.lcmsState.frame,
-      err: (window as any).__lcmsLastRenderError ?? null,
+      err: (window as unknown as { __lcmsLastRenderError?: unknown }).__lcmsLastRenderError ?? null,
     }))));
     throw e;
   });

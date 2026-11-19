@@ -5,6 +5,7 @@ const PIECE = 8 * 1024 * 1024;
 
 const tokenEl = document.getElementById("token");
 const fileEl = document.getElementById("file");
+const losslessEl = document.getElementById("lossless");
 const goEl = document.getElementById("go");
 const progressEl = document.getElementById("progress");
 const jobsEl = document.getElementById("jobs");
@@ -168,7 +169,9 @@ goEl.addEventListener("click", async () => {
   try {
     const name = await upload(file);
     say("upload finished, starting the conversion…");
-    const cv = await api("convert&name=" + encodeURIComponent(name), "POST");
+    let action = "convert&name=" + encodeURIComponent(name);
+    if (losslessEl.checked) action += "&lossless=1";
+    const cv = await api(action, "POST");
     if (!cv.ok || !cv.body || !cv.body.id) {
       throw new Error("convert failed: HTTP " + cv.status + (cv.body && cv.body.error ? ": " + cv.body.error : ""));
     }

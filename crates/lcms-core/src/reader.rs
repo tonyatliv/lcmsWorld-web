@@ -278,7 +278,9 @@ impl<S: ByteSource> LcmsFile<S> {
             file_len: self.tiles.len() as u64,
         })?;
         let stored = self.src.read(t.offset, t.length as usize)?;
-        if u32::from(t.encoding) == format::ENCODING_ZLIB {
+        // PLAN_COMPRESS 1.2: an encoding-2 payload is zlib-compressed like
+        // encoding 1; only encoding 0 (raw) is stored bare.
+        if u32::from(t.encoding) != format::ENCODING_RAW {
             Ok(format::decompress(&stored, t.raw_length as usize)?)
         } else {
             Ok(stored)
@@ -297,13 +299,19 @@ impl<S: ByteSource> LcmsFile<S> {
             end: 1,
             file_len: blocks.len() as u64,
         })?;
-        if u32::from(b.encoding) != format::ENCODING_ZLIB {
+        if u32::from(b.encoding) != format::ENCODING_ZLIB
+            && u32::from(b.encoding) != format::ENCODING_PACK as u32
+        {
             return Err(ReadError::Format(format::FormatError::BadEncoding(
                 u32::from(b.encoding),
             )));
         }
         let stored = self.src.read(b.offset, b.length as usize)?;
         let raw = format::decompress(&stored, b.raw_length as usize)?;
+        if u32::from(b.encoding) == format::ENCODING_PACK as u32 {
+            return format::decode_ms2_packed(b.peak_count as usize, &raw)
+                .map_err(ReadError::Format);
+        }
         if raw.len() != b.raw_length as usize || b.raw_length as usize != b.peak_count as usize * 12
         {
             return Err(ReadError::Format(format::FormatError::Truncated {
@@ -349,6 +357,7 @@ impl<S: ByteSource> LcmsFile<S> {
         }
         if u32::from(record.encoding) != format::ENCODING_RAW
             && u32::from(record.encoding) != format::ENCODING_ZLIB
+            && u32::from(record.encoding) != format::ENCODING_PACK as u32
         {
             return Err(ReadError::UnknownTileKind {
                 index,
@@ -357,16 +366,23 @@ impl<S: ByteSource> LcmsFile<S> {
             });
         }
         let payload = self.tile_payload(index)?;
-        if record.kind == format::TILE_KIND_GRID {
-            Ok(Tile::Grid {
+        match (record.kind, record.encoding) {
+            (format::TILE_KIND_GRID, format::ENCODING_PACK) => Ok(Tile::Grid {
+                record,
+                tile: format::decode_grid_packed(&payload)?,
+            }),
+            (format::TILE_KIND_EXACT, format::ENCODING_PACK) => Ok(Tile::Exact {
+                record,
+                tile: format::decode_exact_packed(&payload)?,
+            }),
+            (format::TILE_KIND_GRID, _) => Ok(Tile::Grid {
                 record,
                 tile: GridTile::decode(&payload)?,
-            })
-        } else {
-            Ok(Tile::Exact {
+            }),
+            _ => Ok(Tile::Exact {
                 record,
                 tile: ExactTile::decode(&payload)?,
-            })
+            }),
         }
     }
 }
@@ -464,7 +480,12 @@ impl<'a, S: ByteSource> ScanReindex<'a, S> {
                 });
             }
             let payload = self.file.tile_payload(idx)?;
-            let tile = format::ExactTile::decode(&payload)?;
+            // PLAN_COMPRESS: ScanReindex must understand packed tiles too.
+            let tile = if u32::from(record.encoding) == format::ENCODING_PACK as u32 {
+                format::decode_exact_packed(&payload)?
+            } else {
+                format::ExactTile::decode(&payload)?
+            };
             let scan_ids = tile.scans.iter().map(|s| s.scan_id).collect();
             self.window.push(WindowTile {
                 rt_max: record.rt_max,
@@ -548,6 +569,7 @@ mod tests {
         let reader = MzmlReader::new(&buf[..]).unwrap();
         let sink = VecSink::default();
         let opts = BuilderOptions {
+            encoding_override: Some(1),
             source_name: "t.mzml".into(),
             source_size_bytes: buf.len() as u64,
             ..opts.clone()
@@ -560,6 +582,7 @@ mod tests {
     fn opens_built_file_and_reads_every_tile() {
         // small leaf/strip constants force both grid and exact tiles on tiny data
         let opts = BuilderOptions {
+            encoding_override: Some(1),
             strip_max_scans: 4,
             leaf_max_points: 400,
             ..Default::default()
@@ -708,6 +731,78 @@ mod tests {
     }
 
     #[test]
+    fn old_minor_versions_still_open_and_read() {
+        // PLAN_COMPRESS P2: minor 0, 1 and 2 files (all encoding-1 payloads)
+        // still open and read with the minor-3 reader.
+        let bytes = tiny_file();
+        for minor in [0u32, 1, 2, 3] {
+            let mut b = bytes.clone();
+            b[52..56].copy_from_slice(&minor.to_le_bytes()); // minor at offset 52
+            let mut f = LcmsFile::open(MemSource::new(b)).unwrap();
+            assert_eq!(f.header.minor_version, minor);
+            for i in 0..f.tiles.len() {
+                f.read_tile(i).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn newer_packing_tile_is_a_per_tile_error() {
+        // 1.2: a tile stored with pack_version 2 gives "stored in a newer
+        // packing (2)" for that tile only; the rest of the file reads.
+        let bytes = tiny_file_with(&BuilderOptions {
+            encoding_override: Some(1),
+            strip_max_scans: 4,
+            leaf_max_points: 400,
+            ..Default::default()
+        });
+        let h = format::Header::decode(&bytes).unwrap();
+        let dstart = h.directory_offset as usize;
+        let dir = format::decode_dir(&bytes[dstart..dstart + h.directory_length as usize]).unwrap();
+        let e = dir.iter().find(|e| e.tag == format::TAG_TIDX).unwrap();
+        let tidx_raw = if e.encoding == format::ENCODING_ZLIB {
+            format::decompress(
+                &bytes[e.offset as usize..(e.offset + e.length) as usize],
+                e.raw_length as usize,
+            )
+            .unwrap()
+        } else {
+            bytes[e.offset as usize..(e.offset + e.length) as usize].to_vec()
+        };
+        let (root_count, tiles) = format::decode_tidx(&tidx_raw).unwrap();
+        let idx = tiles
+            .iter()
+            .position(|t| t.kind == format::TILE_KIND_GRID)
+            .unwrap();
+        let (off, old_len) = (tiles[idx].offset as usize, tiles[idx].length as usize);
+        let fake = vec![2u8, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let comp = format::compress(&fake);
+        assert!(comp.len() <= old_len);
+        let comp_len = comp.len();
+        let mut out = rebuild_tail(
+            &bytes,
+            Some(move |decoded: &mut Vec<u8>| {
+                let (root, mut recs) = format::decode_tidx(decoded).unwrap();
+                assert_eq!(root, root_count);
+                recs[idx].encoding = format::ENCODING_PACK;
+                recs[idx].length = comp_len as u32;
+                recs[idx].raw_length = fake.len() as u32;
+                *decoded = format::encode_tidx(root, &recs);
+            }),
+            None,
+        );
+        out[off..off + comp.len()].copy_from_slice(&comp);
+        let mut f = LcmsFile::open(MemSource::new(out)).unwrap();
+        let err = format!("{}", f.read_tile(idx).unwrap_err());
+        assert!(err.contains("stored in a newer packing (2)"), "{err}");
+        for i in 0..f.tiles.len() {
+            if i != idx {
+                f.read_tile(i).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn unknown_directory_sections_are_skipped() {
         // K2b rule A3: an extra `XTRA` entry must not stop the file opening.
         let bytes = rebuild_tail(
@@ -767,6 +862,7 @@ mod tests {
             reader,
             sink,
             &BuilderOptions {
+                encoding_override: Some(1),
                 source_name: "mixed.mzml".into(),
                 source_size_bytes: buf.len() as u64,
                 ..Default::default()
@@ -804,6 +900,7 @@ mod tests {
         synth::write_mzml(&mzml_scans, &mut buf, &synth::WriteOptions::default()).unwrap();
         let src = crate::mzml::MzmlSource::new(&buf[..]).unwrap();
         let opts = crate::builder::BuilderOptions {
+            encoding_override: Some(1),
             source_name: "mixed.mzml".into(),
             source_size_bytes: buf.len() as u64,
             strip_max_scans: 4,
@@ -865,6 +962,7 @@ mod tests {
         }
         let reader = ScanStreamReader::new(&stream[..]).unwrap();
         let opts2 = crate::builder::BuilderOptions {
+            encoding_override: Some(1),
             source_name: "mixed.mzml".into(),
             source_size_bytes: stream.len() as u64,
             strip_max_scans: 4,

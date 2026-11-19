@@ -129,8 +129,8 @@ describe("MS2 sections (PLAN_MS2_VIEW 1.2)", () => {
   it("an unknown block encoding is reported, not thrown at index time", async () => {
     const f2 = await openFile(new BufferSource(bytes()));
     const m2 = await f2.ms2();
-    // rewrite the single M2BK record's encoding byte to 2 in the section copy
-    (m2!.blocks[0] as { encoding: number }).encoding = 2;
+    // rewrite the single M2BK record's encoding byte to an unknown future value
+    (m2!.blocks[0] as { encoding: number }).encoding = 3;
     await expect(m2!.spectrum(0)).rejects.toThrow(/newer encoding/);
   });
 

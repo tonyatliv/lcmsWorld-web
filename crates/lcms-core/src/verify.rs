@@ -33,8 +33,32 @@ pub enum VerifyError {
     },
     #[error("mzML has {mzml} MS1 scans but the file's scan table has {file}")]
     ScanCountMismatch { mzml: u64, file: u64 },
+    #[error("scan {index} (rt {rt}): {detail}")]
+    PointMismatch {
+        index: usize,
+        rt: f64,
+        detail: String,
+    },
+    #[error("this log-scaled file was built with a min_intensity filter: filtered intensities cannot be matched back exactly; rebuild with --lossless to verify")]
+    LossyFiltered,
     #[error("{count} structural problems found (see printed list)")]
     Structure { count: usize },
+}
+
+/// PLAN_COMPRESS 1.6: the intensity tolerance for `losstype = "scheme1"`
+/// files (rel error + 1e-7); None for exact files.
+pub fn intensity_tol(meta: &format::Meta) -> Option<f64> {
+    match &meta.storage {
+        Some(st) if st.losstype == "scheme1" => {
+            Some(st.intensity_rel_error.unwrap_or(0.001) + 1e-7)
+        }
+        _ => None,
+    }
+}
+
+fn close_rel(a: f32, b: f32, tol: f64) -> bool {
+    let (a, b) = (f64::from(a), f64::from(b));
+    (a - b).abs() <= tol * a.max(b) + 1e-30
 }
 
 /// 64-bit order-sensitive hash of one point, combined per point with
@@ -53,7 +77,8 @@ pub fn unknown_tile_count(file: &crate::reader::LcmsFile<impl crate::reader::Byt
         .filter(|t| {
             (t.kind != format::TILE_KIND_GRID && t.kind != format::TILE_KIND_EXACT)
                 || (u32::from(t.encoding) != format::ENCODING_RAW
-                    && u32::from(t.encoding) != format::ENCODING_ZLIB)
+                    && u32::from(t.encoding) != format::ENCODING_ZLIB
+                    && u32::from(t.encoding) != format::ENCODING_PACK as u32)
         })
         .count()
 }
@@ -178,7 +203,18 @@ pub fn verify_structure<S: ByteSource>(file: &mut LcmsFile<S>) -> Vec<String> {
                     ));
                 }
                 let cell_max = tile.value.iter().copied().fold(0.0f32, f32::max);
-                if cell_max != record.max_intensity {
+                // grid values are log-scaled in EVERY encoding-2 payload
+                // (PLAN_COMPRESS 1.3), whatever the intensity mode says
+                let grid_tol = if record.encoding == format::ENCODING_PACK {
+                    Some(intensity_tol(&file.meta).unwrap_or(crate::pack::SCHEME1_REL_ERROR + 1e-7))
+                } else {
+                    None
+                };
+                let bad = match grid_tol {
+                    Some(t) => !close_rel(cell_max, record.max_intensity, t),
+                    None => cell_max != record.max_intensity,
+                };
+                if bad {
                     problems.push(format!(
                         "tile {i}: grid cell max {cell_max} != max_intensity {}",
                         record.max_intensity
@@ -311,6 +347,11 @@ pub fn verify_fidelity<S: ByteSource, R: std::io::Read>(
     file: &mut LcmsFile<S>,
     mzml: R,
 ) -> Result<u64, VerifyError> {
+    // PLAN_COMPRESS 1.6: a log-scaled file cannot be hash-compared; walk the
+    // scans in order and check m/z bits and intensities within the tolerance.
+    if let Some(tol) = intensity_tol(&file.meta) {
+        return verify_fidelity_tol(file, mzml, tol);
+    }
     let filter: Option<f32> = if file.meta.faithful {
         None
     } else {
@@ -369,7 +410,11 @@ pub fn verify_fidelity<S: ByteSource, R: std::io::Read>(
             continue;
         }
         let payload = file.tile_payload(i)?;
-        let tile = ExactTile::decode(&payload)?;
+        let tile = if file.tiles[i].encoding == format::ENCODING_PACK {
+            format::decode_exact_packed(&payload)?
+        } else {
+            ExactTile::decode(&payload)?
+        };
         for sc in &tile.scans {
             let rng = sc.point_offset as usize..(sc.point_offset + sc.point_count) as usize;
             let acc = &mut from_file[sc.scan_id as usize];
@@ -398,6 +443,87 @@ pub fn verify_fidelity<S: ByteSource, R: std::io::Read>(
     Ok(file.scans.len() as u64)
 }
 
+/// Fidelity for scheme1 (log-scaled) files: m/z bit-identical, intensities
+/// within the file's stated tolerance, zeros exact. Filtered (not faithful)
+/// lossy files are refused: filtered points cannot be matched back exactly.
+fn verify_fidelity_tol<S: ByteSource, R: std::io::Read>(
+    file: &mut LcmsFile<S>,
+    mzml: R,
+    tol: f64,
+) -> Result<u64, VerifyError> {
+    if file.meta.options.min_intensity.is_some() {
+        return Err(VerifyError::LossyFiltered);
+    }
+    let n_scans = file.scans.len() as u64;
+    let meta_scans = file.meta.scan_count;
+    let mut reader = MzmlReader::new(mzml)?;
+    let mut ri = crate::reader::ScanReindex::new(file);
+    let mut i = 0usize;
+    while let Some(src) = reader.next_scan()? {
+        let scan = ri.next_scan()?.ok_or(VerifyError::ScanCountMismatch {
+            mzml: (i + 1) as u64,
+            file: n_scans,
+        })?;
+        if scan.rt_seconds != src.rt_seconds {
+            return Err(VerifyError::RtMismatch {
+                index: i,
+                rt: src.rt_seconds,
+                file_rt: scan.rt_seconds,
+                mzml_rt: src.rt_seconds,
+            });
+        }
+        if src.mz.len() != scan.mz.len() {
+            return Err(VerifyError::PointMismatch {
+                index: i,
+                rt: src.rt_seconds,
+                detail: format!(
+                    "{} mzML points vs {} file points",
+                    src.mz.len(),
+                    scan.mz.len()
+                ),
+            });
+        }
+        for (j, ((x1, i1), (x2, i2))) in src
+            .mz
+            .iter()
+            .zip(src.intensity.iter())
+            .zip(scan.mz.iter().zip(scan.intensity.iter()))
+            .enumerate()
+        {
+            if x1.to_bits() != x2.to_bits() {
+                return Err(VerifyError::PointMismatch {
+                    index: i,
+                    rt: src.rt_seconds,
+                    detail: format!("m/z differs at point {j}: {x1} vs {x2}"),
+                });
+            }
+            if *i1 == 0.0 {
+                if *i2 != 0.0 {
+                    return Err(VerifyError::PointMismatch {
+                        index: i,
+                        rt: src.rt_seconds,
+                        detail: format!("zero intensity at point {j} decoded as {i2}"),
+                    });
+                }
+            } else if (f64::from(*i2) / f64::from(*i1) - 1.0).abs() > tol {
+                return Err(VerifyError::PointMismatch {
+                    index: i,
+                    rt: src.rt_seconds,
+                    detail: format!("intensity {i1} decoded as {i2}, outside +/-{tol}"),
+                });
+            }
+        }
+        i += 1;
+    }
+    if ri.next_scan()?.is_some() || i as u64 != meta_scans {
+        return Err(VerifyError::ScanCountMismatch {
+            mzml: i as u64,
+            file: meta_scans,
+        });
+    }
+    Ok(i as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +539,7 @@ mod tests {
         let reader = R::new(&buf[..]).unwrap();
         let sink = VecSink::default();
         let opts = BuilderOptions {
+            encoding_override: Some(1),
             source_name: "t.mzml".into(),
             source_size_bytes: buf.len() as u64,
             strip_max_scans: 4,
@@ -460,6 +587,7 @@ mod tests {
         let reader = R::new(&mzml[..]).unwrap();
         let sink = VecSink::default();
         let opts = BuilderOptions {
+            encoding_override: Some(1),
             source_name: "t.mzml".into(),
             source_size_bytes: mzml.len() as u64,
             min_intensity: Some(100.0),
@@ -534,6 +662,7 @@ mod fixture_tests {
         let reader = R::new(&mzml[..]).unwrap();
         let sink = VecSink::default();
         let opts = BuilderOptions {
+            encoding_override: Some(1),
             source_name: "dup.mzml".into(),
             source_size_bytes: mzml.len() as u64,
             ..Default::default()

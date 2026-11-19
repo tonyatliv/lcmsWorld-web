@@ -11,12 +11,16 @@ The minor fixes listed in `fixes.md` (F1-F5) are done and have been reviewed by 
 `PLAN_SERVER.md` (K0–K8) is complete: scan-stream input, server-side conversion,
 multi-threaded builds, the .NET raw2scans reader, the PHP server stub and the
 deployment bundle. See "Server plan — summary" in `PROGRESS.md`.
-**Current work: `PLAN_MS2_CONVERT.md` (C0–C9), then straight on to `PLAN_MS2_VIEW.md`
-(V0–V9).** MS2 spectra, native spectrum IDs and torn-read detection in the `.lcms` format,
-then the spectrum pane and identifications placed by spectrum ID in the viewer.
-**Unsupervised overnight run (user instruction, 2026-11-17):** commit each stage when its
-checks pass, without waiting for review; do not stop between the two plans. The test data
-for these plans is in `testdata/ms2/` (gitignored, never commit or delete it).
+`PLAN_MS2_CONVERT.md` (C0–C9) and `PLAN_MS2_VIEW.md` (V0–V9) are complete.
+`PLAN_COMPRESS.md` (P0–P7) is complete: packed columns — lossless m/z stored as deltas,
+log-scaled intensities (0.1 %, default; `--lossless` keeps them exact), log-scaled grids.
+`PLAN_CAMERA.md` (L0–L5) is complete: linked cameras across viewer windows
+(BroadcastChannel, poses + offsets in data units, Alt+drag for per-window offset) and the
+Shift+drag MS2 box-select pointer-lock fix.
+**Current work: none — awaiting the next plan.**
+Commit each stage when its checks pass, without waiting for review. The real-data files are
+in `testdata/ms2/` and `D:\mzml` (read-only; gitignored copies in `testdata/`, never commit
+or delete them).
 For the older plan,
 `PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
 decisions that stage names. `PLAN.md` remains the reference for the file format, the builder

@@ -11,8 +11,7 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   test.setTimeout(180_000);
   await page.goto("/?url=/fixtures/small_ms2.lcms");
   await page.waitForFunction(() => window.lcmsState.file !== null, undefined, { timeout: 60_000 });
-  await expect(page.locator("#ms2pane.on")).toBeVisible();
-  await page.waitForFunction(() => window.lcmsMs2Index() !== null, undefined, { timeout: 10_000 });
+  await page.waitForFunction(() => window.lcmsState.ms2Avail, undefined, { timeout: 30_000 });
 
   const canvas = await canvasBox(page);
 
@@ -47,7 +46,7 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   const two = await page.evaluate(() => window.lcmsState.ms2Sel);
   expect(two[0]).toBe(1);
   expect(two).toEqual([1, 3]); // ground point under the cursor = exact pick
-  await expect(page.locator(".ms2-sub")).toContainText(/overlay|average/);
+  await expect(page.locator(".ms2-sub")).toContainText(/overlay|merged/);
   // Shift+click the same spot again: toggle the second one back out
   await page.keyboard.down("Shift");
   await page.mouse.click(canvas.x + sp3![0], canvas.y + sp3![1]);

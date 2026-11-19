@@ -8,6 +8,7 @@ export const TIDX_RECORD_SIZE = 80;
 export const SCAN_RECORD_SIZE = 32;
 export const ENCODING_RAW = 0;
 export const ENCODING_ZLIB = 1;
+export const ENCODING_PACK = 2;
 export const TILE_KIND_GRID = 0;
 export const TILE_KIND_EXACT = 1;
 export const FLAG_BUILD_COMPLETE = 1;

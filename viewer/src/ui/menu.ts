@@ -8,8 +8,8 @@
  */
 
 export type MenuItem =
-  | { kind: "action"; label: string; shortcut?: string; run(): void; enabled?(): boolean }
-  | { kind: "check"; label: string; get(): boolean; set(v: boolean): void; enabled?(): boolean }
+  | { kind: "action"; label: string; shortcut?: string; run(): void; enabled?(): boolean; title?: string }
+  | { kind: "check"; label: string; get(): boolean; set(v: boolean): void; enabled?(): boolean; title?: string }
   | { kind: "radio"; label: string; group: string; get(): boolean; choose(): void }
   | { kind: "submenu"; label: string; items(): MenuItem[] }
   /** a slider inside the menu; the menu stays open while it is used */
@@ -198,6 +198,7 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
       const row = document.createElement("div");
       row.className = "menu-row";
       row.tabIndex = -1;
+      if (item.kind === "action" || item.kind === "check") row.title = item.title ?? "";
       const enabled = isEnabled(item);
       if (!enabled) {
         row.classList.add("disabled");

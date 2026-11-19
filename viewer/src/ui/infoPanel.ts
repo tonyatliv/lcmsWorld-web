@@ -1,4 +1,5 @@
 import type { LcmsFile } from "../format/open.ts";
+import { intensityStorageText } from "../format/meta.ts";
 import type { PickResult } from "../pick/nearest.ts";
 import { fmtIntensity, fmtMz, fmtRtMin, fmtRtSec } from "./format.ts";
 import { stretchScale } from "../coords.ts";
@@ -84,6 +85,7 @@ export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void
       line(sections.file, "points", String(f.meta.point_count));
       line(sections.file, "m/z", `${fmtMz(f.meta.mz_min)} – ${fmtMz(f.meta.mz_max)}`);
       line(sections.file, "time", `${fmtRtMin(f.meta.rt_min)} – ${fmtRtMin(f.meta.rt_max)} min`);
+      line(sections.file, "intensity", intensityStorageText(f.meta.storage));
       const ann = ctx.getAnnotations();
       line(sections.file, "annotations", ann ? `${ann.count} (${ann.format})` : "—");
     } else {

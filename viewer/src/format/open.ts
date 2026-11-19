@@ -4,6 +4,7 @@ import { crc32 } from "./crc32.ts";
 import { decodeDir, type DirEntry } from "./dir.ts";
 import {
   decodeHeader,
+  ENCODING_PACK,
   ENCODING_RAW,
   ENCODING_ZLIB,
   FLAG_BUILD_COMPLETE,
@@ -15,6 +16,7 @@ import {
   decodeM2ix,
   decodeM2wn,
   decodeMs2BlockPeaks,
+  decodeMs2BlockPeaksPacked,
   decodeSids,
   MS2_FLAG_CENTROID,
   MS2_FLAG_PEAKS,
@@ -129,20 +131,26 @@ async function readMs2Spectrum(
   const b = index.block[i];
   const blk = blocks[b];
   if (!blk) throw new FormatError(`MS2 spectrum ${i}: block ${b} missing from M2BK`);
-  if (blk.encoding !== ENCODING_RAW && blk.encoding !== ENCODING_ZLIB) {
+  if (
+    blk.encoding !== ENCODING_RAW &&
+    blk.encoding !== ENCODING_ZLIB &&
+    blk.encoding !== ENCODING_PACK
+  ) {
     throw new FormatError(`MS2 spectrum ${i}: stored in a newer encoding (${blk.encoding})`);
   }
+
   let peaks = cache.get(b);
   if (!peaks) {
     if (fetchFn) {
       peaks = await fetchFn(blk);
     } else {
       const stored = new Uint8Array(await source.read(blk.offset, blk.length));
-      const raw = blk.encoding === ENCODING_ZLIB ? unzlibSync(stored) : stored;
-      peaks = decodeMs2BlockPeaks(
-        raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
-        blk.peakCount,
-      );
+      const raw = blk.encoding === ENCODING_RAW ? stored : unzlibSync(stored);
+      const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      peaks =
+        blk.encoding === ENCODING_PACK
+          ? decodeMs2BlockPeaksPacked(buf, blk.peakCount)
+          : decodeMs2BlockPeaks(buf, blk.peakCount);
     }
     cache.set(b, peaks);
     if (cache.size > MS2_BLOCK_CACHE_SIZE) {
@@ -244,7 +252,7 @@ export async function openFile(source: ByteSource, opts: OpenOptions = {}): Prom
         throw new FormatError(`tile index ${index} out of range`);
       }
       const stored = await source.read(tidx.offset[index], tidx.length[index]);
-      if (tidx.encoding[index] === ENCODING_ZLIB) {
+      if (tidx.encoding[index] !== ENCODING_RAW) {
         const out = unzlibSync(new Uint8Array(stored));
         if (out.byteLength !== tidx.rawLength[index]) {
           throw new FormatError(

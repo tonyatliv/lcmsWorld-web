@@ -2,14 +2,19 @@
 // Tile fetch/decode worker (S9, B7). Never throws at message level: errors are
 // posted back with the request id.
 import { unzlibSync } from "fflate";
-import { decodeMs2BlockPeaks } from "../format/ms2.ts";
-import { decodeExactTile, decodeGridTile } from "../format/payloads.ts";
+import { decodeMs2BlockPeaks, decodeMs2BlockPeaksPacked } from "../format/ms2.ts";
+import {
+  decodeExactTile,
+  decodeExactTilePacked,
+  decodeGridTile,
+  decodeGridTilePacked,
+} from "../format/payloads.ts";
 import { PortSource } from "../io/ByteSource.ts";
 
 export interface FetchRequest {
   id: number;
   kind: "grid" | "exact";
-  encoding: number; // 0 raw, 1 zlib
+  encoding: number; // 0 raw, 1 zlib, 2 packed zlib
   offset: number;
   length: number;
   rawLength: number;
@@ -23,6 +28,7 @@ export interface FetchOk {
   ok: true;
   kind: "grid" | "exact";
   bytes: number;
+  decodeMs?: number;
   plane?: Float32Array; // grid: 128*64, rows beyond h zero
   rowRt?: Float32Array; // grid: 64, padded
   mz?: Float64Array; // exact: CPU copy
@@ -48,7 +54,7 @@ export type FetchReply = FetchOk | FetchErr;
 /** MS2 view 1.2: fetch + inflate + split one M2BK payload off the main thread. */
 export interface Ms2BlockRequest {
   id: number;
-  encoding: number; // 0 raw, 1 zlib
+  encoding: number; // 0 raw, 1 zlib, 2 packed zlib
   offset: number;
   length: number;
   rawLength: number;
@@ -110,16 +116,16 @@ async function handleMs2Block(req: Ms2BlockRequest): Promise<Ms2BlockOk | Ms2Blo
   try {
     const ctrl = new AbortController();
     const raw0 = await readRange(req.offset, req.length, req.source, ctrl);
-    const payload = req.encoding === 1 ? unzlibSync(raw0) : raw0;
+    const payload = req.encoding === 0 ? raw0 : unzlibSync(raw0);
     if (payload.byteLength !== req.rawLength) {
       throw new Error(`ms2block: inflated ${payload.byteLength}, expected ${req.rawLength}`);
     }
-    if (payload.byteLength !== req.peakCount * 12) {
-      throw new Error(`ms2block: ${payload.byteLength} bytes for ${req.peakCount} peaks`);
-    }
     const copy = new Uint8Array(payload.byteLength);
     copy.set(payload);
-    const { mz, inten } = decodeMs2BlockPeaks(copy.buffer, req.peakCount);
+    const { mz, inten } =
+      req.encoding === 2
+        ? decodeMs2BlockPeaksPacked(copy.buffer, req.peakCount)
+        : decodeMs2BlockPeaks(copy.buffer, req.peakCount);
     return { id: req.id, ok: true, kind: "ms2block", mz, inten };
   } catch (err) {
     return { id: req.id, ok: false, err: err instanceof Error ? err.message : String(err) };
@@ -138,16 +144,25 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
       abortedAbort.delete(req.id);
     }
     if (aborted.has(req.id)) return { id: req.id, ok: false, err: "aborted" };
-    const payload = req.encoding === 1 ? unzlibSync(raw) : raw;
+    const decodeT0 = performance.now();
+    const payload = req.encoding === 0 ? raw : unzlibSync(raw);
     if (req.kind === "grid") {
-      const g = decodeGridTile(payload);
+      const g = req.encoding === 2 ? decodeGridTilePacked(payload) : decodeGridTile(payload);
       const plane = new Float32Array(128 * 64);
       for (let r = 0; r < g.h; r++) plane.set(g.value.subarray(r * g.w, (r + 1) * g.w), r * 128);
       const rowRt = new Float32Array(64);
       rowRt.set(g.rowRt.subarray(0, Math.min(64, g.h)));
-      return { id: req.id, ok: true, kind: "grid", bytes: req.length, plane, rowRt };
+      return {
+        id: req.id,
+        ok: true,
+        kind: "grid",
+        bytes: req.length,
+        decodeMs: performance.now() - decodeT0,
+        plane,
+        rowRt,
+      };
     }
-    const e = decodeExactTile(payload);
+    const e = req.encoding === 2 ? decodeExactTilePacked(payload) : decodeExactTile(payload);
     const n = e.mz.length;
     const nScans = e.scans.length;
     const hasGhosts = e.ghostMz !== null;
@@ -206,6 +221,7 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
       ok: true,
       kind: "exact",
       bytes: req.length,
+      decodeMs: performance.now() - decodeT0,
       mz: e.mz,
       inten: e.intensity,
       scanIds: scanIdsOut,

@@ -23,6 +23,9 @@ struct BuildOpts {
     grid_h: Option<u16>,
     root_fanout: Option<usize>,
     root_max: Option<usize>,
+    /// PLAN_COMPRESS 1.5: keep exact intensities (default false = log16)
+    #[serde(default)]
+    lossless: Option<bool>,
 }
 
 impl Default for BuildOpts {
@@ -38,6 +41,7 @@ impl Default for BuildOpts {
             grid_h: None,
             root_fanout: None,
             root_max: None,
+            lossless: None,
         }
     }
 }
@@ -208,6 +212,12 @@ fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOption
         ms2: defaults.ms2,
         m2bk_max_spectra: defaults.m2bk_max_spectra,
         m2bk_max_peaks: defaults.m2bk_max_peaks,
+        intensity: if opts.lossless.unwrap_or(false) {
+            lcms_core::pack::IntensityStorage::Lossless
+        } else {
+            defaults.intensity
+        },
+        encoding_override: defaults.encoding_override,
     })
 }
 

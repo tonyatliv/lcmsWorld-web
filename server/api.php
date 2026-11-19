@@ -73,7 +73,11 @@ function job_object($jobsDir, $id)
     if (is_file($exitFile)) {
         $code = trim(file_get_contents($exitFile));
         $out = isset($job['output']) ? $job['output'] : '';
-        if ($code === '0' && $out !== '' && is_file($out)) {
+        if ($code === '') {
+            // `echo $? > ...` creates the file before writing it: a reader can
+            // briefly see an empty file while the job is finishing.
+            $job['state'] = 'running';
+        } elseif ($code === '0' && $out !== '' && is_file($out)) {
             $job['state'] = 'done';
         } else {
             $job['state'] = 'failed';
@@ -335,6 +339,9 @@ switch ($action) {
 
         $id = bin2hex(random_bytes(8));
         $threads = $THREADS > 0 ? ' --threads ' . (int) $THREADS : '';
+        $lossless = isset($_GET['lossless']) && $_GET['lossless'] !== '' && $_GET['lossless'] !== '0'
+            ? ' --lossless'
+            : '';
         $outQ = escapeshellarg($output);
         $log = $JOBS_DIR . '/' . $id . '.log';
         $exitFile = $JOBS_DIR . '/' . $id . '.exit';
@@ -345,13 +352,15 @@ switch ($action) {
                 . ' | ' . escapeshellarg($LCMS_BIN) . ' build - -o ' . $outQ
                 . ' --source-name ' . escapeshellarg($name)
                 . ' --progress-file ' . escapeshellarg($progressFile)
-                . $threads;
+                . $threads
+                . $lossless;
         } else {
             $cmd = escapeshellarg($LCMS_BIN) . ' build ' . escapeshellarg($input)
                 . ' -o ' . $outQ
                 . ' --source-name ' . escapeshellarg($name)
                 . ' --progress-file ' . escapeshellarg($progressFile)
-                . $threads;
+                . $threads
+                . $lossless;
         }
         $inner = 'set -o pipefail; ' . $cmd . '; echo $? > ' . escapeshellarg($exitFile);
 

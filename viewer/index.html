@@ -37,7 +37,7 @@
       #stage { position: relative; flex: 1; min-width: 0; min-height: 0; background: var(--bg);
         display: flex; flex-direction: column; }
       /* drag-mode switch (touch screens have no right-button drag) */
-      #drag-mode { position: absolute; right: 10px; bottom: 10px; z-index: 6; padding: 8px 12px; font: 13px system-ui, sans-serif;
+      #drag-mode { position: absolute; top: 10px; right: 10px; z-index: 6; padding: 8px 12px; font: 13px system-ui, sans-serif;
         color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%); border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 6px; opacity: .85; cursor: pointer; }
       /* portrait screens: information panel below the view */
       @media (orientation: portrait) {
@@ -58,11 +58,33 @@
       #ms2pane { display: none; flex: none; min-height: 80px; position: relative;
         flex-direction: column; background: var(--bg); border-top: 1px solid color-mix(in srgb, var(--bg) 70%, var(--ink) 30%); }
       #ms2pane.on { display: flex; }
-      .ms2-title { font: 12px monospace; padding: 3px 6px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
-      .ms2-sub { font: 11px monospace; padding: 0 6px; opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+      .ms2-title, .ms2-sub { white-space: nowrap; overflow-x: auto; overflow-y: hidden; text-overflow: clip;
+        flex: none; scrollbar-width: none; -ms-overflow-style: none; cursor: grab; user-select: none; touch-action: none; }
+      .ms2-title.drag-scrolling, .ms2-sub.drag-scrolling { cursor: grabbing; }
+      .ms2-title::-webkit-scrollbar, .ms2-sub::-webkit-scrollbar { display: none; }
+      .ms2-title { font: 12px monospace; padding: 3px 72px 0 6px; }
+      .ms2-sub { font: 11px monospace; padding: 0 72px 0 6px; opacity: .75; }
       .ms2-mode { position: absolute; right: 6px; top: 4px; z-index: 2; font: 11px system-ui, sans-serif;
         color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%);
         border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+      .ms2-merge { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto auto;
+        align-items: center; gap: 4px; padding: 2px 6px; flex: none; font: 11px monospace; }
+      .ms2-merge[hidden] { display: none; }
+      .ms2-merge > *:nth-child(1) { grid-column: 1; }
+      .ms2-merge > *:nth-child(2) { grid-column: 2; }
+      .ms2-merge > *:nth-child(3) { grid-column: 3; }
+      .ms2-merge > *:nth-child(4) { grid-column: 4; }
+      .ms2-merge > *:nth-child(5) { grid-column: 5; }
+      .ms2-merge > *:nth-child(6) { grid-column: 6; }
+      .ms2-merge > *:nth-child(7) { grid-column: 7; }
+      .ms2-merge button { min-width: 2rem; }
+      .ms2-merge button:nth-child(1), .ms2-merge button:nth-child(5) { min-width: 5.5rem; }
+      .ms2-merge button:nth-child(7) { padding: 1px 7px; font: 13px system-ui, sans-serif; }
+      .ms2-merge button { font: 11px system-ui, sans-serif; color: var(--ink); cursor: pointer; padding: 1px 7px;
+        background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%);
+        border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 4px; }
+      .ms2-merge button:disabled { opacity: .35; cursor: default; }
+      .ms2-merge-label { padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .ms2-canvas { flex: 1 1 auto; min-height: 0; width: 100%; display: block; touch-action: none; }
       .ms2-tip { position: absolute; background: var(--ink); color: var(--bg); padding: 2px 5px;
         font: 11px monospace; border-radius: 3px; pointer-events: none; z-index: 3; }
@@ -114,15 +136,21 @@
       .ip-key { flex: none; width: 96px; opacity: .7; }
       .ip-val { flex: 1; word-break: break-word; }
       .ip-diag { font: 10px monospace; white-space: pre-wrap; opacity: .8; margin: 4px 0 0; }
-      /* dismissible error banner (F3) */
-      #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; gap: 8px; align-items: center;
-        background: color-mix(in srgb, var(--bg) 80%, #8b2f2f 20%); color: var(--ink); border: 1px solid color-mix(in srgb, var(--bg) 50%, var(--ink) 50%);
-        border-radius: 6px; padding: 6px 10px; font: 12px monospace; max-width: 80%; box-shadow: 0 6px 18px rgba(0,0,0,.25); }
+      /* menu-bar status notice (replaces the F3 overlay banner) */
+      #banner { margin-left: auto; display: flex; gap: 8px; align-items: center; max-width: 45vw; min-height: 18px;
+        padding: 2px 8px; font: 12px monospace; color: var(--ink);
+        background: color-mix(in srgb, var(--bg) 88%, var(--ink) 12%); border: 1px solid color-mix(in srgb, var(--bg) 55%, var(--ink) 45%);
+        border-radius: 4px; cursor: default; }
       #banner[hidden] { display: none; }
+      #banner-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      /* camera link state (PLAN_CAMERA 1.1): moved into the menu bar */
+      #cam-link { margin-left: auto; padding: 2px 8px; font: 12px monospace; color: var(--ink);
+        background: color-mix(in srgb, var(--bg) 88%, var(--ink) 12%);
+        border: 1px solid color-mix(in srgb, var(--bg) 55%, var(--ink) 45%); border-radius: 4px; }
+      #cam-link[hidden] { display: none; }
       /* orientation marker (F5) */
       #orient { position: absolute; top: 10px; left: 10px; width: 96px; height: 96px; pointer-events: none; z-index: 5; }
       #orient[hidden] { display: none; }
-      #banner button { font: 12px monospace; }
       /* dialog */
       .dialog-overlay { position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; }
       .dialog { background: var(--bg); color: var(--ink); border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 8px; padding: 12px 14px; min-width: 320px; max-width: 70vw; max-height: 80vh; overflow: auto; box-shadow: 0 10px 30px rgba(0,0,0,.3); }
@@ -151,7 +179,8 @@
         <canvas id="gl"></canvas>
         <div id="axes"></div>
         <div id="annotations"></div>
-        <div id="banner" hidden><span id="banner-text"></span><button id="banner-close" type="button">Dismiss</button></div>
+        <div id="banner" hidden><span id="banner-text"></span></div>
+        <span id="cam-link" hidden>linked</span>
         <div id="landing">
           <p class="drop">Drop an mzML or .lcms file here</p>
           <div class="row">

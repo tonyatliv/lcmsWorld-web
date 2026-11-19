@@ -133,6 +133,37 @@ else
     bad "convert: output file missing"
 fi
 
+# 7b. convert with the lossless API parameter produces exact intensities
+cp "$REPO/testdata/synth/tiny.mzML" "$BUNDLE/inbox/tiny-lossless.mzML"
+code=$(curl -s -o "$BUNDLE/cvl.json" -w '%{http_code}' -X POST -H "X-Lcms-Token: $TOKEN" \
+    "$BASE/api.php?action=convert&name=tiny-lossless.mzML&lossless=1")
+check "$code" "200" "convert lossless: status"
+JOB=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$BUNDLE/cvl.json")
+if [ ${#JOB} -ne 16 ]; then bad "convert lossless: job id"; else ok "convert lossless: job id"; fi
+
+STATE="running"
+for _ in $(seq 1 60); do
+    curl -s -o "$BUNDLE/stl.json" "$BASE/api.php?action=status&job=$JOB"
+    STATE=$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' "$BUNDLE/stl.json")
+    [ "$STATE" = "done" ] && break
+    [ "$STATE" = "failed" ] && break
+    sleep 1
+done
+check "$STATE" "done" "convert lossless: state after polling"
+if [ "$STATE" = "failed" ]; then cat "$BUNDLE/stl.json" >&2; fi
+
+if [ -f "$BUNDLE/data/tiny-lossless.lcms" ]; then
+    "$REPO/target/release/lcms" info "$BUNDLE/data/tiny-lossless.lcms" > "$BUNDLE/linfo.txt" 2>&1
+    if grep -q 'intensities exact (none)' "$BUNDLE/linfo.txt"; then
+        ok "convert lossless: storage line reports exact intensities"
+    else
+        bad "convert lossless: storage line reports exact intensities"
+        cat "$BUNDLE/linfo.txt" >&2
+    fi
+else
+    bad "convert lossless: output file missing"
+fi
+
 if [ "$FAILURES" -eq 0 ]; then
     echo "all checks passed"
     exit 0

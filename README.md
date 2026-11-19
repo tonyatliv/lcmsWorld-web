@@ -123,6 +123,11 @@ lcms export-stream old.lcms | lcms build - -o new.lcms --source-name <the name f
 Add `--allow-filtered` to re-index a file that was converted with `--min-intensity`
 (its points were filtered, so it is not faithful to the original).
 
+Files built since format v0.3 store intensities log-scaled (±0.1 %) by default.
+Re-indexing such a file rounds the already-rounded intensities again, so the error
+can grow with each round trip. Rebuild from the original mzML or .raw file when you
+can; if you expect to re-index a file, build it with `--lossless`.
+
 ## Hosting the viewer (S14)
 
 ```bash

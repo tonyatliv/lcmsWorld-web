@@ -1,10 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { openFile, type LcmsFile } from "../src/format/open.ts";
 import { crc32 } from "../src/format/crc32.ts";
-import { decodeMeta, metaText } from "../src/format/meta.ts";
+import { decodeMeta, intensityStorageText, metaText, storageLine } from "../src/format/meta.ts";
 import { decodeTidx } from "../src/format/tidx.ts";
 import { decodeScans } from "../src/format/scans.ts";
-import { decodeGridTile, decodeExactTile } from "../src/format/payloads.ts";
+import { decodeGridTile, decodeExactTile, decodeExactTilePacked } from "../src/format/payloads.ts";
 import { TILE_KIND_EXACT } from "../src/format/header.ts";
 import { TileTree } from "../src/tiles/TileTree.ts";
 import { HttpRangeSource, type ByteSource } from "../src/io/ByteSource.ts";
@@ -25,6 +25,17 @@ class BufferSource implements ByteSource {
 }
 
 const tinyBytes = (): Uint8Array => Uint8Array.from(atob(TINY_LCMS_B64), (c) => c.charCodeAt(0));
+
+const f32Scratch = new DataView(new ArrayBuffer(4));
+function f32Bits(x: number): number {
+  f32Scratch.setFloat32(0, x, true);
+  return f32Scratch.getUint32(0, true);
+}
+function expectWithinOneF32Ulp(actual: number, expected: number): void {
+  const a = Math.fround(actual);
+  const e = Math.fround(expected);
+  expect(Math.abs(f32Bits(a) - f32Bits(e))).toBeLessThanOrEqual(1);
+}
 
 let file: LcmsFile;
 
@@ -57,37 +68,39 @@ describe("fixture .lcms file", () => {
 
   it("tile 0 is the exact root with the values from `lcms dump-tile`", async () => {
     expect(file.tidx.kind[0]).toBe(TILE_KIND_EXACT);
-    const tile = decodeExactTile(await file.tilePayload(0));
+    const payload0 = await file.tilePayload(0);
+    const tile = file.tidx.encoding[0] === 2 ? decodeExactTilePacked(payload0) : decodeExactTile(payload0);
     expect(tile.scans.length).toBe(20);
     // J1: tile 0 is only slice 0 (m/z [100,125)) of the strip; its points are the
     // sum of its scan blocks, not the whole file.
     expect(tile.mz.length).toBe(tile.scans.reduce((s, sc) => s + sc.pointCount, 0));
-    // first 20 points, copied from `lcms dump-tile testdata/synth/tiny.lcms 0`
+    // first 20 points, copied from `lcms values viewer/tests/fixtures/tiny.lcms 0`;
+    // encoding-2 intensities are log16, so compare one f32 ulp from Rust.
     const expected: [number, number][] = [
-      [100.5, 7.637758],
-      [101.0, 4.4010577],
-      [101.5, 5.125052],
-      [102.0, 6.5028987],
-      [102.5, 7.254233],
-      [103.0, 6.3219213],
-      [103.5, 6.2232466],
-      [104.0, 2.7262897],
-      [104.5, 5.190932],
-      [105.0, 6.649233],
-      [105.5, 2.7662842],
-      [106.0, 1.5578794],
-      [107.0, 6.429324],
-      [107.5, 6.8896847],
-      [108.0, 2.6377244],
-      [108.5, 2.4640565],
-      [109.0, 6.9452853],
-      [109.5, 4.6448703],
-      [110.0, 2.6599085],
-      [110.5, 8.928182],
+      [100.5, 7.640429496765137],
+      [101.0, 4.400550365447998],
+      [101.5, 5.122556686401367],
+      [102.0, 6.49826192855835],
+      [102.5, 7.253468990325928],
+      [103.0, 6.318922996520996],
+      [103.5, 6.218674182891846],
+      [104.0, 2.7236406803131104],
+      [104.5, 5.1947407722473145],
+      [105.0, 6.642735004425049],
+      [105.5, 2.767547369003296],
+      [106.0, 1.5593175888061523],
+      [107.0, 6.433635234832764],
+      [107.5, 6.886106014251709],
+      [108.0, 2.637906074523926],
+      [108.5, 2.4645750522613525],
+      [109.0, 6.941388130187988],
+      [109.5, 4.644587993621826],
+      [110.0, 2.659083366394043],
+      [110.5, 8.929637908935547],
     ];
     expected.forEach(([mz, intensity], i) => {
       expect(tile.mz[i]).toBe(mz);
-      expect(tile.intensity[i]).toBe(Math.fround(intensity));
+      expectWithinOneF32Ulp(tile.intensity[i], Math.fround(intensity));
     });
     // scan block boundaries from the dump
     expect(tile.scans[0]).toEqual({ scanId: 0, pointOffset: 0, pointCount: 49 });
@@ -330,7 +343,7 @@ describe("minor-2 header and directory CRC (PLAN_MS2_CONVERT C8)", () => {
 
   it("the rebuilt fixture is minor 2 with generation and a matching dir CRC", async () => {
     const { crc32 } = await import("../src/format/crc32.ts");
-    expect(file.header.minorVersion).toBe(2);
+    expect(file.header.minorVersion).toBeGreaterThanOrEqual(2);
     expect(file.header.generation).toBeGreaterThanOrEqual(1);
     const b = tinyBytes();
     const dir = b.slice(file.header.directoryOffset, file.header.directoryOffset + file.header.directoryLength);
@@ -398,5 +411,26 @@ describe("minor-2 header and directory CRC (PLAN_MS2_CONVERT C8)", () => {
     expect(m.ms2?.acquisition).toBe("dia");
     expect(metaText(m)).toContain("MS2: 10 spectra (dia)");
     expect(metaText(m)).toContain("MS1 selection: kept 5, skipped 2");
+  });
+
+  it("META keeps and renders the P5 storage line", () => {
+    const json =
+      '{"format_version":1,"builder":"x","source":{"name":"a","size_bytes":1},' +
+      '"options":{"min_intensity":null,"ms_level":1},"faithful":true,' +
+      '"spectrum_mode":"profile","mz_min":0,"mz_max":1,"rt_min":0,"rt_max":1,' +
+      '"intensity_max":1,"scan_count":1,"point_count":1,"grid_w":1,"grid_h":1,' +
+      '"leaf_max_points":1,"gap_mz":0.5,' +
+      '"storage":{"losstype":"scheme1","intensity_rel_error":0.001,"mz":"lossless","grid":"log16"}}';
+    const m = decodeMeta(new TextEncoder().encode(json).buffer as ArrayBuffer);
+    expect(m.storage?.losstype).toBe("scheme1");
+    expect(intensityStorageText(m.storage)).toBe("±0.1 % (scheme1)");
+    expect(metaText(m)).toContain("intensities ±0.1 % (scheme1)");
+    expect(storageLine(undefined)).toBe("exact (no storage key: pre-v0.3 file)");
+    expect(
+      intensityStorageText({ losstype: "none", mz: "lossless", grid: "log16" }),
+    ).toBe("exact");
+    expect(storageLine({ losstype: "none", mz: "lossless", grid: "log16" })).toContain(
+      "intensities exact (none)",
+    );
   });
 });

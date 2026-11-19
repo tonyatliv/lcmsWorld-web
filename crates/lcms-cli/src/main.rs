@@ -150,6 +150,10 @@ enum Command {
         /// MS2 plan 1.7: how MS2 peaks are stored (default `top`)
         #[arg(long, value_parser = parse_ms2_mode, default_value = "top")]
         ms2: lcms_core::builder::Ms2Mode,
+        /// PLAN_COMPRESS 1.5: keep exact intensities (byte-shuffled f32)
+        /// instead of the default log-scaled 0.1 % storage
+        #[arg(long)]
+        lossless: bool,
     },
     /// Print META, tile counts and compression ratio
     Info {
@@ -164,6 +168,9 @@ enum Command {
     /// hidden: print one MS2 spectrum's stored peaks as JSON (fixture generation)
     #[command(hide = true)]
     Ms2Peaks { file: PathBuf, index: usize },
+    /// hidden: print every decoded tile and MS2 block as JSON (fixture generation)
+    #[command(hide = true)]
+    Values { file: PathBuf },
     /// Check structure, and fidelity when --source is given
     Verify {
         file: PathBuf,
@@ -219,6 +226,7 @@ fn real_main(cli: Cli) -> Result<()> {
             timing,
             threads,
             ms2,
+            lossless,
         } => cmd_build(
             input,
             out,
@@ -231,9 +239,11 @@ fn real_main(cli: Cli) -> Result<()> {
             timing,
             threads,
             ms2,
+            lossless,
         ),
         Command::Ids { file } => cmd_ids(file),
         Command::Ms2Peaks { file, index } => cmd_ms2_peaks(file, index),
+        Command::Values { file } => cmd_values(file),
         Command::Info {
             file,
             source_metadata,
@@ -306,6 +316,7 @@ fn cmd_build(
     timing: bool,
     threads: Option<usize>,
     ms2: lcms_core::builder::Ms2Mode,
+    lossless: bool,
 ) -> Result<()> {
     let stdin_in = input == Path::new("-");
     let out = match out {
@@ -352,6 +363,13 @@ fn cmd_build(
         }),
         source_size_bytes: input_bytes,
         min_intensity,
+        intensity: if lossless {
+            lcms_core::pack::IntensityStorage::Lossless
+        } else {
+            lcms_core::pack::IntensityStorage::Log {
+                rel_error: lcms_core::pack::SCHEME1_REL_ERROR,
+            }
+        },
         ..Default::default()
     };
     if let Some(n) = strip_max_scans {
@@ -534,7 +552,54 @@ fn cmd_build(
         summary.ms1_skipped,
         summary.ms3plus
     );
+    // PLAN_COMPRESS 1.5: storage line + stored bytes per kind
+    {
+        let src = FileSource::open(&out).with_context(|| out.display().to_string())?;
+        let f = LcmsFile::open(src).with_context(|| out.display().to_string())?;
+        print_storage_and_bytes(&f.tiles, &f.dir, &f.m2bk, &f.meta.storage);
+    }
     Ok(())
+}
+
+/// PLAN_COMPRESS 1.6: the storage line and stored bytes per kind, for
+/// `lcms build`'s summary and `lcms info`.
+fn print_storage_and_bytes(
+    tiles: &[lcms_core::format::TileRecord],
+    dir: &[lcms_core::format::DirEntry],
+    m2bk: &Option<Vec<lcms_core::format::Ms2Block>>,
+    storage: &Option<lcms_core::format::MetaStorage>,
+) {
+    match storage {
+        Some(st) if st.losstype == "none" => {
+            println!("  storage:  intensities exact (none); m/z lossless; grids log16")
+        }
+        Some(st) => println!(
+            "  storage:  intensities +/-{} % ({}); m/z lossless; grids log16",
+            st.intensity_rel_error.unwrap_or(0.001) * 100.0,
+            st.losstype
+        ),
+        None => println!("  storage:  exact (no storage key: pre-v0.3 file)"),
+    }
+    let mut grid = 0u64;
+    let mut exact = 0u64;
+    for t in tiles {
+        match t.kind {
+            lcms_core::format::TILE_KIND_GRID => grid += u64::from(t.length),
+            lcms_core::format::TILE_KIND_EXACT => exact += u64::from(t.length),
+            _ => {}
+        }
+    }
+    let ms2: u64 = m2bk
+        .as_ref()
+        .map_or(0, |b| b.iter().map(|b| u64::from(b.length)).sum());
+    let tail: u64 = dir.iter().map(|e| e.length).sum();
+    println!(
+        "  bytes:    grid {} MB  exact {} MB  ms2 {} MB  tail {} MB",
+        grid as f64 / 1e6,
+        exact as f64 / 1e6,
+        ms2 as f64 / 1e6,
+        tail as f64 / 1e6
+    );
 }
 
 fn cmd_export_stream_from_lcms(
@@ -741,6 +806,90 @@ fn cmd_ms2_peaks(file: PathBuf, index: usize) -> Result<()> {
     Ok(())
 }
 
+fn finite_f64(values: &[f64]) -> Vec<serde_json::Value> {
+    values
+        .iter()
+        .map(|v| {
+            serde_json::Number::from_f64(*v)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .collect()
+}
+
+fn finite_f32(values: &[f32]) -> Vec<serde_json::Value> {
+    values
+        .iter()
+        .map(|v| {
+            serde_json::Number::from_f64(f64::from(*v))
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .collect()
+}
+
+fn cmd_values(file: PathBuf) -> Result<()> {
+    let mut f = open(&file)?;
+    let mut tiles = Vec::with_capacity(f.tiles.len());
+    for index in 0..f.tiles.len() {
+        let record = f.tiles[index];
+        match f.read_tile(index)? {
+            Tile::Exact { tile, .. } => {
+                let mut obj = serde_json::json!({
+                    "index": index,
+                    "kind": "exact",
+                    "encoding": record.encoding,
+                    "scans": tile
+                        .scans
+                        .iter()
+                        .map(|s| serde_json::json!({
+                            "scanId": s.scan_id,
+                            "pointOffset": s.point_offset,
+                            "pointCount": s.point_count,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "mz": finite_f64(&tile.mz),
+                    "intensity": finite_f32(&tile.intensity),
+                });
+                if !tile.ghost_mz.is_empty() {
+                    obj["ghostMz"] = serde_json::json!(finite_f64(&tile.ghost_mz));
+                    obj["ghostIntensity"] = serde_json::json!(finite_f32(&tile.ghost_intensity));
+                }
+                tiles.push(obj);
+            }
+            Tile::Grid { tile, .. } => {
+                tiles.push(serde_json::json!({
+                    "index": index,
+                    "kind": "grid",
+                    "encoding": record.encoding,
+                    "w": tile.w,
+                    "h": tile.h,
+                    "rowRt": finite_f32(&tile.row_rt),
+                    "value": finite_f32(&tile.value),
+                }));
+            }
+        }
+    }
+    let blocks = f.m2bk.clone().unwrap_or_default();
+    let mut ms2_blocks = Vec::with_capacity(blocks.len());
+    for (index, block) in blocks.iter().enumerate() {
+        let (mz, inten) = f.read_ms2_block(index)?;
+        ms2_blocks.push(serde_json::json!({
+            "index": index,
+            "encoding": block.encoding,
+            "peakCount": block.peak_count,
+            "mz": finite_f64(&mz),
+            "inten": finite_f32(&inten),
+        }));
+    }
+    let out = serde_json::json!({
+        "tiles": tiles,
+        "ms2Blocks": ms2_blocks,
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
 fn open(file: &Path) -> Result<LcmsFile<FileSource>> {
     open_with(file, false)
 }
@@ -920,6 +1069,7 @@ fn cmd_info(file: PathBuf, source_metadata: bool) -> Result<()> {
         stored as f64 / 1e6,
         raw as f64 / 1e6
     );
+    print_storage_and_bytes(&f.tiles, &f.dir, &f.m2bk, &f.meta.storage);
     Ok(())
 }
 

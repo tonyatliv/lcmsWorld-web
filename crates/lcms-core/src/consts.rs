@@ -28,7 +28,7 @@ pub const FORMAT_VERSION: u32 = 1;
 /// version; the builder writes this one. Old files have 0.
 /// MS2 plan 1.2: minor 2 adds SIDS/M2IX/M2WN/M2BK, header generation/dir_crc32
 /// and the META acquisition/ms1_selection/ms2 keys.
-pub const FORMAT_MINOR: u32 = 2;
+pub const FORMAT_MINOR: u32 = 3;
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
 /// Directory entry size in bytes.

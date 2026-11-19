@@ -111,7 +111,7 @@ test("V8.3 DIA dia_c5_top: window table, click in window, ] stays in window, ave
   // select the five: the pane shows the average (settings.ms2Overlay false)
   await page.evaluate(() => window.lcmsSaveSettings({ ms2Overlay: false }));
   await page.evaluate((rows) => window.lcmsSelectSpectra(rows), five.rows);
-  await expect(page.locator(".ms2-sub")).toContainText("5 spectra - average", { timeout: 10_000 });
+  await expect(page.locator(".ms2-sub")).toContainText("5 spectra - merged", { timeout: 10_000 });
 
   // click inside the window selects a spectrum whose isolation window contains it
   await page.evaluate(() => {

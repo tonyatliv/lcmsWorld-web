@@ -5,8 +5,9 @@ test("pane shows a spectrum, zooms and hides (small_ms2.lcms)", async ({ page })
   test.setTimeout(180_000);
   await page.goto("/?url=/fixtures/small_ms2.lcms");
   await page.waitForFunction(() => window.lcmsState.file !== null, undefined, { timeout: 60_000 });
-  // the pane appears because the file has stored MS2 peaks
-  await expect(page.locator("#ms2pane.on")).toBeVisible();
+  // the pane stays hidden until a spectrum is selected (user, 2026-11-18)
+  await page.waitForFunction(() => window.lcmsState.ms2Avail, undefined, { timeout: 30_000 });
+  await expect(page.locator("#ms2pane.on")).toHaveCount(0);
 
   await page.evaluate(() => window.lcmsSelectSpectrum(0));
   await expect(page.locator(".ms2-title")).toContainText("controllerType=0 controllerNumber=1 scan=2", {
@@ -49,6 +50,31 @@ test("pane shows a spectrum, zooms and hides (small_ms2.lcms)", async ({ page })
   // double-click restores the original view
   await page.dblclick(".ms2-canvas");
   await expect(async () => expect((await snapshot())[0]).toBe(before[0])).toPass({ timeout: 5_000 });
+
+  // drag-to-scroll: a long top line scrolls under a left-drag, without scrollbars
+  const title = page.locator(".ms2-title");
+  await title.evaluate((el) => {
+    el.textContent =
+      "controllerType=0 controllerNumber=1 scan=2  ·  RT 0.60 min  ·  precursor 501.17  ·  z 2  ·  " +
+      "window 480.0-520.0  ·  CE 25  ·  peaks centroided  ·  extra text to make the line overflow";
+  });
+  const titleBox = await title.boundingBox();
+  await page.mouse.move(titleBox.x + 90, titleBox.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(titleBox.x + 20, titleBox.y + 8, { steps: 8 });
+  await page.mouse.up();
+  await expect(async () => expect(await title.evaluate((el) => (el as HTMLElement).scrollLeft)).toBeGreaterThan(0)).toPass({
+    timeout: 2_000,
+  });
+
+  // close button: closes until another spectrum is selected
+  await page.locator('.ms2-merge button[title="Close the spectrum pane"]').click();
+  await expect(page.locator("#ms2pane")).not.toHaveClass(/on/);
+  await page.evaluate(() => window.lcmsSelectSpectrum(0));
+  await expect(page.locator("#ms2pane.on")).toHaveCount(1, { timeout: 10_000 });
+  await expect(page.locator(".ms2-title")).toContainText("controllerType=0 controllerNumber=1 scan=2", {
+    timeout: 10_000,
+  });
 
   // hide via View menu: the 3D canvas takes the full stage height again
   await page.click('.menu-top:has-text("View")');
