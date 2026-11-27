@@ -4,25 +4,21 @@ This project is built stage by stage from `PLAN.md`. That file is the single sou
 
 ## Current work
 
-The MVP stages S0–S15 of `PLAN.md` are complete, and most of `PLAN_FINISH.md` (F0–F13).
-`PLAN_FIX2.md` (G0–G4) is also complete. `PLAN_FIX4.md` (H0–H5) is also complete. `PLAN_FIX5.md` (J0–J4) is also complete. `PLAN_ANNOTATIONS.md` (M0–M5) is also complete.
-The minor fixes listed in `fixes.md` (F1-F5) are done and have been reviewed by the user.
-`PLAN_ANNOTATIONS2.md` (N0–N7) is also complete.
-`PLAN_SERVER.md` (K0–K8) is complete: scan-stream input, server-side conversion,
-multi-threaded builds, the .NET raw2scans reader, the PHP server stub and the
-deployment bundle. See "Server plan — summary" in `PROGRESS.md`.
-`PLAN_MS2_CONVERT.md` (C0–C9) and `PLAN_MS2_VIEW.md` (V0–V9) are complete.
-`PLAN_COMPRESS.md` (P0–P7) is complete: packed columns — lossless m/z stored as deltas,
-log-scaled intensities (0.1 %, default; `--lossless` keeps them exact), log-scaled grids.
-`PLAN_CAMERA.md` (L0–L5) is complete: linked cameras across viewer windows
-(BroadcastChannel, poses + offsets in data units, Alt+drag for per-window offset) and the
-Shift+drag MS2 box-select pointer-lock fix.
-**Current work: none — awaiting the next plan.**
+Finished plans and their summaries: see the table at the top of `PROGRESS.md`.
+
+Input plugins are complete (viewer side): an optional `plugins/manifest.json` beside the
+deployed page lists ES-module plugins whose file extensions join the Open/drop routing and
+feed the existing scan-stream build path, with a per-plugin notice dialog. No
+vendor-specific code lives in this repository; with no plugin installed the viewer behaves
+exactly as before. Plugins themselves are developed outside this repository.
+**Current work: none in progress.** `PLAN_ORGANIZE` (tidy-up, code splits, docs) finished on
+2026-11-27 (`plans/PLAN_ORGANIZE.md`). The next agreed plan is `PLAN_FRAGMENTS.md` (not
+started; start it only when the user asks).
 Commit each stage when its checks pass, without waiting for review. The real-data files are
 in `testdata/ms2/` and `D:\mzml` (read-only; gitignored copies in `testdata/`, never commit
 or delete them).
 For the older plan,
-`PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
+`plans/PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
 decisions that stage names. `PLAN.md` remains the reference for the file format, the builder
 and the viewer architecture.
 
@@ -48,13 +44,33 @@ and the viewer architecture.
 - Never build or edit under `/mnt/`. The working copy is `~/dev/lcmsworld-web`.
 - No silent fallbacks, no stubbed functions, no skipped or deleted tests to make a stage pass.
   A check that cannot be run is reported as "not run", with the reason.
-- Do not commit or push unless the user asks. (Exception: `PLAN_FINISH.md` Part 1,
+- Do not commit or push unless the user asks. (Exception: `plans/PLAN_FINISH.md` Part 1,
   "Autonomous run", authorises one commit per finished stage. Never push.)
 - No network access except package installs and `localhost`.
 
+## Keeping the code and docs tidy (PLAN_ORGANIZE D7)
+
+- **File size is a judgement, not a rule.** Split a file only where a part has one job you
+  can name; never to bring a line count down, and never across one coherent piece.
+- **Viewer layout:** `viewer/src/main.ts` is start-up, `render()`, GPU set-up and input
+  wiring only. App features live in `viewer/src/app/` (one module per feature: menus, MS2
+  pane, opening files, annotations, plugins, picking, test hooks). Shared state is in
+  `app/state.ts`, which imports no other `app/` module. No module imports `main.ts`.
+  Pure logic (no DOM, testable with Vitest) goes in the feature folders (`ms2/`, `pick/`,
+  `annotations/`, `tiles/`, `ui/`, …), not in `app/`.
+- **Rust layout:** `lcms-core` keeps one file per section or stage (`format/`, `mzml/`,
+  `builder/`), with tests in a `tests.rs` beside them. Widen visibility only to
+  `pub(super)`/`pub(crate)`; never make an item `pub` just to share it between files.
+- **Every plan** has a line "Documentation impact: none / <files>". No doc restates
+  `PLAN.md` Part B; docs link to it.
+- **When a plan finishes:** in the commit that marks it complete, move its file to `plans/`
+  and its PROGRESS.md sections to a new `archive/progress-N-<name>.md`, and add its row to
+  the table at the top of `PROGRESS.md`.
+- e2e specs are named by feature (`viewer/e2e/<feature>.spec.ts`), not by stage code.
+
 ## Commands
 
-- Rust: `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace -- -D warnings`, `cargo fmt --check`
+- Rust: `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace -- -D warnings`, `cargo fmt --check`, `cargo doc --workspace --no-deps` (no warnings)
 - Viewer: `cd viewer && npm ci && npm run build && npm test`
 - Machine setup: `bash scripts/setup-machine.sh`
 

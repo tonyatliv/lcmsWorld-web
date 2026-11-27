@@ -23,6 +23,12 @@ export type MenuItem =
       set(v: number): void;
       format(v: number): string;
       enabled?(): boolean;
+      /**
+       * The neutral value: a drag that ends within 1 % of the range of it snaps
+       * there (a 150 px track has more steps than pixels, so a drag could skip
+       * it), and a double-click returns to it.
+       */
+      home?: number;
     }
   | { kind: "separator" };
 
@@ -237,9 +243,24 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
         val.className = "menu-value";
         val.textContent = item.format(item.get());
         inp.addEventListener("input", () => {
-          item.set(Number(inp.value));
+          let v = Number(inp.value);
+          if (item.home !== undefined && Math.abs(v - item.home) <= (item.max - item.min) * 0.01) {
+            v = item.home;
+            inp.value = String(v);
+          }
+          item.set(v);
           val.textContent = item.format(item.get());
         });
+        if (item.home !== undefined) {
+          const home = item.home;
+          inp.title = "double-click: reset";
+          inp.addEventListener("dblclick", () => {
+            if (inp.disabled) return;
+            inp.value = String(home);
+            item.set(home);
+            val.textContent = item.format(item.get());
+          });
+        }
         row.append(inp, val);
       }
       if (item.kind === "action" && item.shortcut) {

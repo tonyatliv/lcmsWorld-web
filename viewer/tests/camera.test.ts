@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mat4, vec3 } from "gl-matrix";
 import {
   MAX_DISTANCE,
@@ -87,7 +87,7 @@ describe("OrbitCamera", () => {
   });
 });
 
-import { easeFraction, wantsPointerLock } from "../src/camera/input.ts";
+import { attachCameraInput, easeFraction, wantsPointerLock } from "../src/camera/input.ts";
 
 describe("camera smoothing (easeFraction)", () => {
   it("applies everything at once when smoothing is off", () => {
@@ -125,5 +125,114 @@ describe("wantsPointerLock (PLAN_CAMERA 1.6)", () => {
   it("middle and other buttons never lock", () => {
     expect(wantsPointerLock(1, false, false, false)).toBe(false);
     expect(wantsPointerLock(4, false, false, false)).toBe(false);
+  });
+});
+
+describe("a click or the end of a drag (user: a drag must not open the MS2 window)", () => {
+  type Ev = { type: string; clientX: number; clientY: number; movementX: number; movementY: number; pointerId: number; pointerType: string; button: number; shiftKey: boolean; timeStamp: number; preventDefault(): void };
+  let handlers: Map<string, ((e: Ev) => void)[]>;
+  let clicks: [number, number, boolean][];
+  let locked: boolean;
+  const x0 = 100;
+  const y0 = 200;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    handlers = new Map();
+    clicks = [];
+    locked = false;
+    const listen = (type: string, fn: (e: Ev) => void): void => {
+      handlers.set(type, [...(handlers.get(type) ?? []), fn]);
+    };
+    const canvas = {
+      style: {},
+      parentElement: null,
+      clientWidth: 800,
+      clientHeight: 600,
+      addEventListener: listen,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      setPointerCapture: () => {},
+      hasPointerCapture: () => false,
+      releasePointerCapture: () => {},
+      requestPointerLock: () => {
+        locked = true;
+      },
+    };
+    vi.stubGlobal("navigator", { webdriver: false });
+    vi.stubGlobal("window", { addEventListener: () => {} });
+    vi.stubGlobal("document", {
+      createElement: () => ({ addEventListener: () => {}, style: {} }),
+      get pointerLockElement() {
+        return locked ? canvas : null;
+      },
+      exitPointerLock: () => {
+        locked = false;
+      },
+    });
+    attachCameraInput(canvas as unknown as HTMLCanvasElement, new OrbitCamera(), {
+      meta: { mz_min: 0, mz_max: 1000, rt_min: 0, rt_max: 100 } as never,
+      getTransform: () => ({ kx: 1, kz: 1, sx: 1, sz: 1 }),
+      getTarget: () => ({ mz: 500, rt: 50 }),
+      setTarget: () => {},
+      requestRender: () => {},
+      onClick: (x, y, shift) => clicks.push([x, y, shift]),
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** press, move by each step 10 ms apart, release; true if it counted as a click */
+  function press(steps: [number, number][], opts: { lock?: boolean; touch?: boolean; end?: string; button?: number; holdMs?: number; lateMs?: number } = {}): boolean {
+    let x = x0;
+    let y = y0;
+    const fire = (type: string, mx = 0, my = 0): void => {
+      // under pointer lock the position stays where the lock was taken
+      const at = locked ? [x0, y0] : [x, y];
+      const e: Ev = { type, clientX: at[0], clientY: at[1], movementX: mx, movementY: my, pointerId: 1, pointerType: opts.touch ? "touch" : "mouse", button: opts.button ?? 0, shiftKey: false, timeStamp: Date.now() - (opts.lateMs ?? 0) * (type === "pointerup" ? 1 : 0), preventDefault: () => {} };
+      for (const fn of handlers.get(type) ?? []) fn(e);
+    };
+    fire("pointerdown");
+    locked = locked && (opts.lock ?? false);
+    for (const [mx, my] of steps) {
+      vi.advanceTimersByTime(10);
+      x += mx;
+      y += my;
+      fire("pointermove", mx, my);
+    }
+    vi.advanceTimersByTime(opts.holdMs ?? 0);
+    fire(opts.end ?? "pointerup");
+    const before = clicks.length;
+    vi.advanceTimersByTime(1000);
+    return clicks.length > before;
+  }
+
+  it("a click is a click, with a little jitter, with or without pointer lock, and by touch", () => {
+    expect(press([])).toBe(true);
+    expect(press([[1, 0], [-1, 1]])).toBe(true);
+    expect(press([[1, 0], [1, 1]], { lock: true })).toBe(true);
+    expect(press([[2, 1]], { touch: true })).toBe(true);
+    expect(clicks[0]).toEqual([x0, y0, false]);
+  });
+  it("a quick click whose release is handled late (a slow frame) is still a click", () => {
+    expect(press([], { holdMs: 900, lateMs: 850 })).toBe(true);
+    expect(press([], { holdMs: 900 })).toBe(false); // held that long
+  });
+  it("a short quick drag under pointer lock is not a click", () => {
+    expect(press([[20, 0], [10, 5]], { lock: true })).toBe(false);
+    expect(press([[0, 5]], { lock: true })).toBe(false);
+    expect(press([[10, 0], [10, 0]], { lock: true, button: 2 })).toBe(false);
+  });
+  it("a drag that ends where it began is not a click", () => {
+    expect(press([[30, 0], [0, 20], [-30, -20]])).toBe(false);
+    expect(press([[30, 0], [-30, 0]], { lock: true })).toBe(false);
+    expect(press([[30, 0], [-30, 0]], { touch: true })).toBe(false);
+  });
+  it("a cancelled press, or a long one, is not a click; the press after a drag is judged afresh", () => {
+    expect(press([], { end: "pointercancel" })).toBe(false);
+    expect(press([], { holdMs: 500 })).toBe(false);
+    expect(press([[40, 0]], { lock: true })).toBe(false);
+    expect(press([], { lock: true })).toBe(true);
   });
 });

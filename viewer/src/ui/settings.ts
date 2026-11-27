@@ -14,6 +14,9 @@ export interface AppSettings {
   showOrientation: boolean;
   wireframe: boolean;
   showSmallValues: boolean;
+  /** Wireframe cutoff while "Show small values" is off: lines are left off data
+   * below 10^-d of the height scale (d = this, the displayed "decimals"). */
+  smallValueDecimals: number;
   background: string;
   showAnnotations: boolean;
   annotationLabels: number;
@@ -27,6 +30,54 @@ export interface AppSettings {
   ms2Overlay: boolean;
   /** MS2 view 1.1 item 5: precursor dots (DDA) / DIA window edge lines. */
   ms2Dots: boolean;
+  /** Render distance (detail falls away beyond it; see renderDistanceOf). "auto": by device. */
+  renderDistance: RenderDistance;
+  /** Drawing resolution against the screen's (see resolutionOf). "auto": by device. */
+  resolution: Resolution;
+}
+
+export type Resolution = "auto" | "full" | "standard" | "low";
+export const RESOLUTIONS: { value: Resolution; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "full", label: "Full" },
+  { value: "standard", label: "Standard" },
+  { value: "low", label: "Low" },
+];
+
+/**
+ * Canvas pixels per CSS pixel. Full: the screen's own (2 to 3 on phones: 4 to 9 times the
+ * pixels to fill); standard: at most 1; low: 0.6. Automatic: standard on touch screens,
+ * full elsewhere.
+ */
+export function resolutionOf(v: Resolution, touch: boolean, devicePixelRatio: number): number {
+  const choice = v === "auto" ? (touch ? "standard" : "full") : v;
+  const dpr = devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return choice === "full" ? dpr : choice === "standard" ? Math.min(1, dpr) : 0.6;
+}
+
+export type RenderDistance = "auto" | "full" | "long" | "medium" | "short";
+export const RENDER_DISTANCES: { value: RenderDistance; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "full", label: "Full" },
+  { value: "long", label: "Long" },
+  { value: "medium", label: "Medium" },
+  { value: "short", label: "Short" },
+];
+
+/**
+ * The render distance in camera distances: further than `detail` tiles must be blockier before
+ * they are refined, and nothing further than `draw` is drawn (Infinity: no limit).
+ * Automatic: short on touch screens (phones and tablets, mostly low-power graphics), medium
+ * elsewhere. That far away, detail can hardly be seen: it only matters at shallow angles.
+ */
+export function renderDistanceOf(v: RenderDistance, touch: boolean): { detail: number; draw: number } {
+  const choice = v === "auto" ? (touch ? "short" : "medium") : v;
+  return {
+    full: { detail: Infinity, draw: Infinity },
+    long: { detail: 12, draw: Infinity },
+    medium: { detail: 6, draw: Infinity },
+    short: { detail: 3, draw: 8 },
+  }[choice];
 }
 
 export const SETTINGS_KEY = "lcmsworld.settings";
@@ -38,6 +89,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showOrientation: true,
   wireframe: true,
   showSmallValues: false,
+  smallValueDecimals: 3.5, // 10^-3.5 ~ 0.00032, the old WIREFRAME_CONFIG.smallCutoff (0.00033)
   background: "#e6e7e9",
   showAnnotations: true,
   annotationLabels: 50,
@@ -46,7 +98,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ms2Pane: true,
   ms2PaneFrac: 0.3,
   ms2Overlay: true,
-  ms2Dots: true,
+  ms2Dots: false,
+  renderDistance: "auto",
+  resolution: "auto",
 };
 
 export const BACKGROUND_PRESETS: { label: string; value: string }[] = [
@@ -88,8 +142,17 @@ function sanitize(raw: unknown): AppSettings {
   if (typeof src.ms2PaneFrac === "number" && Number.isFinite(src.ms2PaneFrac)) {
     out.ms2PaneFrac = Math.min(0.7, Math.max(0.15, src.ms2PaneFrac));
   }
+  if (typeof src.smallValueDecimals === "number" && Number.isFinite(src.smallValueDecimals)) {
+    out.smallValueDecimals = Math.min(8, Math.max(1, src.smallValueDecimals));
+  }
   if (typeof src.annotationLabels === "number" && Number.isFinite(src.annotationLabels)) {
     out.annotationLabels = Math.min(MAX_SHOWN, Math.max(0, Math.round(src.annotationLabels)));
+  }
+  if (typeof src.renderDistance === "string" && RENDER_DISTANCES.some((r) => r.value === src.renderDistance)) {
+    out.renderDistance = src.renderDistance as RenderDistance;
+  }
+  if (typeof src.resolution === "string" && RESOLUTIONS.some((r) => r.value === src.resolution)) {
+    out.resolution = src.resolution as Resolution;
   }
   if (typeof src.background === "string" && /^#[0-9a-fA-F]{6}$/.test(src.background)) {
     out.background = src.background.toLowerCase();
@@ -140,4 +203,23 @@ export function settings(): AppSettings {
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
+}
+
+/** a setter for one on/off setting, for menu check items */
+export function setting(
+  key:
+    | "showGridLines"
+    | "showAxisNumbers"
+    | "showInfoPanel"
+    | "showOrientation"
+    | "wireframe"
+    | "showSmallValues"
+    | "showAnnotations"
+    | "mergeIdents"
+    | "autoAnnotations"
+    | "ms2Dots",
+) {
+  return (v: boolean): void => {
+    saveSettings({ ...settings(), [key]: v });
+  };
 }

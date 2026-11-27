@@ -1,7 +1,6 @@
 /// <reference lib="webworker" />
 // Tile fetch/decode worker (S9, B7). Never throws at message level: errors are
 // posted back with the request id.
-import { unzlibSync } from "fflate";
 import { decodeMs2BlockPeaks, decodeMs2BlockPeaksPacked } from "../format/ms2.ts";
 import {
   decodeExactTile,
@@ -10,6 +9,7 @@ import {
   decodeGridTilePacked,
 } from "../format/payloads.ts";
 import { PortSource } from "../io/ByteSource.ts";
+import { inflate, inflateKind, type InflateKind } from "./inflate.ts";
 
 export interface FetchRequest {
   id: number;
@@ -29,6 +29,7 @@ export interface FetchOk {
   kind: "grid" | "exact";
   bytes: number;
   decodeMs?: number;
+  inflate?: InflateKind; // what unpacked it
   plane?: Float32Array; // grid: 128*64, rows beyond h zero
   rowRt?: Float32Array; // grid: 64, padded
   mz?: Float64Array; // exact: CPU copy
@@ -94,7 +95,7 @@ async function readRange(
   length: number,
   source: { url: string } | { blob: Blob } | { port: true },
   ctrl: AbortController,
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   if (portSource) {
     return new Uint8Array(await portSource.read(offset, length));
   }
@@ -102,6 +103,8 @@ async function readRange(
     const resp = await fetch(source.url, {
       headers: { Range: `bytes=${offset}-${offset + length - 1}` },
       signal: ctrl.signal,
+      // through its cache, Chromium sends the range requests of one file one at a time
+      cache: "no-store",
     });
     if (resp.status !== 206) throw new Error(`HTTP ${resp.status}: server does not support range requests`);
     return new Uint8Array(await resp.arrayBuffer());
@@ -116,7 +119,7 @@ async function handleMs2Block(req: Ms2BlockRequest): Promise<Ms2BlockOk | Ms2Blo
   try {
     const ctrl = new AbortController();
     const raw0 = await readRange(req.offset, req.length, req.source, ctrl);
-    const payload = req.encoding === 0 ? raw0 : unzlibSync(raw0);
+    const payload = req.encoding === 0 ? raw0 : await inflate(raw0, req.rawLength);
     if (payload.byteLength !== req.rawLength) {
       throw new Error(`ms2block: inflated ${payload.byteLength}, expected ${req.rawLength}`);
     }
@@ -137,7 +140,7 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
     aborted.delete(req.id);
     const ctrl = new AbortController();
     abortedAbort.set(req.id, ctrl);
-    let raw: Uint8Array;
+    let raw: Uint8Array<ArrayBuffer>;
     try {
       raw = await readRange(req.offset, req.length, req.source, ctrl);
     } finally {
@@ -145,7 +148,7 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
     }
     if (aborted.has(req.id)) return { id: req.id, ok: false, err: "aborted" };
     const decodeT0 = performance.now();
-    const payload = req.encoding === 0 ? raw : unzlibSync(raw);
+    const payload = req.encoding === 0 ? raw : await inflate(raw, req.rawLength);
     if (req.kind === "grid") {
       const g = req.encoding === 2 ? decodeGridTilePacked(payload) : decodeGridTile(payload);
       const plane = new Float32Array(128 * 64);
@@ -158,6 +161,7 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
         kind: "grid",
         bytes: req.length,
         decodeMs: performance.now() - decodeT0,
+      inflate: inflateKind,
         plane,
         rowRt,
       };
@@ -222,6 +226,7 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
       kind: "exact",
       bytes: req.length,
       decodeMs: performance.now() - decodeT0,
+      inflate: inflateKind,
       mz: e.mz,
       inten: e.intensity,
       scanIds: scanIdsOut,

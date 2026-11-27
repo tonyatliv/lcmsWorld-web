@@ -715,3 +715,535 @@ dist-hosted runs share one entry per dataset.
   ranges (small_ms2's RT range is 2.4x shorter): a pose legitimately outside
   the receiving file's bbox must clamp, and the clamped pose is the correct
   result (verified in the probe: mz matched bit-exactly, rt clamped to rt_max).
+
+## 2026-11-19 — checkpoint-view fixes for MS2 (DDA/profile) builds (user report)
+
+- Reported symptom: many "checkpoint view failed: A MessagePort could not be
+  cloned because it was not transferred" banners while converting an mzML
+  with MS2 in the browser. Root cause: `Ms2BlockFetcher`'s init message
+  (io/ms2Fetch.ts) carried the read port in the payload but not in the
+  transfer list. Every checkpoint of an MS2 build therefore failed in
+  `bindMs2Fetch` (installFile and swapFile); MS1-only fixtures never reach
+  that code, which is why F12's e2e missed it. Fix: add the transfer list.
+- Decision: `setupMs2Pane` may fail while a build is in progress — the MS2
+  sections live in the provisional tail the next strip overwrites (D5), so a
+  main-thread read can catch a torn or not-yet-written block ("invalid zlib
+  data"). While `file.provisional != null` a failed MS2 index read is treated
+  as "no MS2 yet"; the swap to the finished file retries, and there real
+  errors still surface. The `void setupMs2Pane(...)` rejections otherwise
+  escaped as page errors.
+- datasetA cross-check: the browser build matches a fresh CLI build of the
+  same mzML (1570 scans, 5177 tiles, rt_max 2097.88, ~72 MB). The stored
+  `testdata/out/datasetA.lcms` (275 MB, older code) is not comparable.
+
+## 2026-11-19 — checkpoint-read tearing (datasetB "META: invalid JSON")
+
+- Confirmed user report: loading a large centroided mzML showed repeated
+  "checkpoint view failed: META: invalid JSON ...". Cause: D5 layout - the
+  provisional tail (header META/TIDX/SCAN/Directory) written at each
+  checkpoint is overwritten by the NEXT strip's payloads. An openFile reading
+  that region over the read port can catch a half-overwritten state. Two
+  handlers could also overlap (both reading different checkpoint states).
+- Fix (viewer only, no format change):
+  * buildWorker keeps a byte-capped window (64 MB / 64 entries) of the last
+    checkpoints' header (64 B) + tail bytes, keyed by header generation
+    (u32 LE @ 56). Port reads carry an optional gen; pinned reads are served
+    from that snapshot, so a reader always sees one consistent checkpoint.
+    After finish() the file is frozen: unpinned reads answer from disk with
+    gen -1 (the final header generation has no snapshot).
+  * io/ByteSource: PortSource.readGen; PinSource pins the generation of its
+    first (header) read and demands it for the rest of the open; if the pin
+    leaves the window the read fails as "the file changed while it was being
+    read" and the next checkpoint retries the whole open.
+  * main.ts: checkpoint opens are serialized (ckBusy); a checkpoint arriving
+    during an open is skipped (the next one lands 1.5 s later).
+- Banner UX: clicking the (ellipsis-truncated) banner expands it to a
+  wrapping, scrollable panel under the menu bar; the full text was already in
+  the title tooltip.
+
+## 2026-11-19 — input plugin A1: scan-stream wasm path, test placement
+
+- A1 (input plugin plan, kept outside this repository): the wasm build options gained
+  `"input": "mzml" | "scanstream"` and `"source_size"`; `WasmBuild` now holds
+  `BuildSession<Box<dyn ScanSource>, JsSink>` so both inputs share one session type.
+  Default `mzml` keeps existing behaviour byte-identical.
+- The plan suggested the equivalence test in lcms-wasm or lcms-core. Neither fits:
+  lcms-wasm has no runnable native/wasm test setup, and lcms-core tests cannot launch the
+  `lcms` binary (`CARGO_BIN_EXE_*` is only defined for the crate that declares the bin).
+  Simplest fit (rule: simplest that fits): integration test
+  `crates/lcms-cli/tests/scanstream_input.rs` builds the same stream through the wasm
+  shape — boxed `ScanSource` over a 1 KiB-chunked `Read`, `BuildSession::step(16)` loop,
+  `finish_with_sink` — and compares byte for byte with the real `lcms build -`.
+- Test data note: the synth `small` preset's jittered RTs can repeat (steps rounded to
+  0.01 s), and the builder rejects non-increasing RTs; the test stream therefore sets its
+  own strictly increasing RT spacing (3 s) and puts MS2 records +1 s after their MS1.
+
+## 2026-11-20 — index memory for very large files (step 3: no format change)
+
+- Builder: `NodeDraft.children: Vec<usize>` replaced by one flat child-id arena
+  (`child_ids: Vec<u32>`, node keeps `child_start u32` + `child_count u16`), in the
+  builder and in each parallel `SliceOutput` (rebased at merge). TIDX is encoded
+  straight into the section buffer (`format::tidx_header` + `TileRecord::encode_into`)
+  instead of building a `Vec<TileRecord>` and a Vec per record first. Output is
+  byte-identical (checked with `cmp` on small_dda, datasetA, datasetA with a
+  checkpoint every strip, datasetB centroid).
+- Viewer: `openFile` takes an optional `decodeIndex` hook for TIDX/SCAN. The viewer
+  passes `decodeIndexSectionOffThread` (io/indexDecode.ts): sections whose stored
+  bytes are >= 4 MiB inflate + decode in `workers/indexWorker.ts` and the typed arrays
+  are transferred back; smaller ones decode inline exactly as before (a worker start
+  costs more than it saves; every file we have today stays inline - datasetB non-cent's
+  TIDX is ~8 MB raw, well under 4 MiB stored).
+- Not done, on purpose: reading TIDX fields straight from the inflated buffer instead
+  of the struct-of-arrays copy. The selector and picking index the typed arrays every
+  frame (~85 sites); DataView reads would slow that for every file, and the doubled
+  memory is only transient (and now lives in the worker for large files).
+
+## 2026-11-21 — secret flight mode (seed for a game)
+
+User request: a hidden mode to fly a small plane or helicopter over the surface,
+colliding with peaks; it must not cost the normal viewer anything, else drop it.
+
+- Activation: typing `flyby` (no modifiers, not in a field) with a file open.
+  `main.ts` then `import()`s `src/flight/flight.ts`, which Vite emits as its own
+  chunk (`flight-*.js`, 18 kB / 7.9 kB gz). Nothing of it is fetched or run before.
+- Cost when unused: main chunk 198.89 -> 204.06 kB (72.68 vs 70.70 kB gz: the hook,
+  Vite's dynamic-import helper, shared exports). The modulepreload polyfill was
+  already there. Per frame: two `flight` null checks in render(). Per key: a
+  5-character buffer. No listeners, timers, GL objects or DOM while not flying.
+- Camera: the chase camera is expressed as an ordinary orbit pose (target ahead of
+  the aircraft on the eye->aircraft line, `physics.chasePose`), so the renderer,
+  tile selection, LOD, linked cameras and the info panel run unchanged. The target
+  is set unclamped while flying; Esc restores the pose saved at start
+  (`applyCamPose`, which clamps). Elevation is raised when high up so the near
+  plane (distance/100) never clips the aircraft.
+- Input: capture-phase listeners on window take only the flight keys and canvas
+  pointer/wheel events, so `camera/input.ts` is untouched; dialogs, fields and
+  menus keep their keys. All listeners are removed on exit.
+- Collisions: probe points on the airframe (gear vs body), swept along each
+  sub-step's motion, against `pick/surface.heightAt` over last frame's drawn
+  tiles - the same surface the picker reports, so collisions match what is
+  drawn. Gear-only, level, slow contact = landing (also on a peak); anything else
+  = crash, wreck, respawn ~2 s back along the path.
+- Simulation: fixed sub-steps of <= 1/60 s, up to 0.25 s per frame, so it stays
+  real-time on slow GPUs. Everything scales with the aircraft span S (+/- keys).
+- 2026-11-21, visuals and sound (user: smoother vehicles, effects, clouds, audio
+  with a toggle, light source, day/night): all inside the flight chunk
+  (now 44.8 kB / 17.2 kB gz; the main chunk is unchanged at 204.08 kB).
+  Smooth-shaded procedural meshes (lathed fuselages, NACA-section wings and
+  blades, tubes), Blinn-Phong + hemisphere ambient from the time-of-day sun.
+  N: Day / Sunset / Night, blended over 2.5 s: a multiply tint over what the
+  viewer drew plus a sky pass at the far plane (gradient, sun/moon disc, stars).
+  The surface keeps the viewer's own point light - moving it would mean
+  changing the viewer's renderer, so flight mode only tints it. Instanced
+  billboard sprites (exhaust, smoke trail T, wingtip vapour, downwash dust,
+  fire, sparks, wreck smoke, aircraft lights) and clouds (K) seeded from the
+  file's ranges, floating just above the tallest possible peak; inside one the
+  view fogs. Sound (M, remembered in localStorage) is synthesised with Web
+  Audio: engine + propeller buzz + wind, rotor thumps + turbine whine, crash,
+  landing, stall beeps; the AudioContext is closed on exit.
+- 2026-11-21, game tuning on datasetA (user: no clouds, too big/fast, flew
+  through high peaks):
+  - Collisions: point probes slipped between thin peaks (an datasetA peak is
+    far narrower in m/z than 1/8 of a wingspan). Airframe pieces (<= 1/8 span)
+    now query the tallest drawn surface in the rectangle they sweep each step
+    (`flight/collide.ts`: exact-tile points widened by the drawn minimum
+    shoulder; grid tiles as the drawn mesh through cell centres, not whole
+    cells). Gear stays point-sampled. Host gained `surfaceCtx()`; main chunk
+    +90 bytes (204.17 kB). A plane lands only near the floor; a gentle gear
+    brush on a peak top is a touch-and-go. Helicopters may land on peaks.
+  - Clouds were invisible on Windows: reversed `smoothstep` edges (undefined in
+    GLSL, 0 on Direct3D; swiftshader happened to work). Also fixed for stars.
+    Clouds now sit among the peaks (15-60 % of the tallest possible peak), 34
+    clusters.
+  - Scale: span from the data (crossing the m/z range at cruise ~40 s), cruise
+    6 spans/s (was 9), camera 14 degrees by default.
+- 2026-11-21, the ring game (user: follow a path through rings in 100 s per
+  level, each level lower and in denser scenery). `flight/game.ts` (pure,
+  unit-tested): `levelSpec(n)` (more and smaller rings, sharper turns, lower,
+  denser), `makeCourse` (chain of hops from a start of the wanted density;
+  candidates scored by density, each ring clear of the surface under it, the
+  straight line from the previous ring cleared by lifting the ring exactly),
+  `crossesRing` (segment through the ring's disc, either way), `DensityMap`
+  (from the tile index alone: leaf tiles weighted by their tallest peak's
+  height, so small, tall tiles = busy scenery; point counts favoured noise).
+  Heights for generation come from the finest drawn tile, else the always
+  resident root grids (cell = max of its points); while flying, the next two
+  rings are re-checked against finer tiles and lifted smoothly, never lowered.
+  Crash: back at the last ring passed; time up: the same course again (same
+  seed), the level's points taken back. All tuning in `GAME`/`levelSpec`.
+  Flight chunk 58.6 kB / 22.8 kB gz; main chunk unchanged (204.17 kB).
+- 2026-11-21, game feedback round 2:
+  - Grid lines through clouds: the viewer's grid-line blend writes alpha < 1
+    into the canvas, so the page showed through the line pixels, which read as
+    lines drawn over the clouds. Flight now resets the canvas alpha to 1 after
+    its own drawing (colour untouched); the viewer itself is unchanged.
+  - Aircraft ~1/3 smaller (crossing the m/z range at cruise ~60 s) and more
+    agile: roll 70 deg at 4 rad/s, pitch 1.6 rad/s, turn 2.3 rad/s; camera
+    follows turns faster.
+  - Levels start among the peaks (altFrac 0.12 -> 0), density target from the
+    50th percentile, turns at most 60 deg, shorter hops, height changes
+    (random lift above the lowest clear height, slope-limited), rings upright
+    (normal horizontal), courses never cross themselves or pass near an
+    earlier ring; heading for an edge only turns towards the middle.
+  - Density map from the root grids' heights (cells >= 5 % of the tallest
+    peak, weighted by height): the tile-size measure tracked point counts.
+  - Only the next three rings are drawn (fading), dots to the next and the one
+    after, and a light beacon rises above the next ring.
+  - Direction arrow by bearing from the heading (left/right edge, tilted by the
+    climb; straight ahead off screen: top/bottom; behind: a turn-round sign),
+    not by projection (which pointed up for rings behind).
+- 2026-11-21, game round 3 (user: levels 1-6 never near the data; level 2 a
+  gentle introduction, then a gradual ramp; rings must be generated in real
+  time from the loaded file):
+  - Real-time courses: `CourseBuilder` places one ring at a time, just ahead
+    (the next two), from the tiles loaded then; the start comes from the whole
+    file's overview (root grids: a spot with many tall cells within ~36 spans,
+    heading into them). Planning the whole course up front used coarse root
+    tiles, which smear a narrow peak over a wide cell, so rings were planned
+    over or away from the real peaks.
+  - Peak-seeking: each new ring scans the loaded surface ahead (maxInRect over
+    1.5-2 span cells, ~36 spans) for tall spots; candidates are gates (midway
+    between two tall peaks a ring's width plus a few spans apart, facing across
+    the gap, approachable within 50 deg), spots just beside a tall peak, and
+    random hops leaning towards the peaks ahead. Scored by how far the surface
+    close beside the ring and the hop's middle rises above them, minus a high
+    surface underneath (valleys, not perches).
+  - The next three rings are re-fitted (up or down) as finer tiles arrive,
+    keeping each ring's designed height variation and the clear line from the
+    previous one.
+  - Level table: level 1 warm-up; level 2 gentle (interest 1.3, turns 30 deg);
+    from level 3 a ramp (interest +0.45, turns +6 deg, denser, lower, smaller
+    rings, shorter hops per level).
+  - Measured in flight on datasetA (debug hook `probe`, rings with a peak at
+    least 3 spans taller within ~4 spans): before 0-1 of 6 at levels 2-6;
+    after, level 3: 3 of 7 (two of them gates between 61- and 15-span peaks);
+    level 2 opens with a gate between 37-span peaks. datasetA's tall peaks
+    are sparse at this scale, so some hops still cross open ground.
+- 2026-11-21, game round 4: early levels change height gently (largest step
+  between rings: 2.5 spans at level 1, 3 at level 2, +1.5 per level after,
+  capped at 15; bigger steps cost 3+ in the score, re-fitting keeps within the
+  step unless the surface forces a rise). Before level 8 clouds are moved out
+  of the way (user's suggestion): any puff near a new hop or a re-fitted ring
+  drifts up until its bottom clears the hop by a few spans; the generator can
+  also avoid clouds itself (CourseEnv.inCloud, used by tests, not by the game).
+  Measured on datasetA: no ring in cloud at levels 1-3; steps 0-3.7 spans,
+  except one forced rise of 18.5 at level 3 (a peak found under the ring when
+  finer tiles arrived).
+
+## 2026-11-21 — hidden input plugins (unlock word)
+
+- User: a plugin still being tested can be hidden until someone types a word
+  (server-side loading unaffected). Kept vendor-neutral: the manifest entry may carry an optional `unlock` word
+  (3-32 lowercase letters; anything else rejects the entry, as for other
+  keys). Such an entry is treated as not installed (no Plugins menu, no
+  extensions in the file input or the drop/Open routing, not in About) until
+  the word is typed outside a text field; then it appears for the rest of the
+  tab session (sessionStorage). The word lives only in the deployed
+  manifest (viewer/plugins-local/, gitignored; server-bundle/ and
+  client-bundle/ copies updated); the repository names no vendor. Main chunk
+  +0.7 kB.
+- 2026-11-22, game round 5 (user): rings never move once placed (a ring
+  jumping up as you approach is unfair). Placement measures grid tiles by
+  whole cells (`maxInRect(..., cells = true)`: each cell is the tallest point
+  in it), never lower than finer tiles will show, so no re-fit is needed;
+  the re-fit code is gone. The first ring is placed when the level is set
+  up, the start is at its height (the line to it is clear either way) and
+  faces it on levels 1-2; later levels start turned up to 20 deg away
+  (seeded), the ring still on screen (checked at levels 1, 4, 7). Ring
+  collection is generous: within the radius plus 0.6 span (`RING_MARGIN`)
+  through the plane, or 0.6 span from the rim when clipping it from outside.
+  Logo: pale blue (#d6e9f8) background instead of black (all three copies).
+- 2026-11-22: ring placement no longer stutters. Placing a ring (scan of ~1000
+  area queries for peaks, gates, candidates) took up to 33 ms on datasetA, all
+  in the frame that passed a ring. `CourseBuilder.steps()` is a generator that
+  pauses every few queries; the game runs it 3 ms per frame (`GEN_BUDGET_MS`)
+  while the ring is still two ahead. Measured: at most 5.4 ms in any frame,
+  ~7 frames per ring (on the test VM). `next()` runs the same steps at once
+  (tests check both give the same rings). The first ring of a level is still
+  placed at once, at level start.
+- 2026-11-22, efficiency check (user's datasetB_raw.lcms, profile data,
+  333 M points). JavaScript per frame while playing, measured with temporary
+  timers (removed): flight step 24.3 -> 5.8 ms average (worst 45 -> 15.5),
+  collisions 14.1 -> 1.2 ms, viewer render 6.1 -> 3.5 ms, worst ring-placement
+  frame 25.6 -> 8.5 ms. Changes:
+  - Collisions once per frame, sweeping the frame's motion (were per 1/60 s
+    physics step: a slow frame made the next one do more work). Particles and
+    debris once per frame.
+  - Area queries: a 64x64 lookup grid of drawn tiles (built per batch) instead
+    of scanning the draw list; exact tiles keep the maximum of each block of 32
+    points (cached per tile) and skip blocks that cannot beat the best so far
+    (unit test against brute force).
+  - Ring placement pauses every 4 surface queries / every candidate.
+  - Sprite sort without per-frame allocation.
+  - While flying the viewer skips the cursor pick, the (hidden) axis labels and
+    the save-view timer, and refreshes the info panel 4 times a second; one
+    `flight` check each, nothing when not flying.
+  - F toggles a read-out (frame rate, flight / draw / viewer JavaScript ms,
+    drawn tiles, particles, sprites) for checking on a real GPU.
+- 2026-11-22, HUD: small panels at the edges (status top left, clock top right,
+  instruments bottom left, H help card in the middle only on request); while
+  flying the axis numbers, precursor markers (main.ts: `&& !flight`),
+  orientation marker and touch drag button are hidden, restored on exit.
+- 2026-11-22, ring height steps are a hard limit (2.5 spans at level 1, 3 at
+  level 2, +1 per level to 8); over it only the gentlest climb up to 2.5x, a
+  turn, or the course ends early (user: a ring that took a minute of
+  climbing at level 8).
+- 2026-11-22: HUD fields have fixed widths (monospace, padded), so the panels
+  no longer change size as values change ('below' switching between "-" and a
+  number). With collisions once per frame, a slow frame could leave the gear a
+  fraction of a span into the ground and the body just above it touching too,
+  turning a gentle landing into a crash: gear in by less than a span is now
+  settled first (aircraft lifted onto it) and the contact checked again. The
+  aircraft holds still while a level is not in play (countdown, time up,
+  complete); it used to fly on unattended and crash, hiding "Time up".
+  Checks: vitest 295, lint, build; e2e flight 3/3.
+- 2026-11-22, phones showed no surface at livplay.uk/lcms (tiles: resident 0,
+  in flight 3, queued 5; desktop fine). Cause (checked with curl, user's OK):
+  the host's front-end nginx cache answered a plain GET for
+  assets/tileWorker-fAUUG3xs.js with a stored `304 Not Modified` and no body
+  (the same URL with any query string: 200, identical to the bundle's file).
+  Browsers with a cached copy cope; new visitors (phones, a fresh Firefox) got
+  an empty worker that could not start. The bundle's .htaccess had invited
+  shared caching (`Cache-Control: public, max-age=31536000, immutable`); it is
+  now `private` (browsers still cache the content-hashed files). The stored
+  entry has to be purged on the host. Also: tile-worker start/crash errors
+  were swallowed (`w.onerror = () => {}`), leaving tiles waiting forever with
+  nothing said; they are now reported in the message bar
+  (TileLoader.onWorkerError), and a GL failure to allocate the grid texture
+  array or to build the surface renderers is reported instead of thrown away.
+- 2026-11-22: a level fails at 3 crashes (GAME.maxCrashes; retried like a
+  time-up); levels after 10 lose 5 s each (levelTime, never under 50 s); after
+  a level is complete the aircraft flies on and crashes are not counted.
+- 2026-11-22 (user): a plugin and a hidden test variant of it may serve the same
+  extension. Unlocked plugins are listed first, so they take over their file types
+  (the viewer routes a file to the first enabled plugin for its extension).
+
+## 2026-11-23 — axis grid step, missing-file message, unlock word (user fixes)
+
+- Grid step no longer floored at visible-span/99 (FIX3's "max 100 lines per
+  axis"). Below ~22.5° elevation the horizon is on screen, the visible region
+  runs to the far data edge, and that floor made the step ~20x coarser than the
+  30 px-at-target rule asks for: a one-degree elevation change made the grid
+  sparse, and with few lines reaching the bottom border the m/z numbers rose up
+  the screen or vanished. The line count is now bounded at 1001 per axis by
+  keeping the lines nearest the camera (user: start at the bottom of the
+  screen and stop drawing at the top): a contiguous run around the eye's own
+  coordinate on that axis, slid to stay inside the visible region. A step whose test point lands behind the camera counts as wide
+  enough (was 0 px, which fell back to the coarsest step).
+- HttpRangeSource: a 200 answer with `Content-Type: text/html` is reported as
+  "file not found" (static hosts and `vite preview` serve the app page for a
+  missing path); 404/410 are reported as "file not found" too. A 200 with any
+  other type is still "server does not support range requests".
+- Grid step measured as if the camera were no lower than 25° (user: the grid
+  still thinned as the elevation dropped). At a shallow angle the lines that
+  run across the view are squashed at the target, so the 30 px rule picked a
+  step growing ~1/sin(elevation); below 25° the step now stays what it is at
+  25°. Unchanged above 25°.
+- Info panel Cursor section: always five single-line rows (blank rows where a
+  value does not apply; long values end in an ellipsis with the full text as a
+  tooltip), so its height no longer changes with the pick (user). The grid-pick
+  note is shortened to "approximate (zoom in)".
+- Axis number chain: of the edges at least two lines reach, the one lowest on
+  screen (nearest the camera) is used; before, the edge most lines reached.
+  Looking along an axis, its far lines are packed tight, so more of them ended
+  on the far data edge than crossed the window border near the camera, and the
+  numbers sat on a row near the horizon with the data filling the bottom of the
+  window (user; found by a random view search). Hysteresis: the previous chain
+  is kept while it is within 40 px of the lowest.
+- Diagnostics shows a copyable `view: {...}` JSON line (camera, target, view
+  bbox, stretch, canvas size) so a reported axis layout can be reproduced.
+
+## 2026-11-23 — flight mode fixes (user)
+
+- Ring game: a level never has fewer rings than it asks for. When no new
+  position works at all (not even the quiet escape spot), the next ring re-uses
+  the first ring's position (the next ring's, if the aircraft is at the first),
+  lifted if the straight line to it would clip the surface; with no ring yet, a
+  short hop from the start towards the middle. Such rings carry
+  `why.reused`; course-quality tests (crossings, turn limit, peaks nearby)
+  leave them out.
+- Free flight start and free-flight respawn: the height is raised above the
+  tallest surface (cell maxima) in a corridor 6 s ahead at cruise, ±3 spans
+  wide, plus 3 spans, so the aircraft does not fly straight into a peak.
+- Flight markers (user): edge numbers moved too fast in flight (tried, then
+  dropped; #axes stays hidden while flying). Instead, markers fixed in the
+  scenery: a lattice of round m/z and time steps about 30 wingspans apart
+  (5 s at cruise), chosen from the flight scale only, so the gaps never depend
+  on the viewpoint and nothing jumps when circling. Each "m/z / min" label lies
+  flat just above height 0, 12 spans across, in one fixed orientation (reads
+  normally looking towards lower time; upside down the other way - user: no
+  quarter-turn flips). Drawn in GL (flight/marks.ts: a text atlas, quads with
+  the depth test on and no depth writes, after the sky and before the
+  aircraft), so the terrain and the aircraft hide them (a DOM overlay sat on
+  top of the plane). The nearest 40 in view within 170 spans, warm grey,
+  fainter with distance (a fade-out near the camera was tried and dropped, user).
+- Flight particles: wingtip vapour and engine exhaust (plane and helicopter)
+  emit from both sides on each tick, at half the rate per side. They picked the
+  side from the loop counter (`i % 2`), but at these rates one particle is due a
+  frame, so every one came off the same side (user: the trail only came off the
+  left wing whichever way the plane banked).
+- View controls, stretch sliders (user: they could not return to x1 - 200
+  steps of 0.1 on a 150 px track skipped it; then a snap zone lost the values
+  near x1): the slider position p in [-1, 1] maps to the setting 10 p |p|, so a
+  pixel near x1 is under 1 % (x1.007, x1.016, ...) and ~0.3 at the ends; the
+  stored setting and the keyboard steps are unchanged. A drag within 1 % of
+  the range of x1 (about one pixel) snaps to it, and a double-click resets it.
+  Menu slider items take an optional `home`.
+- Tile cache eviction (user: some tiles stayed at low resolution in flight):
+  once 2,048 grid layers were in use, nothing could be freed. B7 only evicts
+  tiles with no resident children, and exact tiles were skipped while the exact
+  budget had room, so old exact tiles pinned their grid parents, which pinned
+  the grandparents, and so on; every new grid tile was fetched, dropped and
+  retried after 2 s. `Cache.evict` now frees an old grid tile whose only
+  resident children are old exact tiles together with those children (children
+  first). Simulated flight over datasetB_raw.lcms with the real selector
+  and cache, 90 s: before, all ~1,900 unused grid tiles pinned and up to 2,387
+  installs dropped; after, 0 dropped in 180 s. The selector's 70 % budget never
+  blocked a refinement in either, so distant on-screen tiles were not the cause.
+- 2026-11-25, rings too high, some above the altitude ceiling (user: even at
+  level 2). A re-used position (nowhere new to go) was lifted until the straight
+  line to it was clear, with no limit: a peak just after the previous ring, over
+  a long hop, lifts it hundreds of spans. Also the course allowed rings up to
+  1.6 maxH + 3 R while the aircraft stops at 1.5 maxH. Now one
+  `flightCeiling(maxH, S)` (game.ts) serves both; every way of placing a ring
+  keeps all of it, and a span, below that (`ringCeiling`). A re-used position is
+  the first earlier ring (or the start) whose line is clear within the level's
+  height step (then 2.5x it); failing that, back to the ring before, the way the
+  aircraft came. The aircraft's ceiling is also never below the next ring, in
+  case the size or height settings change mid-level. Courses simulated on
+  datasetB_raw.lcms (real tiles), highest ring before -> after, spans
+  (ceiling 107): level 2 192 -> 14 (90 % of rings under 9), level 2 at gain 20
+  355 -> 25, level 6 617 -> 17; rings over the step limit 24 of 480 -> 0.
+- 2026-11-25, level ramp (user: early levels reasonably high with little
+  variation, later ones lower with more extreme variation). It was front-loaded:
+  nearly all the drop was from level 1 to 2, and the growing random lift then
+  kept the average flat. The level minimum now falls over levels 1-6 (0.12, 0.1,
+  0.08, 0.06, 0.035, 0 of the tallest peak); the lift grows to level 12 (2 to
+  10 spans) and is skewed low (`liftSkew`): mostly low rings with the odd high
+  one; the slope limit grows to 0.6. The height step limit is unchanged.
+  Simulated on datasetB_raw.lcms, mean ring height in spans at levels 1, 2,
+  3, 4, 5, 6, 8, 10: 9.6 6.5 5.9 6.5 6.5 6.7 6.4 5.9 before, 9.6 8.4 7.3 6.5
+  6.0 5.9 5.6 5.0 after; mean change from ring to ring 0.8 to 2.1 before, 0.8 to
+  2.3 after (level 12: 2.5). No ring above the ceiling.
+- 2026-11-25, tile size measure (user: a low-detail block mid-screen, looking along
+  m/z at a low angle). `cellPx` was the average cell along the tile's mid-lines. In
+  a tile running away from the camera the near end is many times larger: on
+  datasetB_raw.lcms a level 7 tile with 11.8 x 7.4 px cells at the screen
+  centre was rated 2.2 px (limit 3) and never refined, between level 10-13
+  neighbours. The measure is now the largest cell inside the view
+  (`visibleCellPx`: local size at the corners of the tile's ground clipped to the
+  view, or of its box when no ground shows). This replaces the mid-line measure of
+  PLAN_FIX4 H2; threshold, hysteresis and budgets are unchanged. Largest drawn cell
+  over 8 views at detail 5: up to 13.4 px before, at most 2.9 after. Grid tiles
+  needed, before -> after: reported view 258 -> 334, distance 1 72 -> 138, distance
+  0.3 649 -> 658, opening view 8 -> 8.
+- The same measure sets the load order, so tiles reaching behind the camera no
+  longer get priority 1e9 (fetched before everything else, unordered, even when
+  nothing of them showed); `focusWeight` uses the part in front of the camera.
+- 2026-11-25, rings alternating between two positions (user: guessed that the next
+  ring could not be placed). It could not, but not for want of a clear line: nearly
+  every rejection was "crosses the course". Two faults. (1) A hop must stay 3 R + 2
+  spans from earlier rings; hops to peaks can be shorter (0.5 hopMin), so the ring
+  before the last was within that of the hop's start and ruled out every hop; a
+  re-used position has an earlier ring exactly at it, so one re-use forced the
+  next. A ring beside the hop's start no longer counts, though the new ring itself
+  must be clear of it (`brushes`). (2) The escape ring (quietCandidate) was checked
+  against the ring it starts from, distance 0, so it never worked (81 of 81 tries).
+  Also, when boxed in, the rules give way one at a time before anything is re-used:
+  after level 3 the line may be blocked (its first 5 and last 3 spans are clear,
+  a hopMax hop is tried first: room to go round), then the course may cross itself (never
+  a ring on an earlier one), then both. A re-used position is the one used longest ago.
+  Courses on datasetB_raw.lcms (real tiles, 20 each), re-used rings at levels
+  2, 3, 4, 6, 8, 10: 6, 8, 20, 18, 22, 29 % before, 0 after; a ring back where it was
+  two rings ago (position, within 2 R): level 10 15.4 -> 0 %, level 8 9.6 -> 0, level
+  4 8.5 -> 0. No line was blocked in those courses (the case is rare); 1 % of rings
+  at level 10 cross. Mean ring height and steps are unchanged.
+- 2026-11-25, `select()` cost. The size measure above (`visibleCellPx`) clipped with
+  arrays and made select 2.4 to 4.5 x slower. It now uses reused buffers and clips only
+  what needs it, and the frustum test no longer normalises the planes again for every
+  tile (only the sign matters). Same result (200 random views). Median ms on
+  datasetB_raw.lcms, moving camera, before the measure / as committed / now: flight
+  0.51 / 1.40 / 0.52, orbit 0.94 / 2.53 / 1.21, pan 1.19 / 2.19 / 1.05; detail 10: orbit
+  1.56 / 3.96 / 1.84.
+- `SizeCache`: tile sizes are kept while the view stays the same (exact; nothing is
+  measured twice). Tried and removed: in a moving view, measuring only one tile in N each
+  frame (user: odd/even, or mod 4) and reusing sizes up to N - 1 frames old. By eye 1 in 4
+  showed no problem, but it saved little: the rest of select (on-screen test, tree walk,
+  sort) is a fixed 0.3 to 0.4 ms, and 31 to 47 % of tiles still had to be measured (those
+  reaching the camera or with no ground in view, or the worst cell was over 1,000 px).
+  Saved at 1 in 4, median ms: desktop 0.14 to 0.25, phone-sized views 0.04 to 0.10 (a
+  phone needs a quarter to a third of the tiles). It also needed jump detection and a
+  settling frame.
+- 2026-11-25, the end of a drag opened the MS2 window (user). A click was told from a drag
+  by the distance from press to release; under pointer lock (taken for every drag, never
+  in the e2e run) clientX/Y do not move, so any drag shorter than 400 ms was a click. It is
+  now the farthest the press got from where it began, from the movement events. A
+  cancelled press is not a click either.
+- 2026-11-25, a click's duration is the time between the events (timeStamp), not between
+  their handling: on a slow frame a quick click counted as a long one and picked nothing.
+- 2026-11-25, spectrum pane (user): the overlay and the merged view have one m/z range, that
+  of every selected spectrum (`commonMzRange`). The overlay draws at most 8 of them and the
+  merged view all, and each took its range from what it drew. Heights: as before.
+- 2026-11-25, refine limit 15 -> 18 px at detail 1 (3.6 px at detail 5; user's choice). The
+  largest cell reads about 30 % above the old average, so at the same limit views refined
+  further: over 16 views on datasetB_raw.lcms, before the measure / limit 15 / limit
+  18: 5,717 / 6,235 / 4,918 tiles loaded, 9.9 / 11.2 / 7.8 M exact points drawn, worst
+  cell 17.3 / 2.9 / 3.5 px. Found by e2e: small_ms2.lcms at 983 x 692 drew 384 k points at
+  the opening view (70 k before), so slow in software rendering that the click tests in
+  `v3` and `v4` failed from 1b60389 on (they pass at 73dd1e3, and at 18). They had been put
+  down to known flakiness; they were not flaky.
+- 2026-11-25, flight (user): the last ring of a level is chequered black and white, thicker and
+  unlit (a green glow was tried and looked poor), with a white beam. After a level the
+  aircraft does one barrel roll in 1.5 s, drawn only (with its shadow, lights and smoke):
+  flying, collisions and the camera use the real attitude. Not on the ground.
+- 2026-11-25, the mouse in flight (user): while a button is held on the view, moving it pushes
+  a virtual stick that centres itself (260 px from the middle to the stop, springing back
+  63 % in 0.35 s), used as the arrow keys are. The cursor is hidden and locked meanwhile, as
+  when dragging in the normal view. A key held takes its axis over. Tried before and dropped:
+  steering towards the pointer's place (switched on by a click), movement as a whole key
+  press (too sensitive), and movement speed as the key (jittery).
+- 2026-11-25, see-through rings are drawn depth first (`solid`): their unsorted far side showed
+  over their near side, plainly so on the chequered one.
+- 2026-11-25, tile loading: tiles and MS2 blocks are unpacked with the browser's own
+  DecompressionStream (2.8 to 3.0 x faster than fflate in Chromium, 400 real tiles), fflate
+  where it is missing (silent, shown in Diagnostics; user). A tile must now unpack to its
+  stated length. Each of the 3 workers holds up to two requests, so 6 are on the way (the
+  limit in PLAN.md B7). That alone changed nothing over HTTP: Chromium sends range requests
+  of one URL one at a time through its cache (measured at the server: 1 at once, before and
+  after), so tiles are now fetched with `cache: "no-store"` (6 at once). Cost: tiles are not
+  kept in the browser's cache, so a reload fetches them again. 558 tiles of
+  datasetB_raw.lcms in the viewer (headless Chromium, drawing stubbed): no delay 2.5 ->
+  1.0 s; 20 ms and 50 MB/s 12.0 -> 2.6 s; 60 ms and 10 MB/s 34.6 -> 6.3 s. Not measured in
+  Firefox or Safari.
+- 2026-11-26, refine limit 18 -> 20 (user: "a bit less detail"; also the limit at which the
+  click tests in `v3` and `v4` pass reliably in software rendering).
+- 2026-11-26, render distance and resolution, for phones and low-power graphics (user: choppy
+  on mobile at shallow angles). View > Render distance: beyond `detail` camera distances tiles
+  must be blockier before they are refined (by the square of how much further), and nothing
+  beyond `draw` is drawn or fetched: full (none), long 12, medium 6, short 3 / draw 8;
+  automatic is short on touch screens, medium elsewhere. On a desktop-sized view (datasetB, close
+  in at a shallow angle) it halves the points drawn (2.19 -> 1.12 M at medium); on
+  phone-sized views it does little (380 k -> 380 k at elevation 0.15): there the costly tiles
+  are near. So View > Resolution as well: canvas pixels per CSS pixel, full (the screen's own,
+  2 to 3 on phones), standard (at most 1), low (0.6); automatic is standard on touch screens.
+  Not measured on a phone: which helps more there is for the user to judge.
+
+## 2026-11-27 — PLAN_ORGANIZE O4b/O4c: where `mzml.rs` and `builder.rs` are cut
+
+- `mzml.rs` -> `mzml/mod.rs` + `mzml/numpress.rs` + `mzml/tests.rs`. The plan suggested four
+  parts (XML event loop, binary arrays, MS2/precursor, metadata), but `impl MzmlReader` is one
+  state machine (~440 lines) whose event arms set the array, MS2 and metadata state together;
+  cutting it would make a reader follow one parse across three files (PLAN_ORGANIZE Part 0.8).
+  The MS-Numpress decoders (`NumpressKind`, `numpress_from_*`, `decode_numpress*`, the
+  half-byte reader; ~200 lines) are a self-contained codec with their own spec, so they get
+  their own file. Base64/zlib array decoding (`finish_array`) stays with the reader that
+  calls it.
+- `builder.rs`: as the plan says, one file per existing `impl Builder` block, with the
+  plan's `core.rs` named `intake.rs` (a module named `core` would shadow the `core` crate
+  inside `builder/`): `intake.rs` construction and MS1 intake, `strips.rs`
+  strips/roots/tail (+ `root_hi`, only it uses it), `ms2.rs` MS2 store; `slice.rs`
+  (`SliceCtx`, `build_slice`, payload helpers); types/traits/`BuildSession`/`build` and the
+  two public helpers `normalize_ms1_key`/`classify_ms2` (which sat below the old
+  `// --- Tests ---` marker) in `mod.rs`. 16 methods/functions called across files and the
+  two slice structs became `pub(super)`; `Builder` fields needed nothing (child modules see
+  their parent's private fields).

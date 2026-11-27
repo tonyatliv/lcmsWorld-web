@@ -3,6 +3,12 @@ import type { ByteSource } from "../io/ByteSource.ts";
 import { crc32 } from "./crc32.ts";
 import { decodeDir, type DirEntry } from "./dir.ts";
 import {
+  decodeIndexSectionInline,
+  inflateSection,
+  type IndexSectionDecoder,
+  type IndexTag,
+} from "./indexSection.ts";
+import {
   decodeHeader,
   ENCODING_PACK,
   ENCODING_RAW,
@@ -26,8 +32,8 @@ import {
   type Ms2Spectrum,
 } from "./ms2.ts";
 import { decodeMeta, type Meta } from "./meta.ts";
-import { decodeScans, type ScanTable } from "./scans.ts";
-import { decodeTidx, type TileIndex } from "./tidx.ts";
+import type { ScanTable } from "./scans.ts";
+import type { TileIndex } from "./tidx.ts";
 import { FormatError } from "./header.ts";
 
 /** An opened .lcms file: header, directory, META, TIDX and SCAN in memory. */
@@ -77,6 +83,12 @@ const MS2_BLOCK_CACHE_SIZE = 8;
 export interface OpenOptions {
   /** F12/D5: accept a checkpoint file (build flag clear, provisional META). */
   allowIncomplete?: boolean;
+  /**
+   * How TIDX and SCAN are inflated and decoded. Default: on the calling thread.
+   * The viewer passes `decodeIndexSectionOffThread` (io/indexDecode.ts) so very
+   * large indexes decode in a worker.
+   */
+  decodeIndex?: IndexSectionDecoder;
 }
 
 /** 1.3: minor-2 directory CRC mismatch -> reload from the header, at most 3 retries. */
@@ -173,22 +185,30 @@ async function readMs2Spectrum(
 
 export async function openFile(source: ByteSource, opts: OpenOptions = {}): Promise<LcmsFile> {
   const { header, dir } = await readHeaderAndDir(source, opts.allowIncomplete ?? false);
-  const section = async (tag: string): Promise<ArrayBuffer> => {
+  const entry = (tag: string): DirEntry => {
     const e = dir.find((d) => d.tag === tag);
     if (!e) throw new FormatError(`section ${tag} missing from the directory`);
+    return e;
+  };
+  const section = async (tag: string): Promise<ArrayBuffer> => {
+    const e = entry(tag);
     const stored = await source.read(e.offset, e.length);
-    if (e.encoding === ENCODING_ZLIB) {
-      const out = unzlibSync(new Uint8Array(stored));
-      if (out.byteLength !== e.rawLength) {
-        throw new FormatError(`section ${tag}: inflated ${out.byteLength}, expected ${e.rawLength}`);
-      }
-      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-    }
-    return stored;
+    return inflateSection(tag, stored, e.encoding, e.rawLength);
+  };
+  const decodeIndex = opts.decodeIndex ?? decodeIndexSectionInline;
+  const indexSection = async (tag: IndexTag) => {
+    const e = entry(tag);
+    const stored = await source.read(e.offset, e.length);
+    return decodeIndex({ tag, stored, encoding: e.encoding, rawLength: e.rawLength });
   };
   const meta = decodeMeta(await section("META"));
-  const tidx = decodeTidx(await section("TIDX"));
-  const scans = decodeScans(await section("SCAN"));
+  const tidxSec = await indexSection("TIDX");
+  const scanSec = await indexSection("SCAN");
+  if (tidxSec.tag !== "TIDX" || scanSec.tag !== "SCAN") {
+    throw new FormatError("index decoder returned the wrong section");
+  }
+  const tidx: TileIndex = tidxSec.tidx;
+  const scans: ScanTable = scanSec.scans;
   if (scans.scanCount !== meta.scan_count) {
     throw new FormatError(`SCAN table ${scans.scanCount} != META scan_count ${meta.scan_count}`);
   }

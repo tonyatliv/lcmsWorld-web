@@ -27,7 +27,8 @@ uniform float uWorldPerSec;  // world units per second
 uniform ivec2 uSize;         // tile w,h
 uniform int uLayer;
 uniform float uExtent;       // tile time extent in world units (rt_max - rt_min)
-uniform float uShowSmall;    // F9: draw lines whose top is below 0.2% of the height scale
+uniform float uShowSmall;    // F9: draw lines whose top is below the small-value cutoff
+uniform float uSmallCutoff;  // lines are left off below this fraction of the height scale
 uniform float uFade;         // F9: wireframe line fade for this tile (0..1)
 // globals
 uniform sampler2DArray uGrid;
@@ -50,7 +51,7 @@ void main() {
   else if (aMesh.y >= float(uSize.y - 1)) z = uExtent;
   else z = texelFetch(uRowRt, ivec2(row, uLayer), 0).r * uWorldPerSec;
   float t = heightT(texelFetch(uGrid, ivec3(col, row, uLayer), 0).r);
-  if (uLine > 0.5 && uShowSmall < 0.5 && t < ${WIREFRAME_CONFIG.smallCutoff.toExponential(3)}) {
+  if (uLine > 0.5 && uShowSmall < 0.5 && t < uSmallCutoff) {
     // not off-screen: a line to a vertex parked outside the clip box is
     // clipped to the screen edge, which paints long straight lines over the
     // picture. Stay at the vertex's ground position and fade to 0 instead, so
@@ -115,7 +116,7 @@ export class GridRenderer {
       "uVP", "uOrigin", "uCellX", "uWorldPerSec", "uSize", "uLayer", "uExtent",
       "uGrid", "uRowRt", "uGain", "uClampN", "uTClampN", "uMode",
       "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting",
-      "uLine", "uShowSmall", "uFade", "uMixBlack", "uUseFade",
+      "uLine", "uShowSmall", "uSmallCutoff", "uFade", "uMixBlack", "uUseFade",
       "uClip", "uUseClip",
     ];
     for (const name of UNIS) this.u[name] = gl.getUniformLocation(this.program, name);
@@ -196,7 +197,16 @@ export class GridRenderer {
     const gl = this.gl;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    // drop any earlier error, so the check below is about this allocation only
+    while (gl.getError() !== gl.NO_ERROR) { /* clear */ }
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R32F, GRID_W, GRID_H, this.layers);
+    // phone GPUs can refuse this one large block (GL_OUT_OF_MEMORY) without throwing;
+    // every tile upload would then fail silently and no surface would be drawn
+    const storageErr = gl.getError();
+    if (storageErr !== gl.NO_ERROR) {
+      const mb = (GRID_W * GRID_H * 4 * this.layers) / 2 ** 20;
+      throw new Error(`grid texture: the GPU could not allocate ${this.layers} layers of ${GRID_W}x${GRID_H} R32F (${mb.toFixed(0)} MB), GL error 0x${storageErr.toString(16)}`);
+    }
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     return tex;
@@ -397,6 +407,7 @@ export class GridRenderer {
     gl.uniform3f(u.uEyePos, lighting.eyePos[0], lighting.eyePos[1], lighting.eyePos[2]);
     gl.uniform1f(u.uLightGain, lighting.gain);
     gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
+    gl.uniform1f(u.uSmallCutoff, ui.smallCutoff);
   }
 
   /** Shared GPU state for other programs that reuse the ramp texture. */
@@ -412,6 +423,7 @@ export interface GridUniforms {
   intensityMax: number;
   sy: number;
   flatLighting: boolean;
+  smallCutoff: number; // wireframe: lines off below this fraction of the height scale
 }
 
 export interface GridDrawInfo {

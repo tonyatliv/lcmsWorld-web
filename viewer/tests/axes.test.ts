@@ -39,6 +39,92 @@ function project(cam: OrbitCamera, mz: number, rt: number): [number, number] {
 
 describe("layoutAxes", () => {
   beforeEach(() => resetAxesState());
+  it("looking along m/z with the data filling the bottom: m/z numbers stay low, not on the far data edge", () => {
+    // found by a random view search: the far m/z lines (packed tight) reached
+    // the far time edge in greater numbers than the near ones crossed the
+    // window border, so the numbers sat on a row near the horizon (y ~ 257)
+    const m = { ...meta, mz_min: 100, mz_max: 2000, rt_min: 0, rt_max: 3600 } as Meta;
+    const cam = new OrbitCamera();
+    cam.setDistance(0.0394);
+    cam.setAzimuth(1.59);
+    cam.setElevation((8.8 * Math.PI) / 180);
+    const w = 1400;
+    const h = 800;
+    const inp: AxesInput = {
+      meta: m,
+      camera: cam,
+      transform: makeTransform(m, 0, 0),
+      target: { mz: 1588, rt: 1639 },
+      vp: cam.viewProjection(w, h) as unknown as Float32Array,
+      viewW: w,
+      viewH: h,
+    };
+    layoutAxes(inp);
+    const mz = layoutAxes(inp).labels.filter((l) => l.axis === "mz");
+    expect(mz.length).toBeGreaterThanOrEqual(2);
+    expect(Math.max(...mz.map((l) => l.y))).toBeGreaterThan(h * 0.75);
+    expect(mz[0].edge === "left" || mz[0].edge === "right").toBe(true);
+  });
+
+  it("below 25 degrees the grid step no longer changes with elevation", () => {
+    const stepsAt = (deg: number): [number, number] => {
+      resetAxesState();
+      const cam = new OrbitCamera();
+      cam.setDistance(0.1);
+      cam.setElevation((deg * Math.PI) / 180);
+      const lay = layoutAxes(input(cam));
+      return [lay.mzLines[1] - lay.mzLines[0], lay.rtLines[1] - lay.rtLines[0]];
+    };
+    const at25 = stepsAt(25);
+    for (const deg of [20, 12, 8, 5, 3, 2]) {
+      const s = stepsAt(deg);
+      expect(s[0]).toBeCloseTo(at25[0], 9);
+      expect(s[1]).toBeCloseTo(at25[1], 9);
+    }
+  });
+
+  it("too many grid lines: the ones nearest the camera (bottom of the screen) are kept, the far ones dropped", () => {
+    const cam = new OrbitCamera();
+    cam.setDistance(0.001);
+    cam.setAzimuth(0.4); // eye on the +z (late time) side: time lines run across the view
+    cam.setElevation((5 * Math.PI) / 180);
+    const inp = input(cam);
+    const lay = layoutAxes(inp);
+    const reg = visibleRegion(inp);
+    const step = lay.rtLines[1] - lay.rtLines[0];
+    expect(lay.rtLines.length).toBe(1001); // capped
+    // the kept run starts at the near (camera) end of the visible region ...
+    expect(lay.rtLines[lay.rtLines.length - 1]).toBeGreaterThan(reg.rt1 - step * 1.001);
+    // ... and stops partway towards the far end
+    expect(lay.rtLines[0]).toBeGreaterThan(reg.rt0 + step);
+    // the bottom of the screen still has time numbers or m/z numbers
+    expect(lay.labels.length).toBeGreaterThan(0);
+  });
+
+  it("horizon on screen (low elevation, zoomed in): the grid step does not coarsen and m/z numbers stay on the bottom", () => {
+    // Below ~22.5 deg the horizon enters the view and the visible region runs
+    // to the far data edge; the step used to be capped at region/99, so a
+    // one-degree change made the grid ~20x sparser and the m/z numbers rose
+    // up the screen or vanished.
+    const steps: number[] = [];
+    for (let deg = 10; deg <= 30; deg += 0.5) {
+      resetAxesState();
+      const cam = new OrbitCamera();
+      cam.setDistance(0.02);
+      cam.setAzimuth(0.4);
+      cam.setElevation((deg * Math.PI) / 180);
+      const lay = layoutAxes(input(cam));
+      steps.push(lay.mzLines[1] - lay.mzLines[0]);
+      const mz = lay.labels.filter((l) => l.axis === "mz");
+      expect(mz.length).toBeGreaterThanOrEqual(2);
+      for (const l of mz) expect(l.y).toBeGreaterThan(H - 30);
+      expect(lay.mzLines.length).toBeLessThanOrEqual(1001);
+    }
+    // the step only ever shrinks as the view steepens, never jumps coarser
+    for (let k = 1; k < steps.length; k++) expect(steps[k]).toBeLessThanOrEqual(steps[k - 1] * (1 + 1e-9));
+    expect(Math.max(...steps) / Math.min(...steps)).toBeLessThanOrEqual(2);
+  });
+
   it("(a) whole data area in view: numbers lie near the projected near edges", () => {
     const cam = new OrbitCamera();
     cam.setDistance(3);

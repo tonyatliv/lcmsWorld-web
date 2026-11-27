@@ -47,6 +47,23 @@ export function averageSpectra(
 }
 
 /**
+ * The m/z range of all the given spectra (null: no peaks). The overlay shows at most 8 of a
+ * selection and the merged view all of them, so both use the whole selection's range and
+ * switching between them does not shift the peaks (user, 2026-11-25).
+ */
+export function commonMzRange(spectra: SimpleSpectrum[]): [number, number] | null {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const sp of spectra) {
+    for (let i = 0; i < sp.mz.length; i++) {
+      lo = Math.min(lo, sp.mz[i]);
+      hi = Math.max(hi, sp.mz[i]);
+    }
+  }
+  return hi >= lo ? [lo, hi] : null;
+}
+
+/**
  * Merge spectra (user, 2026-11-18): sum the raw intensities (so the spectra
  * near the elution apex weigh most) into bins MERGE_BIN_PPM wide on a log m/z
  * scale; each bin's m/z is the intensity-weighted mean of its peaks. `fraction`

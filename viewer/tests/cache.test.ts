@@ -101,6 +101,41 @@ describe("TileCache.evict with `need` (F1/R5)", () => {
     cache2.evict((idx) => idx < 4, (e) => freed2.push(e.idx), { gridLayers: 1 });
     expect(freed2).toEqual([]); // all roots
   });
+
+  // root 0, with grid tiles 1..3 below it; each of 1..3 has two exact children
+  const withExactChildren = (): TileCache => {
+    const cache = new TileCache({ maxGridLayers: 4, maxExactBytes: 1 << 30 });
+    cache.insert({ ...gridEntry(0), firstChild: 1, childCount: 3 });
+    for (let i = 1; i < 4; i++) cache.insert({ ...gridEntry(i), firstChild: 8 + 2 * i, childCount: 2 });
+    for (let i = 10; i < 16; i++) {
+      const cpu = { id: 0, ok: true, kind: "exact", bytes: 0, instances: new Float32Array(100) } as never;
+      cache.insert({ ...gridEntry(i), kind: "exact", gpuLayer: null, cpu });
+    }
+    return cache;
+  };
+
+  it("old exact children (under their own budget) do not pin an old grid tile", () => {
+    const cache = withExactChildren();
+    cache.beginFrame(10);
+    cache.markUsed(2);
+    cache.markUsed(3); // tile 1 and its children are the oldest
+    cache.beginFrame(50);
+    const freed: number[] = [];
+    cache.evict((idx) => idx === 0, (e) => freed.push(e.idx), { gridLayers: 1 });
+    // goal: 4 - n + 1 <= 3.6, so two grid tiles go, each straight after its own children
+    expect(freed).toEqual([10, 11, 1, 12, 13, 2]);
+    expect(cache.gridLayers).toBe(2);
+    expect(cache.exactBytes).toBe(2 * 400); // tile 3 keeps its exact children
+  });
+
+  it("a recently used exact child still pins its grid parent", () => {
+    const cache = withExactChildren();
+    cache.beginFrame(50);
+    for (const i of [10, 13, 15]) cache.markUsed(i);
+    const freed: number[] = [];
+    cache.evict((idx) => idx === 0, (e) => freed.push(e.idx), { gridLayers: 1 });
+    expect(freed).toEqual([]);
+  });
 });
 
 function fakeTidx(records: { offset: number; firstChild: number; childCount: number }[]): TileIndex {

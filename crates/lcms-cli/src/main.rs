@@ -126,6 +126,10 @@ enum Command {
         /// (needed when the input is `-`)
         #[arg(long)]
         source_name: Option<String>,
+        /// Value recorded in META source.size_bytes; without it an input of `-`
+        /// records 0 (a browser build records the dropped file's size instead)
+        #[arg(long)]
+        source_size: Option<u64>,
         /// Write a JSON progress object to this file at most once per second
         #[arg(long)]
         progress_file: Option<PathBuf>,
@@ -220,6 +224,7 @@ fn real_main(cli: Cli) -> Result<()> {
             format,
             progress_file,
             source_name,
+            source_size,
             min_intensity,
             checkpoint_secs,
             strip_max_scans,
@@ -233,6 +238,7 @@ fn real_main(cli: Cli) -> Result<()> {
             format,
             progress_file,
             source_name,
+            source_size,
             min_intensity,
             checkpoint_secs,
             strip_max_scans,
@@ -273,7 +279,7 @@ fn part_path(out: &Path) -> PathBuf {
     out.with_file_name(name)
 }
 
-/// The K5 progress file: <PATH>.tmp then rename, so readers never see a half-written object.
+/// The K5 progress file: `<PATH>.tmp` then rename, so readers never see a half-written object.
 #[allow(clippy::too_many_arguments)]
 fn write_progress_file(
     path: &Path,
@@ -310,6 +316,7 @@ fn cmd_build(
     format: FormatOpt,
     progress_file: Option<PathBuf>,
     source_name: Option<String>,
+    source_size: Option<u64>,
     min_intensity: Option<f32>,
     checkpoint_secs: Option<f64>,
     strip_max_scans: Option<usize>,
@@ -361,7 +368,7 @@ fn cmd_build(
                     .unwrap_or_else(|| input.display().to_string())
             }
         }),
-        source_size_bytes: input_bytes,
+        source_size_bytes: source_size.unwrap_or(input_bytes),
         min_intensity,
         intensity: if lossless {
             lcms_core::pack::IntensityStorage::Lossless

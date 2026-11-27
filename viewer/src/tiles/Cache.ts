@@ -135,7 +135,10 @@ export class TileCache {
    * children (roots are pinned) until `used + need <= budget * 0.9` for each
    * requested kind. `need` is what the caller wants to allocate: without it a
    * kind is only freed when it is already over budget (freeing down to 90 %).
-   * Tiles used within the last 30 frames are never evicted (G1/E1). If too
+   * Tiles used within the last 30 frames are never evicted (G1/E1). An old grid
+   * tile whose only resident children are old exact tiles is freed together with
+   * them: exact tiles have their own budget, and while that has room they would
+   * otherwise pin their grid ancestors until every layer is stuck. If too
    * little can be freed the caller's allocation still fails; the caller then
    * drops the tile and asks the loader to back off (no fetch loop).
    */
@@ -149,11 +152,9 @@ export class TileCache {
     const gridTrigger = this.gridLayersUsed + gNeed > this.budgets.maxGridLayers;
     const exactTrigger = this.exactBytesUsed + eNeed > this.budgets.maxExactBytes;
     if (!gridTrigger && !exactTrigger) return;
+    const old = (e: CacheEntry): boolean => e.lastUsedFrame < this.frame - KEEP_FRAMES; // used within 30 frames: pinned (E1/G1)
     const candidates = [...this.entries.values()].filter(
-      (e) =>
-        !isRoot(e.idx) &&
-        !this.hasResidentChildren(e) &&
-        e.lastUsedFrame < this.frame - KEEP_FRAMES, // used within 30 frames: pinned (E1/G1)
+      (e) => !isRoot(e.idx) && old(e) && this.residentChildren(e).every((c) => c.kind === "exact" && old(c)),
     );
     candidates.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
     for (const e of candidates) {
@@ -161,14 +162,17 @@ export class TileCache {
       const exactOk = this.exactBytesUsed + eNeed <= this.budgets.maxExactBytes * 0.9;
       if (gridOk && exactOk) break;
       if (e.kind === "grid" ? gridOk : exactOk) continue;
+      for (const c of this.residentChildren(e)) this.remove(c.idx, freed); // children first (B7)
       this.remove(e.idx, freed);
     }
   }
 
-  private hasResidentChildren(e: CacheEntry): boolean {
+  private residentChildren(e: CacheEntry): CacheEntry[] {
+    const kids: CacheEntry[] = [];
     for (let c = e.firstChild; c < e.firstChild + e.childCount; c++) {
-      if (this.entries.has(c)) return true;
+      const k = this.entries.get(c);
+      if (k) kids.push(k);
     }
-    return false;
+    return kids;
   }
 }

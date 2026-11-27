@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "plugins": [
+    {
+      "id": "scanstream-test",
+      "name": "Scan stream test",
+      "extensions": [".lcmsscan"],
+      "module": "plugin.js",
+      "notice": {
+        "title": "Scan stream test plugin",
+        "text": "E2E test notice: this fixture plugin opens scan streams exported by the CLI. Accept to continue.",
+        "url": "LICENSE.txt"
+      },
+      "about": "Scan stream test: opens exported .lcmsscan streams"
+    }
+  ]
+}

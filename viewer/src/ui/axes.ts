@@ -1,5 +1,5 @@
 import type { Meta } from "../format/meta.ts";
-import type { OrbitCamera } from "../camera/OrbitCamera.ts";
+import { OrbitCamera } from "../camera/OrbitCamera.ts";
 import type { WorldTransform } from "../coords.ts";
 import { mzToWorld, rtToWorld, worldToMz, worldToRt } from "../coords.ts";
 
@@ -189,42 +189,70 @@ export function layoutAxes(input: AxesInput): AxesLayout {
    * its range between frames for the same reason: no flicker on nudges).
    */
   const MIN_STEP_PX = 30;
+  /**
+   * The step is measured as if the camera were no lower than STEP_ELEV_FLOOR
+   * (user: the grid thinned out as the elevation dropped). Looking at the
+   * ground at a shallow angle squashes the lines that run across the view,
+   * so a step measured at the real elevation grew ~1/sin(elevation); below
+   * the floor the grid now keeps the step it had at the floor. The far lines
+   * pack closer on screen instead (the nearest MAX_LINES are kept, see linesOf).
+   */
+  const STEP_ELEV_FLOOR = (25 * Math.PI) / 180;
+  let vpStep: ArrayLike<number> = vp;
+  if (camera.elevation < STEP_ELEV_FLOOR) {
+    const c = new OrbitCamera();
+    c.setDistance(camera.distance);
+    c.setAzimuth(camera.azimuth);
+    c.setElevation(STEP_ELEV_FLOOR);
+    vpStep = c.viewProjection(viewW, viewH);
+  }
   const stepGapAtTarget = (axis: "mz" | "rt", stepData: number): number => {
-    const p0 = projectPx(vp, 0, 0, viewW, viewH); // camera target (world origin)
+    const p0 = projectPx(vpStep, 0, 0, viewW, viewH); // camera target (world origin)
     const wx = axis === "mz" ? mzToWorld(target.mz + stepData, target.mz, t) : 0;
     const wz = axis === "rt" ? rtToWorld(target.rt + stepData, target.rt, t) : 0;
-    const p1 = projectPx(vp, wx, wz, viewW, viewH);
-    if (!p0 || !p1) return 0;
+    const p1 = projectPx(vpStep, wx, wz, viewW, viewH);
+    if (!p0) return 0;
+    // one step toward the camera lands behind it: the lines are far apart here
+    if (!p1) return Infinity;
     return Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
   };
 
   /**
    * Smallest 1/2/5*10^k step whose lines are >= 30 px apart at the camera
-   * target (C++ rule). Hard cap: never below span/99 (max 100 lines per axis).
-   * fixes.md F1: and never sparser than one line per sixteenth of the whole
-   * file's extent - at least 16 grid lines across the file in each direction,
-   * whatever the current view window.
+   * target (C++ rule). fixes.md F1: never sparser than one line per sixteenth
+   * of the whole file's extent - at least 16 grid lines across the file in
+   * each direction, whatever the current view window.
+   *
+   * The step is NOT bounded by the visible region's span: below ~22.5°
+   * elevation the horizon is on screen, the region reaches the far data edge,
+   * and a "max 100 lines across the region" rule forced a step ~20x coarser
+   * than the target needs (the grid went sparse, and the m/z numbers rose up
+   * the screen or vanished, as an elevation change of a degree crossed that
+   * threshold). The line count is bounded instead (user): when there are
+   * more than MAX_LINES, the lines nearest the camera are kept - the grid
+   * starts at the bottom of the screen and simply stops partway up, where the
+   * far lines would be packed tight anyway.
    */
   const MIN_FILE_LINES = 16;
+  const MAX_LINES = 1001;
   const pickStep = (lo: number, hi: number, axis: "mz" | "rt"): number | null => {
     const prev = lastStep[axis];
     if (prev !== undefined && performance.now() - (prev.time ?? 0) < 250) return prev.step;
-    const minStep = (hi - lo) / 99;
     const inMin = axis === "rt";
     const fileSpan = inMin ? (meta.rt_max - meta.rt_min) / 60 : meta.mz_max - meta.mz_min;
     const maxStep = fileSpan > 0 ? fileSpan / MIN_FILE_LINES : Infinity;
     let chosen: number | null = null;
-    let widestWithinCap: number | null = null;
+    let widest: number | null = null;
     for (const step of stepCandidates()) {
       if (step > (hi - lo) * 4 || step > maxStep) break;
-      if (step >= minStep) widestWithinCap = step;
+      widest = step;
       const gap = stepGapAtTarget(axis, inMin ? step * 60 : step);
-      if (gap >= MIN_STEP_PX && step >= minStep) {
+      if (gap >= MIN_STEP_PX) {
         chosen = step;
         break;
       }
     }
-    if (chosen === null) chosen = widestWithinCap;
+    if (chosen === null) chosen = widest;
     lastStep[axis] = { step: chosen, time: performance.now() };
     return chosen;
   };
@@ -233,18 +261,29 @@ export function layoutAxes(input: AxesInput): AxesLayout {
   // time lines in minutes: candidates are 1/2/5*10^k minutes
   const rtStepMin = rt0 / 60 <= rt1 / 60 ? pickStep(rt0 / 60, rt1 / 60, "rt") : null;
 
-  const mzLines: number[] = [];
-  if (mzStep !== null) {
-    for (let v = Math.ceil(mz0 / mzStep) * mzStep; v <= mz1 + mzStep * 1e-9; v += mzStep) {
-      mzLines.push(v);
+  /**
+   * Multiples of `step` in [lo, hi]; past MAX_LINES, the MAX_LINES nearest the
+   * camera. Every line of one axis is the same distance from the eye along the
+   * other axis, so the nearest ones are a contiguous run around `eyeAt` (the
+   * eye's own coordinate on this axis), slid to stay inside [lo, hi].
+   */
+  const linesOf = (lo: number, hi: number, step: number, eyeAt: number): number[] => {
+    let k0 = Math.ceil(lo / step - 1e-9);
+    let k1 = Math.floor(hi / step + 1e-9);
+    if (k1 - k0 + 1 > MAX_LINES) {
+      const half = (MAX_LINES - 1) / 2;
+      const kc = Math.min(Math.max(Math.round(eyeAt / step), k0 + half), k1 - half);
+      k0 = kc - half;
+      k1 = kc + half;
     }
-  }
-  const rtLines: number[] = [];
-  if (rtStepMin !== null) {
-    for (let v = Math.ceil(rt0 / 60 / rtStepMin) * rtStepMin * 60; v <= rt1 + 1e-9; v += rtStepMin * 60) {
-      rtLines.push(v);
-    }
-  }
+    const out: number[] = [];
+    for (let k = k0; k <= k1; k++) out.push(k * step);
+    return out;
+  };
+  const eyeMz = worldToMz(eye[0], target.mz, t);
+  const eyeRtMin = worldToRt(eye[2], target.rt, t) / 60;
+  const mzLines = mzStep !== null ? linesOf(mz0, mz1, mzStep, eyeMz) : [];
+  const rtLines = rtStepMin !== null ? linesOf(rt0 / 60, rt1 / 60, rtStepMin, eyeRtMin).map((m) => m * 60) : [];
 
   // numbers (G-fix3: dominant-edge chains): each axis labels its lines along
   // ONE stage edge - the edge that the most lines cross - instead of putting
@@ -383,13 +422,31 @@ export function layoutAxes(input: AxesInput): AxesLayout {
       }
       lines.push({ v: g.v, base, other, edge, clipped });
     }
-    // one chain per axis: the edge most labelled lines share; the previous
-    // chain is kept while within one line of the leader so nudges do not swap it
+    // one chain per axis: of the edges at least MIN_CHAIN lines reach, the one
+    // lowest on screen (nearest the camera); else the edge most lines reach.
+    // (It was always the edge most lines reach: looking along an axis, the far
+    // lines are packed tight, so more of them end on the far data edge than
+    // cross the window border near the camera, and the numbers rode up towards
+    // the horizon while the data still filled the bottom of the window.)
     const count = new Map<ScreenEdge, number>();
     for (const ln of lines) count.set(ln.edge, (count.get(ln.edge) ?? 0) + 1);
+    const meanY = (edge: ScreenEdge): number => {
+      let sum = 0;
+      let n = 0;
+      for (const ln of lines) {
+        if (ln.edge !== edge) continue;
+        sum += ln.base[1];
+        n++;
+      }
+      return n > 0 ? sum / n : -Infinity;
+    };
+    const eligible = (edge: ScreenEdge): boolean => (count.get(edge) ?? 0) >= MIN_CHAIN;
     let best: ScreenEdge | undefined;
     for (const [edge, c] of count) {
-      if (best === undefined || c > (count.get(best) ?? 0)) best = edge;
+      if (best === undefined) best = edge;
+      else if (eligible(edge) !== eligible(best)) {
+        if (eligible(edge)) best = edge;
+      } else if (eligible(edge) ? meanY(edge) > meanY(best) : c > (count.get(best) ?? 0)) best = edge;
     }
     if (role === "bottom" && (best === undefined || (count.get(best) ?? 0) < MIN_CHAIN)) {
       // zoomed in at a low angle, perspective spreads the lines so far apart at
@@ -442,7 +499,13 @@ export function layoutAxes(input: AxesInput): AxesLayout {
     }
     if (best === undefined) return [];
     const prev = lastEdge[axis];
-    if (prev !== undefined && prev !== best && (count.get(prev) ?? 0) >= (count.get(best) ?? 0) - 1) best = prev;
+    // the previous chain is kept while it is nearly as good, so nudges do not swap it
+    if (prev !== undefined && prev !== best && (count.get(prev) ?? 0) > 0) {
+      const keep = eligible(best)
+        ? eligible(prev) && meanY(prev) >= meanY(best) - 40
+        : (count.get(prev) ?? 0) >= (count.get(best) ?? 0) - 1;
+      if (keep) best = prev;
+    }
     lastEdge[axis] = best;
     const out: LabelSpec[] = [];
     let lastX = NaN;

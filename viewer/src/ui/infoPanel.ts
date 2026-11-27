@@ -20,11 +20,17 @@ export interface InfoPanelCtx {
   getAnnotations(): { count: number; format: string } | null;
   /** MS2 view 1.1: the selected-spectrum block; null = no MS2 selection */
   getMs2(): { heading: string; fields: [string, string][] } | null;
+  /** the close button was pressed */
+  onClose(): void;
 }
 
 const TRANSFORM_NAMES = ["Linear", "Square root", "Log"];
 
-function line(parent: HTMLElement, key: string, value: string): void {
+/** the Cursor section's fixed row count (see refresh) */
+const CURSOR_ROWS = 5;
+
+/** `single`: one line, cut with an ellipsis; the full text is the tooltip */
+function line(parent: HTMLElement, key: string, value: string, single = false): void {
   const row = document.createElement("div");
   row.className = "ip-row";
   const k = document.createElement("span");
@@ -33,12 +39,25 @@ function line(parent: HTMLElement, key: string, value: string): void {
   const v = document.createElement("span");
   v.className = "ip-val";
   v.textContent = value;
+  if (single) {
+    row.classList.add("ip-single");
+    if (value.trim()) v.title = value;
+  }
   row.append(k, v);
   parent.append(row);
 }
 
 export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void {
   root.textContent = "";
+
+  const closeBtn = document.createElement("button");
+  closeBtn.id = "ip-close";
+  closeBtn.type = "button";
+  closeBtn.textContent = "\u00d7";
+  closeBtn.title = "Close (View > Show information panel brings it back)";
+  closeBtn.setAttribute("aria-label", "Close information panel");
+  closeBtn.addEventListener("click", () => ctx.onClose());
+  root.append(closeBtn);
 
   const sections: Record<string, HTMLElement> = {};
   const makeSection = (title: string, id: string, collapsible = false): HTMLElement => {
@@ -92,21 +111,29 @@ export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void
       line(sections.file, "name", "—");
     }
 
+    // Always five single-line rows, so the panel below never jumps as the
+    // pointer moves (user: the cursor view keeps a fixed size). Rows that do
+    // not apply are blank rather than labelled (a grid pick must not show an
+    // "intensity" label: it has no real intensity).
     sections.cursor.textContent = "";
     const p = ctx.getPick();
+    const rows: [string, string][] = [];
     if (!p) {
-      line(sections.cursor, "m/z", "—");
+      rows.push(["m/z", "—"]);
     } else if (p.exact) {
-      line(sections.cursor, "m/z", fmtMz(p.mz));
-      line(sections.cursor, "time", `${fmtRtMin(p.rt)} min (${fmtRtSec(p.rt)} s)`);
-      line(sections.cursor, "intensity", fmtIntensity(p.intensity));
-      line(sections.cursor, "scan", `${p.scanId} (spectrum_index ${p.spectrumIndex})`);
-      line(sections.cursor, "", "exact");
+      rows.push(["m/z", fmtMz(p.mz)]);
+      rows.push(["time", `${fmtRtMin(p.rt)} min (${fmtRtSec(p.rt)} s)`]);
+      rows.push(["intensity", fmtIntensity(p.intensity)]);
+      rows.push(["scan", `${p.scanId} (spectrum_index ${p.spectrumIndex})`]);
+      rows.push(["", "exact"]);
     } else {
-      line(sections.cursor, "m/z", fmtMz(p.mz));
-      line(sections.cursor, "time", `${fmtRtMin(p.rt)} min`);
-      line(sections.cursor, "", "approximate — zoom in for real values");
+      rows.push(["m/z", fmtMz(p.mz)]);
+      rows.push(["time", `${fmtRtMin(p.rt)} min`]);
+      rows.push(["", ""], ["", ""]);
+      rows.push(["", "approximate (zoom in)"]);
     }
+    while (rows.length < CURSOR_ROWS) rows.push(["", ""]);
+    for (const [k, v] of rows) line(sections.cursor, k || "\u00a0", v || "\u00a0", true);
 
     sections.ms2.textContent = "";
     const ms2 = ctx.getMs2();

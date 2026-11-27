@@ -151,6 +151,17 @@ export function attachCameraInput(
   // box selection. A click is down+up with < 4 px movement and < 400 ms,
   // delivered after 250 ms so a double click (retarget above) does not also pick.
   let downPt: { x: number; y: number; t: number; shift: boolean } | null = null;
+  // Times are when the events happened (timeStamp), not when they were handled: a slow frame
+  // between press and release must not turn a quick click into a long one.
+  // The movement of the press, for telling a click from a drag: the farthest it got from
+  // where it began. Not the distance from start to end: under pointer lock clientX/Y do
+  // not move, so every short drag looked like a click, and a drag can end where it began.
+  let moveX = 0;
+  let moveY = 0;
+  let travel = 0;
+  const pressed = (): void => {
+    moveX = moveY = travel = 0;
+  };
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressClick = false; // second press of a double click: never pick
   let boxMode = false;
@@ -170,8 +181,19 @@ export function attachCameraInput(
       if (touches.size >= 2) {
         dragging = null;
         pinchDist = pinchSpan();
+        downPt = null; // a second finger: this gesture is never a tap
+        suppressClick = true;
         return;
       }
+      if (clickTimer !== null) {
+        clearTimeout(clickTimer); // second tap of a double tap: dblclick retargets instead
+        clickTimer = null;
+        suppressClick = true;
+      }
+      // a one-finger tap must behave like a mouse click (endDrag uses downPt):
+      // this is how the spectrum pane opens on touch screens
+      downPt = { x: e.clientX, y: e.clientY, t: e.timeStamp, shift: false };
+      pressed();
       const r = canvas.getBoundingClientRect();
       grabBelow = e.clientY - r.top > canvas.clientHeight / 2;
       dragging = oneFinger();
@@ -199,7 +221,7 @@ export function attachCameraInput(
       // Shift+left-drag: box selection instead of rotating. A press-release
       // under 4 px is a Shift+click (toggle add), not a box.
       boxMode = true;
-      downPt = { x: e.clientX, y: e.clientY, t: Date.now(), shift: true };
+      downPt = { x: e.clientX, y: e.clientY, t: e.timeStamp, shift: true };
       const rect = canvas.getBoundingClientRect();
       boxStart.x = e.clientX - rect.left;
       boxStart.y = e.clientY - rect.top;
@@ -214,7 +236,8 @@ export function attachCameraInput(
       clickTimer = null;
       suppressClick = true;
     }
-    downPt = { x: e.clientX, y: e.clientY, t: Date.now(), shift: e.shiftKey };
+    downPt = { x: e.clientX, y: e.clientY, t: e.timeStamp, shift: e.shiftKey };
+    pressed();
     const left: "rotate" | "pan" = swapped ? "pan" : "rotate";
     const right: "rotate" | "pan" = swapped ? "rotate" : "pan";
     dragging = e.button === 2 ? right : e.button === 0 ? left : null;
@@ -267,6 +290,9 @@ export function attachCameraInput(
       lastX = e.clientX;
       lastY = e.clientY;
     }
+    moveX += dx;
+    moveY += dy;
+    travel = Math.max(travel, Math.hypot(moveX, moveY));
     if (dragging === "rotate") {
       const s = grabBelow ? 1 : -1;
       pend.az -= s * dx * ROTATE_SPEED;
@@ -291,7 +317,7 @@ export function attachCameraInput(
         h.onBoxSelect?.(boxStart.x, boxStart.y, x1, y1);
       } else if (downPt && h.onClick) {
         // Shift+click: toggle the nearest spectrum in the selection
-        const dur = Date.now() - downPt.t;
+        const dur = e.timeStamp - downPt.t;
         const shift = downPt.shift;
         downPt = null;
         if (dur < 400) {
@@ -305,13 +331,13 @@ export function attachCameraInput(
       return;
     }
     if (downPt && h.onClick) {
-      const moved = Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y);
-      const dur = Date.now() - downPt.t;
+      const moved = Math.max(travel, Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y));
+      const dur = e.timeStamp - downPt.t;
       const shift = downPt.shift;
       const px = e.clientX;
       const py = e.clientY;
       downPt = null;
-      if (moved < 4 && dur < 400 && !suppressClick) {
+      if (moved < 4 && dur < 400 && !suppressClick && e.type !== "pointercancel") {
         const rect = canvas.getBoundingClientRect();
         clickTimer = setTimeout(() => {
           clickTimer = null;

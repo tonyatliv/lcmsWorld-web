@@ -16,9 +16,21 @@ export class HttpRangeSource implements ByteSource {
       headers: { Range: `bytes=${offset}-${offset + length - 1}` },
     });
     if (res.status === 200) {
+      // a whole-file answer: don't download it
+      void res.body?.cancel().catch(() => {});
+      // Static hosts and dev servers often answer a missing path with the
+      // app's index.html (status 200, Range ignored): that is "not found",
+      // not "no range support".
+      const type = res.headers.get("content-type") ?? "";
+      if (/^text\/html\b/i.test(type)) {
+        throw new Error(`file not found: ${this.url} (the server returned a web page instead of the file)`);
+      }
       throw new Error(
         `server does not support range requests (answered 200 for a Range request of ${this.url})`,
       );
+    }
+    if (res.status === 404 || res.status === 410) {
+      throw new Error(`file not found: ${this.url} (HTTP ${res.status})`);
     }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} reading ${this.url} at ${offset}+${length}`);
@@ -42,30 +54,64 @@ export class BlobSource implements ByteSource {
 
 /**
  * F12/D5: random access over a MessagePort ("attach" on the build worker).
- * Requests {id, offset, length} are answered with {id, bytes}.
+ * Requests {id, offset, length[, gen]} are answered with {id, bytes, gen}.
+ * gen >= 0 asks the worker to answer header/tail reads from the snapshot of
+ * that checkpoint generation (see PinSource); gen -1 means "disk, tell me the
+ * current generation".
  */
 export class PortSource implements ByteSource {
   readonly port: MessagePort;
   private nextId = 1;
-  private pending = new Map<number, (bytes: ArrayBuffer) => void>();
+  private pending = new Map<number, (bytes: ArrayBuffer, gen: number) => void>();
 
   constructor(port: MessagePort) {
     this.port = port;
     this.port.onmessage = (ev: MessageEvent) => {
-      const { id, bytes } = ev.data as { id: number; bytes: ArrayBuffer };
+      const { id, bytes, gen } = ev.data as { id: number; bytes: ArrayBuffer; gen?: number };
       const res = this.pending.get(id);
       if (res !== undefined) {
         this.pending.delete(id);
-        res(bytes);
+        res(bytes, gen ?? -1);
       }
     };
   }
 
   read(offset: number, length: number): Promise<ArrayBuffer> {
+    return this.readGen(offset, length).then((r) => r.bytes);
+  }
+
+  readGen(offset: number, length: number, gen?: number): Promise<{ bytes: ArrayBuffer; gen: number }> {
     return new Promise((resolve) => {
       const id = this.nextId++;
-      this.pending.set(id, resolve);
-      this.port.postMessage({ id, offset, length });
+      this.pending.set(id, (bytes, g) => resolve({ bytes, gen: g }));
+      this.port.postMessage({ id, offset, length, gen: gen ?? -1 });
     });
+  }
+}
+
+/**
+ * F12/D5: a PortSource for the file being built. The first read (openFile's
+ * header read) pins the checkpoint generation the worker reports; every later
+ * read asks for that generation, so header/tail/META reads always see one
+ * consistent checkpoint state even while the next strips overwrite the
+ * provisional tail (D5). If the pinned snapshot leaves the worker's window the
+ * read fails, and the next checkpoint retries the whole open.
+ */
+export class PinSource extends PortSource {
+  private gen: number | null = null;
+
+  /** start a new pinned open session: the next read re-pins the current generation */
+  reset(): void {
+    this.gen = null;
+  }
+
+  override async read(offset: number, length: number): Promise<ArrayBuffer> {
+    const r = await this.readGen(offset, length, this.gen ?? undefined);
+    if (this.gen === null) {
+      if (r.gen >= 0) this.gen = r.gen; // pin at the generation of the first (header) read
+    } else if (r.gen === -2) {
+      throw new Error("the file changed while it was being read");
+    }
+    return r.bytes;
   }
 }

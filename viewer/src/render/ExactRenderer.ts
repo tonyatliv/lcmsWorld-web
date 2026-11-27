@@ -23,7 +23,8 @@ uniform float uZeroGap;     // Z: pairs further apart than this are not joined; 
 uniform float uHasGhosts;   // 1 when this tile carries ghost points
 uniform float uPxScale;     // 2*tan(fov/2) / stage height in CSS px
 uniform float uLine;        // 1 = wireframe pass
-uniform float uShowSmall;   // draw lines whose top is below 0.2% of the height scale
+uniform float uShowSmall;   // draw lines whose top is below the small-value cutoff
+uniform float uSmallCutoff; // lines are left off below this fraction of the height scale
 uniform float uMinWidthOff; // debug: 1 disables the per-depth minimum width
 ${HEIGHT_FN}
 out vec3 vWorld;
@@ -96,7 +97,7 @@ void main() {
   float pxD = (aA.w - aA.z) * uWorldPerSec / (uPxScale * fW); // depth of the piece (one scan), px
   float pxLine = min(pxW, pxD);                               // spacing of the closest lines
   vFade = clamp((pxLine - ${WIREFRAME_CONFIG.fadeStartPx.toFixed(4)}) / ${Math.max(1e-3, WIREFRAME_CONFIG.fadeFullPx - WIREFRAME_CONFIG.fadeStartPx).toFixed(4)}, 0.0, 1.0);
-  if (uLine > 0.5 && uShowSmall < 0.5 && max(h0, h1) < ${WIREFRAME_CONFIG.smallCutoff.toExponential(3)}) { hide(); return; }
+  if (uLine > 0.5 && uShowSmall < 0.5 && max(h0, h1) < uSmallCutoff) { hide(); return; }
 
   float mzPos = mix(mz0, mz1, aCorner.x);
   float t = mix(h0, h1, aCorner.x);
@@ -215,7 +216,7 @@ export class ExactRenderer {
       "uVP", "uOrigin", "uWorldPerMz", "uWorldPerSec", "uZeroGap",
       "uHasGhosts", "uPxScale", "uGain", "uClampN", "uTClampN", "uMode", "uIntensityMax",
       "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uLine", "uShowSmall",
-      "uMixBlack", "uUseFade", "uMinWidthOff",
+      "uSmallCutoff", "uMixBlack", "uUseFade", "uMinWidthOff",
     ]) {
       this.u[name] = gl.getUniformLocation(this.program, name);
     }
@@ -288,6 +289,7 @@ export class ExactRenderer {
       intensityMax: number;
       sy: number;
       flatLighting: boolean;
+      smallCutoff: number;
     },
     rampTex: WebGLTexture,
     height: number,
@@ -317,6 +319,7 @@ export class ExactRenderer {
       intensityMax: number;
       sy: number;
       flatLighting: boolean;
+      smallCutoff: number;
     },
     rampTex: WebGLTexture,
     height: number,
@@ -344,7 +347,7 @@ export class ExactRenderer {
     worldPerMz: number,
     worldPerSec: number,
     opts: { zeroGap: number; hasGhosts: boolean; pxScale: number; minWidthOff?: boolean },
-    ui: { gain: number; clampN: number; mode: number; intensityMax: number; sy: number; flatLighting: boolean },
+    ui: { gain: number; clampN: number; mode: number; intensityMax: number; sy: number; flatLighting: boolean; smallCutoff: number },
     rampTex: WebGLTexture,
     height: number,
     line: number,
@@ -366,6 +369,7 @@ export class ExactRenderer {
     gl.uniform1f(u.uPxScale, opts.pxScale);
     gl.uniform1f(u.uLine, line);
     gl.uniform1f(u.uShowSmall, showSmallValues ? 1 : 0);
+    gl.uniform1f(u.uSmallCutoff, ui.smallCutoff);
     gl.uniform1f(u.uGain, ui.gain);
     gl.uniform1f(u.uClampN, ui.clampN);
     gl.uniform1f(u.uTClampN, tOfLocal(ui.clampN, ui.mode, ui.intensityMax));

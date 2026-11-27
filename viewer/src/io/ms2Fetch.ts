@@ -25,13 +25,16 @@ export class Ms2BlockFetcher {
       type: "module",
     });
     if (this.workerPortInit) {
-      this.worker.postMessage({
-        kind: "init",
-        scanIds: new Int32Array(0),
-        rtStart: new Float64Array(0),
-        rtEnd: new Float64Array(0),
-        port: this.workerPortInit,
-      });
+      this.worker.postMessage(
+        {
+          kind: "init",
+          scanIds: new Int32Array(0),
+          rtStart: new Float32Array(0),
+          rtEnd: new Float32Array(0),
+          port: this.workerPortInit,
+        },
+        [this.workerPortInit],
+      );
     }
     this.worker.onmessage = (ev: MessageEvent) => {
       const r = ev.data as Ms2BlockOk | { id: number; ok: false; err: string };

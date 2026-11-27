@@ -6,8 +6,9 @@
 use js_sys::{Date, Float64Array, Function, Uint8Array};
 use std::io::Read;
 
-use lcms_core::builder::{self, BuildError, BuilderOptions, Sink};
+use lcms_core::builder::{self, BuildError, BuilderOptions, ScanSource, Sink};
 use lcms_core::mzml::MzmlSource;
+use lcms_core::scanstream::ScanStreamReader;
 use wasm_bindgen::{prelude::*, JsCast};
 
 #[derive(serde::Deserialize)]
@@ -26,6 +27,11 @@ struct BuildOpts {
     /// PLAN_COMPRESS 1.5: keep exact intensities (default false = log16)
     #[serde(default)]
     lossless: Option<bool>,
+    /// input plugin hook: "mzml" (default) or "scanstream" (LCMSSCAN v1/v2 bytes)
+    input: Option<String>,
+    /// scanstream input: `input_len` is unknown (JS passes Infinity), so the
+    /// dropped file's size comes in as `source_size` for `source_size_bytes`
+    source_size: Option<f64>,
 }
 
 impl Default for BuildOpts {
@@ -42,6 +48,8 @@ impl Default for BuildOpts {
             root_fanout: None,
             root_max: None,
             lossless: None,
+            input: None,
+            source_size: None,
         }
     }
 }
@@ -119,6 +127,30 @@ fn js_text(v: &JsValue) -> String {
         .unwrap_or_else(|_| "error".into())
 }
 
+/// The input plugin hook: the same `read(offset, len)` callback carries either
+/// mzML bytes or LCMSSCAN v1/v2 stream bytes, depending on `input`. Boxed so
+/// `WasmBuild` holds one session type for both.
+fn make_source(
+    scanstream: bool,
+    read: &Function,
+    input_len: f64,
+) -> Result<Box<dyn ScanSource>, JsValue> {
+    let adapter = ReadAdapter {
+        read: read.clone(),
+        offset: 0.0,
+        total: input_len,
+    };
+    if scanstream {
+        let reader = ScanStreamReader::new(adapter)
+            .map_err(|e| JsError::new(&format!("scan stream header: {e}")))?;
+        Ok(Box::new(reader))
+    } else {
+        let reader =
+            MzmlSource::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
+        Ok(Box::new(reader))
+    }
+}
+
 /// Build a .lcms entirely in wasm. `read(offset, len) -> Uint8Array | undefined`,
 /// `write(offset, bytes)`, `progress(bytes, scans, mbytes_per_s)`. Returns the
 /// build summary as JSON. Cancel by throwing "cancelled" from read/write.
@@ -130,15 +162,9 @@ pub fn build(
     progress: &Function,
     options_json: &str,
 ) -> Result<String, JsValue> {
-    let options = options_from_json(options_json, input_len)?;
+    let (options, scanstream) = options_from_json(options_json, input_len)?;
 
-    let adapter = ReadAdapter {
-        read: read.clone(),
-        offset: 0.0,
-        total: input_len,
-    };
-    let reader =
-        MzmlSource::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
+    let source = make_source(scanstream, read, input_len)?;
     let sink = JsSink {
         write: write.clone(),
         // one-shot path: nothing is ever written past file_length
@@ -148,7 +174,7 @@ pub fn build(
     let started = Date::now();
     let mut last_emit = 0.0f64;
     let mut progress_err: Option<String> = None;
-    let result = builder::build(reader, sink, &options, &mut |bytes, scans| {
+    let result = builder::build(source, sink, &options, &mut |bytes, scans| {
         if progress_err.is_some() {
             return;
         }
@@ -191,34 +217,54 @@ pub fn start() {
     console_error_panic_hook::set_once();
 }
 
-fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOptions, JsValue> {
+fn options_from_json(
+    options_json: &str,
+    input_len: f64,
+) -> Result<(BuilderOptions, bool), JsValue> {
     let opts: BuildOpts = serde_json::from_str(options_json)
         .map_err(|e| JsError::new(&format!("options_json: {e}")))?;
+    let scanstream = match opts.input.as_deref() {
+        None | Some("mzml") => false,
+        Some("scanstream") => true,
+        Some(other) => {
+            return Err(JsValue::from(JsError::new(&format!(
+                "options_json: unknown input \"{other}\""
+            ))))
+        }
+    };
     let defaults = BuilderOptions::default();
-    Ok(BuilderOptions {
-        source_name: opts.source_name,
-        source_size_bytes: input_len as u64,
-        min_intensity: opts.min_intensity.map(|x| x as f32),
-        strip_max_points: opts.strip_max_points.unwrap_or(defaults.strip_max_points),
-        strip_max_scans: opts.strip_max_scans.unwrap_or(defaults.strip_max_scans),
-        leaf_max_points: opts.leaf_max_points.unwrap_or(defaults.leaf_max_points),
-        max_depth: opts.max_depth.unwrap_or(defaults.max_depth),
-        grid_w: opts.grid_w.unwrap_or(defaults.grid_w),
-        grid_h: opts.grid_h.unwrap_or(defaults.grid_h),
-        root_fanout: opts.root_fanout.unwrap_or(defaults.root_fanout),
-        root_max: opts.root_max.unwrap_or(defaults.root_max),
-        strip_mz_slices: defaults.strip_mz_slices,
-        // MS2 plan 1.11: the WASM build always uses the default `top` mode
-        ms2: defaults.ms2,
-        m2bk_max_spectra: defaults.m2bk_max_spectra,
-        m2bk_max_peaks: defaults.m2bk_max_peaks,
-        intensity: if opts.lossless.unwrap_or(false) {
-            lcms_core::pack::IntensityStorage::Lossless
-        } else {
-            defaults.intensity
+    let source_size_bytes = if scanstream {
+        opts.source_size.unwrap_or(0.0).max(0.0) as u64
+    } else {
+        input_len as u64
+    };
+    Ok((
+        BuilderOptions {
+            source_name: opts.source_name,
+            source_size_bytes,
+            min_intensity: opts.min_intensity.map(|x| x as f32),
+            strip_max_points: opts.strip_max_points.unwrap_or(defaults.strip_max_points),
+            strip_max_scans: opts.strip_max_scans.unwrap_or(defaults.strip_max_scans),
+            leaf_max_points: opts.leaf_max_points.unwrap_or(defaults.leaf_max_points),
+            max_depth: opts.max_depth.unwrap_or(defaults.max_depth),
+            grid_w: opts.grid_w.unwrap_or(defaults.grid_w),
+            grid_h: opts.grid_h.unwrap_or(defaults.grid_h),
+            root_fanout: opts.root_fanout.unwrap_or(defaults.root_fanout),
+            root_max: opts.root_max.unwrap_or(defaults.root_max),
+            strip_mz_slices: defaults.strip_mz_slices,
+            // MS2 plan 1.11: the WASM build always uses the default `top` mode
+            ms2: defaults.ms2,
+            m2bk_max_spectra: defaults.m2bk_max_spectra,
+            m2bk_max_peaks: defaults.m2bk_max_peaks,
+            intensity: if opts.lossless.unwrap_or(false) {
+                lcms_core::pack::IntensityStorage::Lossless
+            } else {
+                defaults.intensity
+            },
+            encoding_override: defaults.encoding_override,
         },
-        encoding_override: defaults.encoding_override,
-    })
+        scanstream,
+    ))
 }
 
 /// F12/D5: a resumable build that JS drives one time-slice at a time, so the
@@ -226,7 +272,7 @@ fn options_from_json(options_json: &str, input_len: f64) -> Result<BuilderOption
 /// is still being written.
 #[wasm_bindgen]
 pub struct WasmBuild {
-    session: Option<builder::BuildSession<MzmlSource<ReadAdapter>, JsSink>>,
+    session: Option<builder::BuildSession<Box<dyn ScanSource>, JsSink>>,
 }
 
 #[wasm_bindgen]
@@ -241,20 +287,14 @@ impl WasmBuild {
         truncate: &Function,
         options_json: &str,
     ) -> Result<WasmBuild, JsValue> {
-        let options = options_from_json(options_json, input_len)?;
-        let adapter = ReadAdapter {
-            read: read.clone(),
-            offset: 0.0,
-            total: input_len,
-        };
-        let reader =
-            MzmlSource::new(adapter).map_err(|e| JsError::new(&format!("mzML header: {e}")))?;
+        let (options, scanstream) = options_from_json(options_json, input_len)?;
+        let source = make_source(scanstream, read, input_len)?;
         let sink = JsSink {
             write: write.clone(),
             truncate: truncate.clone(),
         };
         Ok(WasmBuild {
-            session: Some(builder::BuildSession::new(reader, sink, options)),
+            session: Some(builder::BuildSession::new(source, sink, options)),
         })
     }
 
@@ -317,7 +357,7 @@ impl WasmBuild {
 impl WasmBuild {
     fn session(
         &mut self,
-    ) -> Result<&mut builder::BuildSession<MzmlSource<ReadAdapter>, JsSink>, JsValue> {
+    ) -> Result<&mut builder::BuildSession<Box<dyn ScanSource>, JsSink>, JsValue> {
         self.session
             .as_mut()
             .ok_or_else(|| JsValue::from(JsError::new("build already finished")))

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Ms2Index } from "../src/format/ms2.ts";
-import { mergeSpectra } from "../src/ms2/average.ts";
+import { commonMzRange, mergeSpectra } from "../src/ms2/average.ts";
 import { MERGE_MAX, mergeNeighbours } from "../src/ms2/select.ts";
 
 function index(rows: { rt: number; pm?: number; z?: number; lo?: number; hi?: number; win?: number }[]): Ms2Index {
@@ -79,5 +79,26 @@ describe("mergeSpectra", () => {
   });
   it("empty input", () => {
     expect(mergeSpectra([]).mz.length).toBe(0);
+  });
+});
+
+describe("the overlay and the merged view have one m/z range", () => {
+  it("covers every selected spectrum, sorted or not, and the merged one is inside it", () => {
+    const a = { mz: [100, 200, 300], intensity: [10, 100, 5] };
+    const b = { mz: [400, 99.9999, 250], intensity: [30, 20, 50] };
+    const [lo, hi] = commonMzRange([a, b])!;
+    expect([lo, hi]).toEqual([99.9999, 400]);
+    const m = mergeSpectra([a, b]);
+    for (const mz of m.mz) {
+      expect(mz).toBeGreaterThanOrEqual(lo);
+      expect(mz).toBeLessThanOrEqual(hi);
+    }
+  });
+  it("counts spectra the overlay does not draw (it shows the first 8)", () => {
+    const sel = Array.from({ length: 12 }, (_, i) => ({ mz: [100, 500 + 100 * i], intensity: [1, 1] }));
+    expect(commonMzRange(sel)).toEqual([100, 1600]);
+  });
+  it("no peaks: no range", () => {
+    expect(commonMzRange([{ mz: [], intensity: [] }])).toBeNull();
   });
 });

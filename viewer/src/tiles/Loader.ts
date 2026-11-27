@@ -22,7 +22,8 @@ interface Inflight {
 }
 
 /**
- * 3-worker tile fetch pool (B7): priority queue rebuilt each frame, unwanted
+ * 3-worker tile fetch pool (B7), each worker holding up to two requests so that
+ * 6 can be on the way at once: priority queue rebuilt each frame, unwanted
  * queued requests dropped, unwanted in-flight HTTP aborted, at most 6 in
  * flight, one retry on error then the tile is marked failed for 10 s.
  */
@@ -33,7 +34,11 @@ export class TileLoader {
   static readonly maxDecodeSamples = 200;
 
   private workers: Worker[] = [];
-  private idle: number[] = [];
+  /** requests each worker is holding, and the most it may hold */
+  private load: number[] = [];
+  private perWorker = 1;
+  /** what the workers unpack tiles with (null: none unpacked yet), for Diagnostics */
+  inflate: string | null = null;
   private queue: QueueItem[] = [];
   private queued = new Set<number>();
   private inflight = new Map<number, Inflight>();
@@ -47,6 +52,9 @@ export class TileLoader {
   private source: LoaderSource;
   private tidx: TileIndex;
 
+  /** set by the viewer: told when a tile worker fails to start or crashes */
+  static onWorkerError: ((message: string) => void) | null = null;
+
   constructor(
     source: LoaderSource,
     tidx: TileIndex,
@@ -57,6 +65,7 @@ export class TileLoader {
     this.source = source;
     this.tidx = tidx;
     this.maxInFlight = maxInFlight;
+    this.perWorker = Math.ceil(maxInFlight / nWorkers);
     const portFactory = "portFactory" in source ? source.portFactory : null;
     for (let i = 0; i < nWorkers; i++) {
       const w = new Worker(new URL("../workers/tileWorker.ts", import.meta.url), {
@@ -81,9 +90,15 @@ export class TileLoader {
       }
       w.postMessage(init, transfer);
       w.onmessage = (ev: MessageEvent) => this.handleReply(ev.data as FetchReply);
-      w.onerror = () => {};
+      // a worker that cannot start (or crashes) never answers: its tiles would wait
+      // forever with nothing said, so report it (the viewer shows it in the message bar)
+      w.onerror = (ev: ErrorEvent) => {
+        const where = ev.filename ? ` (${ev.filename}${ev.lineno ? `:${ev.lineno}` : ""})` : "";
+        TileLoader.onWorkerError?.(`tile worker failed: ${ev.message || "it could not be started"}${where}`);
+      };
+      w.onmessageerror = () => TileLoader.onWorkerError?.("tile worker failed: a message could not be read");
       this.workers.push(w);
-      this.idle.push(i);
+      this.load.push(0);
     }
   }
 
@@ -181,12 +196,23 @@ export class TileLoader {
     this.workers[fly.worker].postMessage({ kind: "cancel", id: fly.reqId });
   }
 
+  /** the worker with the fewest requests, or -1 when all are full */
+  private freeWorker(): number {
+    let best = -1;
+    for (let i = 0; i < this.load.length; i++) {
+      if (this.load[i] < this.perWorker && (best < 0 || this.load[i] < this.load[best])) best = i;
+    }
+    return best;
+  }
+
   private pump(): void {
-    while (this.inflight.size < this.maxInFlight && this.queue.length > 0 && this.idle.length > 0) {
+    while (this.inflight.size < this.maxInFlight && this.queue.length > 0) {
+      const worker = this.freeWorker();
+      if (worker < 0) return;
       const item = this.queue.shift()!;
       this.queued.delete(item.idx);
       if (this.byIdx.has(item.idx)) continue;
-      const worker = this.idle.pop()!;
+      this.load[worker]++;
       const reqId = this.reqIdSeq++;
       const rec = this.tidx;
       const req: FetchRequest = {
@@ -218,10 +244,11 @@ export class TileLoader {
     if (fly === undefined) return; // stale
     this.inflight.delete(reply.id);
     if (this.byIdx.get(fly.idx) === fly) this.byIdx.delete(fly.idx);
-    this.idle.push(fly.worker);
+    this.load[fly.worker]--;
     if (fly.cancelled) return; // aborted: reply dropped
     if ("ok" in reply && reply.ok === true) {
       this.bytesFetched += reply.bytes;
+      if (reply.inflate) this.inflate = reply.inflate;
       if ("decodeMs" in reply && typeof reply.decodeMs === "number") this.recordDecode(reply.decodeMs);
       this.onDone(fly.idx, reply);
     } else {

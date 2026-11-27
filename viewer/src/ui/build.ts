@@ -9,6 +9,7 @@ declare global {
 
 import type { CheckpointInfo } from "../workers/buildWorker.ts";
 import { allCompanions } from "../annotations/companion.ts";
+import buildWorkerUrl from "../workers/buildWorker.ts?worker&url";
 
 export interface BuildHost {
   openStored(name: string): Promise<void>;
@@ -23,6 +24,8 @@ export interface BuildHost {
 
 export interface BuildUi {
   handleFile(file: File): boolean; // true when the file was accepted for build
+  /** input plugin: build this file with the given plugin module (notice already accepted) */
+  buildWithPlugin(file: File, plugin: { id: string; moduleUrl: string }): void;
   refreshStored(): void;
   storedList(): { name: string; size: number }[]; // cached list for File ▸ Stored files (F2)
   saveCopy(): boolean; // File ▸ Save a copy of the .lcms…
@@ -67,7 +70,10 @@ export function attachBuildUi(host: BuildHost): BuildUi {
     if (bar) bar.style.display = "none";
   }
 
-  async function start(file: File): Promise<void> {
+  async function start(
+    file: File,
+    plugin?: { id: string; moduleUrl: string },
+  ): Promise<void> {
     const est = await navigator.storage.estimate();
     const free = (est.quota ?? 0) - (est.usage ?? 0);
     if (free > 0 && free < file.size) {
@@ -84,7 +90,12 @@ export function attachBuildUi(host: BuildHost): BuildUi {
     const debug = dbg.lcmsBuildOptions;
     const stepMs = dbg.lcmsStepMs;
     const delayMs = dbg.lcmsBuildDelayMs;
-    worker = new Worker(new URL("../workers/buildWorker.ts", import.meta.url), { type: "module" });
+    // pass the plugin module URL to the worker so it is evaluated at worker entry
+    // (the compiled worker's URL comes from the ?worker&url import above: a URL
+    // built from "buildWorker.ts" here would ship the raw .ts file in dist/)
+    const workerUrl = new URL(buildWorkerUrl, import.meta.url);
+    if (plugin) workerUrl.hash = "plugin=" + encodeURIComponent(plugin.moduleUrl);
+    worker = new Worker(workerUrl, { type: "module" });
     worker.onmessage = (e: MessageEvent) => {
       const m = e.data as {
         type: string;
@@ -97,16 +108,24 @@ export function attachBuildUi(host: BuildHost): BuildUi {
         message?: string;
         cancelled?: boolean;
         info?: CheckpointInfo;
+        fraction?: number;
       };
       if (m.mem != null) (window as { lcmsBuildMem?: number }).lcmsBuildMem = m.mem;
-      if (m.type === "progress" && m.bytes != null) {
-        const pct = Math.round((100 * m.bytes) / file.size);
-        if (prog) prog.value = pct;
+      if (m.type === "progress" && (m.bytes != null || m.fraction != null)) {
+        if (prog) prog.value = m.fraction != null ? Math.round(100 * m.fraction) : Math.round((100 * m.bytes!) / file.size);
         if (text) {
-          text.textContent = checkpointed
-            ? `building - ${pct} % - showing the part converted so far`
-            : `${(m.bytes / 2 ** 20).toFixed(0)} MB of ${(file.size / 2 ** 20).toFixed(0)} MB - ${m.scans ?? 0} scans`;
+          if (m.fraction != null) {
+            text.textContent = checkpointed
+              ? `building - ${Math.round(100 * m.fraction)} % - showing the part converted so far`
+              : `${Math.round(100 * m.fraction)} % - ${m.scans ?? 0} scans`;
+          } else {
+            text.textContent = checkpointed
+              ? `building - ${Math.round((100 * m.bytes!) / file.size)} % - showing the part converted so far`
+              : `${(m.bytes! / 2 ** 20).toFixed(0)} MB of ${(file.size / 2 ** 20).toFixed(0)} MB - ${m.scans ?? 0} scans`;
+          }
         }
+      } else if (m.type === "pluginlog") {
+        console.log(`plugin: ${m.message ?? ""}`);
       } else if (m.type === "checkpoint" && m.info && m.name) {
         if (currentOut || !worker) return; // a queued checkpoint after the final swap is stale
         checkpointed = true;
@@ -128,13 +147,31 @@ export function attachBuildUi(host: BuildHost): BuildUi {
         refreshStored();
       }
     };
-    worker.postMessage({
-      name: file.name,
-      file,
-      ...(debug ? { options: debug } : {}),
-      ...(stepMs ? { stepMs } : {}),
-      ...(delayMs ? { delayMs } : {}),
-    });
+    const postStart = (): void => {
+      if (!worker) return;
+      worker.postMessage({
+        name: file.name,
+        file,
+        ...(plugin ? { plugin } : {}),
+        ...(debug ? { options: debug } : {}),
+        ...(stepMs ? { stepMs } : {}),
+        ...(delayMs ? { delayMs } : {}),
+      });
+    };
+    if (plugin) {
+      // an input plugin boots in the worker's module-eval cycle; a message delivered
+      // before that boot finishes wedges the runtime, so wait for the ready ping
+      const w = worker;
+      w.addEventListener(
+        "message",
+        (ev: MessageEvent) => {
+          if ((ev.data as { type?: string })?.type === "pluginready" && w === worker) postStart();
+        },
+        { once: true },
+      );
+    } else {
+      postStart();
+    }
     if (pendingCancel) {
       worker.postMessage({ cancel: true });
       pendingCancel = false;
@@ -222,6 +259,9 @@ export function attachBuildUi(host: BuildHost): BuildUi {
       if (!MZML.test(file.name)) return false;
       void start(file);
       return true;
+    },
+    buildWithPlugin(file: File, plugin: { id: string; moduleUrl: string }): void {
+      void start(file, plugin);
     },
     refreshStored: () => void refreshStored(),
     storedList: () => [...cache],

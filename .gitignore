@@ -1,23 +1,30 @@
+# Build output
 target/
+viewer/src/wasm-pkg/
+tools/raw2scans/bin/
+tools/raw2scans/obj/
+
+# Node, Vite and Playwright output
 node_modules/
 dist/
-testdata/synth/
-testdata/out/synth/
-testdata/synth/
-testdata/out/out/
-viewer/src/wasm-pkg/
 viewer/test-results/
 viewer/playwright-report/
+test-results/
+
+# Test data (large; keep out of git and snapshots) and local working files
+testdata/
+viewer/public/local/
+viewer/plugins-local/
+
+# Fixtures: some tracked, some not — listed individually
 viewer/public/fixtures/datasetA.lcms
 viewer/public/fixtures/small_c.lcms
 viewer/public/fixtures/small.mzML
+viewer/public/fixtures/small_dda.mzML
+
+# Licensed third-party code (Thermo RawFileReader clone; never commit)
 RawFileReader/
 
-# Thermo RawFileReader clone (their licence; never commit)
-RawFileReader/
+# Deployment bundles (scripts/make-client-bundle.sh, make-server-bundle.sh)
+client-bundle/
 server-bundle/
-tools/raw2scans/bin/
-tools/raw2scans/obj/
-testdata/out/
-testdata/ms2/
-viewer/public/local/

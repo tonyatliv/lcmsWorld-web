@@ -73,6 +73,19 @@ test("annotationLabels: clamped, rounded, non-numbers fall back", () => {
   }
 });
 
+test("smallValueDecimals: clamped to 1..8, non-numbers fall back", () => {
+  for (const [stored, want] of [
+    [0, 1],
+    [12, 8],
+    [3.5, 3.5],
+    ["x", 3.5],
+    [null, 3.5],
+  ] as [unknown, number][]) {
+    stubStorage({ [SETTINGS_KEY]: JSON.stringify({ smallValueDecimals: stored }) });
+    expect(loadSettings().smallValueDecimals).toBe(want);
+  }
+});
+
 test("corrupt stored value falls back to defaults", () => {
   for (const bad of ["not json at all", "null", '"a string"', "[1,2]"]) {
     stubStorage({ [SETTINGS_KEY]: bad });
@@ -106,4 +119,30 @@ test("subscribe fires on save and can be unsubscribed", () => {
   off();
   saveSettings({ ...DEFAULT_SETTINGS });
   expect(calls).toBe(1);
+});
+
+test("render distance: automatic is short on touch screens (with a draw limit), medium elsewhere", async () => {
+  const { renderDistanceOf, DEFAULT_SETTINGS: D } = await import("../src/ui/settings.ts");
+  expect(D.renderDistance).toBe("auto");
+  expect(renderDistanceOf("auto", true)).toEqual({ detail: 3, draw: 8 });
+  expect(renderDistanceOf("auto", false)).toEqual({ detail: 6, draw: Infinity });
+  expect(renderDistanceOf("full", true)).toEqual({ detail: Infinity, draw: Infinity });
+});
+
+test("resolution: automatic is at most 1 on touch screens and the screen's own elsewhere", async () => {
+  const { resolutionOf, DEFAULT_SETTINGS: D } = await import("../src/ui/settings.ts");
+  expect(D.resolution).toBe("auto");
+  expect(resolutionOf("auto", true, 3)).toBe(1);
+  expect(resolutionOf("auto", false, 2)).toBe(2);
+  expect(resolutionOf("full", true, 3)).toBe(3);
+  expect(resolutionOf("standard", false, 0.8)).toBe(0.8);
+  expect(resolutionOf("low", false, 2)).toBe(0.6);
+  expect(resolutionOf("full", false, 0)).toBe(1);
+});
+
+test("unknown render distance or resolution values fall back to automatic", () => {
+  localStorage.setItem("lcmsworld.settings", JSON.stringify({ renderDistance: "huge", resolution: 7 }));
+  const s = loadSettings();
+  expect(s.renderDistance).toBe("auto");
+  expect(s.resolution).toBe("auto");
 });

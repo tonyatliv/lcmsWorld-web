@@ -3,7 +3,7 @@
 The bundle (K7, built by `scripts/make-server-bundle.sh`) is one folder: the built
 viewer (`index.html`, `assets/`, `demo/`), `api.php`, `config.php`, `.htaccess`,
 `server.json`, `convert.html`, `convert.js`, plus `data/`, `inbox/`, `jobs/`,
-`bin/lcms` and `bin/raw2scans/`.
+`bin/lcms`, `bin/raw2scans/` and, when installed, `plugins/`.
 
 ## Steps
 
@@ -58,4 +58,8 @@ location ~ \.php$ {
 
 `php-cli` (for tests) or `php-fpm` (for serving) must be installed; `bash` must
 exist for `convert`. `bin/raw2scans` contains Thermo's library and is covered
-by Thermo's licence — see `tools/raw2scans/README.md`.
+by Thermo's licence — see `tools/raw2scans/README.md`. If the bundle has a
+`plugins/` folder (the RAW input plugin, copied from `viewer/plugins-local/`
+by the bundle script), drop it in unchanged: it is served statically, the
+viewer fetches `plugins/manifest.json` at start-up and shows the plugin's
+licence notice before first use. Without it the viewer has no .raw input.

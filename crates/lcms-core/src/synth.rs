@@ -375,7 +375,7 @@ pub struct WriteOptions {
     /// 64-bit float arrays when true, 32-bit when false.
     pub bits64: bool,
     pub zlib: bool,
-    /// Wrap in <indexedmzML> with a trailing (dummy) index list.
+    /// Wrap in `<indexedmzML>` with a trailing (dummy) index list.
     pub indexed: bool,
     /// Write scan start times in minutes (with the minute unit) instead of seconds.
     pub rt_minutes: bool,

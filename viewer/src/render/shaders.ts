@@ -77,7 +77,9 @@ export const WIREFRAME_CONFIG = {
   depthBias: 2e-5,
   /** Unless View > "Show small values" is ticked, lines are left off data whose height
    * is below this fraction of the full height scale, so the flat base is not covered
-   * in lines. (C++ baseRemoval: 3.5 / 3 vertices / 3500 = 0.00033; before: 0.002) */
+   * in lines. (C++ baseRemoval: 3.5 / 3 vertices / 3500 = 0.00033; before: 0.002)
+   * Documentation only: the run-time value is View > "Small-value decimals"
+   * (cutoff = 10^-d; the default 3.5 reproduces this number). */
   smallCutoff: 0.00033,
   /** Full-detail data points: lines are dropped where they would be too dense. The
    * measure is the on-screen spacing of neighbouring lines: the smaller of a data

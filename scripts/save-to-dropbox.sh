@@ -59,5 +59,6 @@ rsync -rt --delete --modify-window=2 \
   --exclude 'viewer/playwright-report/' \
   --exclude 'testdata/synth/' \
   --exclude 'testdata/out/' \
+  --exclude 'viewer/plugins-local/' \
   "$REPO/" "$MIRROR/"
 echo "Mirrored source to: $MIRROR"

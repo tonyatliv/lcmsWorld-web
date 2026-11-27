@@ -13,7 +13,7 @@ export default defineConfig({
       use: {
         browserName: "chromium",
         baseURL: "http://localhost:5173",
-        // l4.spec drives two live pages in one browser: without these, the
+        // linked-cameras.spec drives two live pages in one browser: without these, the
         // background tab's RAF and message delivery are throttled to ~1 Hz
         // and camera-link messages arrive as stale echoes seconds late.
         launchOptions: {

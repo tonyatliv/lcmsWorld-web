@@ -6,12 +6,12 @@ import {
   boxOutsideFrustum,
   BUDGET_FRACTION,
   frustumPlanes,
-  cellPx,
   CELL_PX_AT_DETAIL_1,
   select,
+  SizeCache,
   tileBox,
   tileCost,
-  tileScreenSize,
+  visibleCellPx,
   type SelectBudgets,
   type Selection,
 } from "../src/tiles/Selector.ts";
@@ -159,7 +159,7 @@ describe("Selector (PLAN_FIX2 E1, PLAN_FIX4 H2)", () => {
       let worst = 0;
       for (const item of s.draw) {
         if (tidx.kind[item.idx] !== 0 || tidx.childCount[item.idx] === 0) continue;
-        worst = Math.max(worst, cellPx(tidx, item.idx, tileScreenSize(tidx, item.idx, transform, target, vp, W, H)));
+        worst = Math.max(worst, visibleCellPx(tidx, item.idx, transform, target, vp, W, H, 0.35));
       }
       // far out the size rule alone decides; closer in the budget may stop refinement,
       // but because the blockiest tiles are refined first the worst case stays small
@@ -316,6 +316,206 @@ describe("Selector (PLAN_FIX2 E1, PLAN_FIX4 H2)", () => {
       if ([...r0].some((idx) => !withoutMemory.has(idx))) shown = true;
     }
     expect(shown, "no distance where hysteresis made a difference: test is not exercising it").toBe(true);
+  });
+});
+
+describe("cell size measure (visibleCellPx)", () => {
+  function low(azimuth: number, elevation: number, distance: number): { cam: OrbitCamera; vp: Float32Array } {
+    const cam = new OrbitCamera();
+    cam.setAzimuth(azimuth);
+    cam.setElevation(elevation);
+    cam.setDistance(distance);
+    return { cam, vp: cam.viewProjection(W, H) as unknown as Float32Array };
+  }
+  const measure = (i: number, vp: Float32Array): number => visibleCellPx(tidx, i, transform, target, vp, W, H, 0.35);
+  const reachesBehind = (i: number, vp: Float32Array): boolean => {
+    const b = tileBox(tidx, i, transform, target, 0);
+    return [b[0], b[1]].some((x) => [b[4], b[5]].some((z) => vp[3] * x + vp[11] * z + vp[15] <= 0));
+  };
+
+  // user report (low-resolution block mid-screen): looking along m/z at a low angle, a tile
+  // running away from the camera was rated by its average cell and left unrefined
+  for (const [azimuth, elevation, distance] of [[1.56144, 0.3578, 0.0435], [1.56, 0.1, 0.05], [1.56, 0.3, 0.3], [0.175, 0.15, 0.3]]) {
+    it(`no blocky place anywhere on the ground in view (${azimuth}, ${elevation}, ${distance})`, () => {
+      const { cam, vp } = low(azimuth, elevation, distance);
+      const s = run(vp, () => true, new Set());
+      const threshold = CELL_PX_AT_DETAIL_1 / 5;
+      let sampled = 0;
+      for (let a = 0.5; a < 40; a++) {
+        for (let b = 0.5; b < 24; b++) {
+          const px = (a / 40) * W;
+          const py = (b / 24) * H;
+          const g = cam.rayToGround(px, py, W, H);
+          if (!g) continue;
+          const mz = target.mz + g.x / transform.kx;
+          const rt = target.rt + g.z / transform.kz;
+          const item = s.draw.find(
+            ({ idx }) => mz >= tidx.mzMin[idx] && mz <= tidx.mzMax[idx] && rt >= tidx.rtMin[idx] && rt <= tidx.rtMax[idx],
+          );
+          if (!item || tidx.kind[item.idx] !== 0 || tidx.childCount[item.idx] === 0) continue;
+          // the cell there, measured by projecting both its sides
+          const project = (x: number, z: number): [number, number] => {
+            const w = vp[3] * x + vp[11] * z + vp[15];
+            return [((vp[0] * x + vp[8] * z + vp[12]) / w) * (W / 2), ((vp[1] * x + vp[9] * z + vp[13]) / w) * (H / 2)];
+          };
+          const box = tileBox(tidx, item.idx, transform, target, 0);
+          const hx = (box[1] - box[0]) / 128 / 2;
+          const hz = (box[5] - box[4]) / 64 / 2;
+          const x0 = project(g.x - hx, g.z);
+          const x1 = project(g.x + hx, g.z);
+          const z0 = project(g.x, g.z - hz);
+          const z1 = project(g.x, g.z + hz);
+          const cell = Math.max(Math.hypot(x1[0] - x0[0], x1[1] - x0[1]), Math.hypot(z1[0] - z0[0], z1[1] - z0[1]));
+          expect(cell).toBeLessThanOrEqual(threshold * 1.05);
+          sampled++;
+        }
+      }
+      expect(sampled).toBeGreaterThan(100);
+    });
+  }
+
+  it("tiles reaching behind the camera have a finite load priority, in order with the others", () => {
+    const { vp } = low(0.175, 0.12, 0.3);
+    const resident = new Set<number>();
+    for (let i = 0; i < tidx.rootCount; i++) resident.add(i);
+    const seen = new Map<number, number>();
+    let prev = new Set<number>();
+    for (let f = 0; f < 500; f++) {
+      const s = run(vp, (i) => resident.has(i), prev);
+      prev = s.refined;
+      if (s.want.length === 0) break;
+      for (const w of s.want) {
+        seen.set(w.idx, w.priority);
+        resident.add(w.idx);
+      }
+    }
+    const behind = [...seen.keys()].filter((i) => reachesBehind(i, vp));
+    const front = [...seen.keys()].filter((i) => !reachesBehind(i, vp));
+    expect(behind.length, "the test is not exercising it").toBeGreaterThan(0);
+    for (const [i, priority] of seen) {
+      expect(Number.isFinite(priority)).toBe(true);
+      expect(priority).toBeLessThanOrEqual(measure(i, vp));
+    }
+    expect(front.some((f) => behind.some((b) => seen.get(f)! > seen.get(b)!))).toBe(true);
+  });
+
+  it("is 0 for a tile with no part of its box in view", () => {
+    const deep = vpAt(0.05);
+    const planes = frustumPlanes(deep);
+    let checked = 0;
+    for (let i = 0; i < tidx.tileCount; i += 97) {
+      const b = tileBox(tidx, i, transform, target, 0.35);
+      if (!boxOutsideFrustum(planes, b[0], b[1], b[2], b[3], b[4], b[5])) continue;
+      expect(measure(i, deep)).toBe(0);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+});
+
+describe("tile sizes kept while the view stays the same (SizeCache)", () => {
+  interface View {
+    az: number;
+    d: number;
+    mz: number;
+    w: number;
+    maxHeight: number;
+    sx: number;
+  }
+  const base: View = { az: 0.2, d: 0.2, mz: 900, w: W, maxHeight: 0.35, sx: 1 };
+  const go = (v: View, sizes?: SizeCache, index: TileIndex = tidx): Selection => {
+    const cam = new OrbitCamera();
+    cam.setAzimuth(v.az);
+    cam.setElevation(0.3);
+    cam.setDistance(v.d);
+    return select({
+      tidx: index, transform: { ...transform, sx: v.sx }, target: { mz: v.mz, rt: 8000 }, vp: cam.viewProjection(v.w, H) as unknown as Float32Array,
+      viewW: v.w, viewH: H, detail: 5, maxHeight: v.maxHeight, isResident: () => true, prevRefined: new Set(), budgets: DEFAULT, sizes,
+    });
+  };
+
+  it("a still view is measured once, with the same result", () => {
+    const sizes = new SizeCache();
+    const first = go(base, sizes);
+    expect(sizes.measured).toBeGreaterThan(0);
+    const again = go(base, sizes);
+    expect(sizes.measured).toBe(0);
+    expect(again.draw).toEqual(first.draw);
+    expect(again.draw).toEqual(go(base).draw);
+  });
+  for (const change of [{ az: 0.2001 }, { d: 0.2001 }, { mz: 900.01 }, { w: W - 1 }, { maxHeight: 0.36 }, { sx: 1.01 }] as Partial<View>[]) {
+    it(`any change of the view is measured afresh: ${Object.keys(change)[0]}`, () => {
+      const sizes = new SizeCache();
+      go(base, sizes);
+      const v = { ...base, ...change };
+      const s = go(v, sizes);
+      expect(sizes.measured).toBeGreaterThan(0);
+      const fresh = go(v);
+      expect(s.draw).toEqual(fresh.draw);
+      expect([...s.refined]).toEqual([...fresh.refined]);
+    });
+  }
+  it("another file's tiles (or a checkpoint's) are measured afresh in the same view", () => {
+    const sizes = new SizeCache();
+    go(base, sizes);
+    go(base, sizes, { ...tidx });
+    expect(sizes.measured).toBeGreaterThan(0);
+  });
+});
+
+describe("render distance (detailDistance)", () => {
+  const view = (el: number, d: number) => {
+    const cam = new OrbitCamera();
+    cam.setAzimuth(0.175);
+    cam.setElevation(el);
+    cam.setDistance(d);
+    return { vp: cam.viewProjection(W, H) as unknown as Float32Array, eye: cam.eye() };
+  };
+  const go = (v: { vp: Float32Array; eye: ArrayLike<number> }, far?: number): Selection =>
+    select({ tidx, transform, target, vp: v.vp, viewW: W, viewH: H, detail: 5, maxHeight: 0.35, isResident: () => true, prevRefined: new Set(), budgets: DEFAULT, detailDistance: far, eye: v.eye });
+  const points = (s: Selection): number => s.draw.reduce((n, x) => n + (tidx.kind[x.idx] === 0 ? 0 : tidx.nPoints[x.idx]), 0);
+
+  it("no limit is the same as before, and a view from above is not touched by any limit", () => {
+    for (const v of [view(0.7, 0.3), view(0.05, 0.05)]) expect(go(v, Infinity).draw).toEqual(go(v).draw);
+    const above = view(1.2, 0.3);
+    expect(go(above, 3).draw).toEqual(go(above).draw);
+  });
+  it("a draw limit: nothing whose nearest point is further away is drawn or asked for", () => {
+    const v = view(0.05, 0.03);
+    const cam = Math.hypot(v.eye[0], v.eye[1], v.eye[2]);
+    const s = select({ tidx, transform, target, vp: v.vp, viewW: W, viewH: H, detail: 5, maxHeight: 0.35, isResident: (i) => i % 5 !== 0, prevRefined: new Set(), budgets: DEFAULT, detailDistance: 3, drawDistance: 8, eye: v.eye });
+    const ids = [...s.draw.map((x) => x.idx), ...s.want.map((w) => w.idx)];
+    expect(ids.length).toBeGreaterThan(0);
+    for (const i of ids) {
+      const b = tileBox(tidx, i, transform, target, 0.35);
+      const dx = Math.max(b[0] - v.eye[0], 0, v.eye[0] - b[1]);
+      const dy = Math.max(b[2] - v.eye[1], 0, v.eye[1] - b[3]);
+      const dz = Math.max(b[4] - v.eye[2], 0, v.eye[2] - b[5]);
+      expect(Math.hypot(dx, dy, dz) / cam).toBeLessThanOrEqual(8 + 1e-9);
+    }
+    expect(s.draw.length).toBeLessThan(go(v, 3).draw.length);
+  });
+  it("at a shallow angle close in, less is drawn far away; what is near is as before", () => {
+    const v = view(0.05, 0.003);
+    const full = go(v);
+    const short = go(v, 3);
+    expect(points(short)).toBeLessThan(points(full) * 0.5); // 440 k -> 165 k on this synthetic file
+    // within the render distance nothing changes: every tile drawn there is drawn the same
+    const cam = Math.hypot(v.eye[0], v.eye[1], v.eye[2]);
+    const nearest = (i: number): number => {
+      const b = tileBox(tidx, i, transform, target, 0.35);
+      const dx = Math.max(b[0] - v.eye[0], 0, v.eye[0] - b[1]);
+      const dy = Math.max(b[2] - v.eye[1], 0, v.eye[1] - b[3]);
+      const dz = Math.max(b[4] - v.eye[2], 0, v.eye[2] - b[5]);
+      return Math.hypot(dx, dy, dz) / cam;
+    };
+    const near = full.draw.filter((x) => nearest(x.idx) <= 3).map((x) => x.idx);
+    expect(near.length).toBeGreaterThan(0);
+    const drawnShort = new Set(short.draw.map((x) => x.idx));
+    for (const i of near) expect(drawnShort.has(i)).toBe(true);
+    // and nothing goes missing: the drawn tiles still cover the same ground
+    const area = (s: Selection): number => s.draw.filter((x) => x.clip === null).reduce((a, x) => a + (tidx.mzMax[x.idx] - tidx.mzMin[x.idx]) * (tidx.rtMax[x.idx] - tidx.rtMin[x.idx]), 0);
+    expect(area(short)).toBeGreaterThan(area(full) * 0.98);
   });
 });
 

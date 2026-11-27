@@ -14,6 +14,10 @@ mkdir -p "$BUNDLE"
 # the built viewer (index.html, assets, demo/)
 cp -a "$REPO/viewer/dist/." "$BUNDLE/"
 
+# viewer/public/local/ is dev-only test data (hundreds of MB), not part of the
+# K7 layout (PLAN_SERVER 1.5): never ship it
+rm -rf "$BUNDLE/local"
+
 # everything in server/ except tests/
 for f in api.php config.php .htaccess server.json convert.html convert.js README-DEPLOY.md; do
     cp "$REPO/server/$f" "$BUNDLE/$f"
@@ -45,6 +49,14 @@ else
     echo "note: raw2scans not included (no dotnet and no tools/raw2scans/publish)" >&2
 fi
 [ -f "$BUNDLE/bin/raw2scans/raw2scans" ] && chmod +x "$BUNDLE/bin/raw2scans/raw2scans"
+
+# plugins/ (input plugin plan 2.2): installed input plugins (e.g. the RAW
+# reader). Copied from the gitignored viewer/plugins-local/; without this
+# directory the bundle behaves exactly as it does without any plugin.
+if [ -d "$REPO/viewer/plugins-local" ]; then
+    echo "copying plugins from viewer/plugins-local/"
+    cp -a "$REPO/viewer/plugins-local" "$BUNDLE/plugins"
+fi
 
 echo "server-bundle:"
 find "$BUNDLE" -maxdepth 2 | sort | sed "s|$BUNDLE|.|"

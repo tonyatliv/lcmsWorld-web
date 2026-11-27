@@ -25,6 +25,16 @@ export interface MergeInfo {
 export interface PaneInfo {
   title: string;
   subtitle?: string;
+  /** show the Overlay/Merged toggle (a multi-spectrum selection) even when
+      the merged view draws a single series (the button must not disappear,
+      or the mode cannot be changed back) */
+  modeVisible?: boolean;
+  /** identity of the shown selection: re-showing the same key (the
+      Overlay/Merged toggle repaints the pane) keeps the current zoom; a new
+      key resets it. Omitted = always reset. */
+  key?: string;
+  /** the full m/z range, when it is not the shown spectra's own (views to be compared) */
+  mzRange?: [number, number];
 }
 
 export type PaneMode = "overlay" | "average";
@@ -33,6 +43,8 @@ export interface PaneHandle {
   show(spectra: PaneSpectrum[], info: PaneInfo): void;
   clear(): void;
   resize(): void;
+  /** current m/z view (null = auto/full); used by tests */
+  domainView(): [number, number] | null;
   setMerge(info: MergeInfo | null): void;
 }
 
@@ -149,13 +161,15 @@ export function attachSpectrumPane(
 
   let spectra: PaneSpectrum[] = [];
   let domain: [number, number] | null = null; // m/z view; null = auto
+  let lastKey: string | null = null;
+  let mzRange: [number, number] | null = null;
   let drag: { x0: number; x1: number } | null = null;
   let lastTap = 0;
 
   function fullDomain(): [number, number] {
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (const sp of spectra) {
+    let lo = mzRange ? mzRange[0] : Infinity;
+    let hi = mzRange ? mzRange[1] : -Infinity;
+    for (const sp of mzRange ? [] : spectra) {
       if (sp.mz.length === 0) continue;
       lo = Math.min(lo, sp.mz[0]);
       hi = Math.max(hi, sp.mz[sp.mz.length - 1]);
@@ -167,6 +181,15 @@ export function attachSpectrumPane(
     if (!Number.isFinite(lo) || hi <= lo) return [0, 1];
     const pad = (hi - lo) * 0.03;
     return [lo - pad, hi + pad];
+  }
+
+  /** the intensity drawn as 100 % */
+  function fullIntensity(): number {
+    let yMax = 0;
+    for (const sp of spectra) {
+      for (let i = 0; i < sp.intensity.length; i++) yMax = Math.max(yMax, sp.intensity[i]);
+    }
+    return yMax > 0 ? yMax : 1;
   }
 
   function resize(): void {
@@ -193,11 +216,7 @@ export function attachSpectrumPane(
     g.fillRect(0, 0, w, h);
     if (spectra.length === 0) return;
     const [x0, x1] = domain ?? fullDomain();
-    let yMax = 0;
-    for (const sp of spectra) {
-      for (let i = 0; i < sp.intensity.length; i++) yMax = Math.max(yMax, sp.intensity[i]);
-    }
-    if (yMax <= 0) yMax = 1;
+    const yMax = fullIntensity();
     const dpr = window.devicePixelRatio || 1;
     const mL = ML_CSS * dpr;
     const mR = MR_CSS * dpr;
@@ -219,13 +238,17 @@ export function attachSpectrumPane(
     g.globalAlpha = 1;
     g.fillStyle = ink;
     g.font = `${11 * dpr}px monospace`;
-    const xStep = axisStep(x1 - x0);
+    // roughly double the old ~5 labels, capped by the plot width so the
+    // labels (up to ~6 chars at zoom) cannot collide
+    const xStep = axisStep(x1 - x0, Math.max(4, Math.min(14, Math.floor(pw / dpr / 46))));
     for (let v = Math.ceil(x0 / xStep) * xStep; v <= x1; v += xStep) {
       const px = X(v);
-      g.globalAlpha = 0.25;
+      // a small tab below the axis instead of a gridline across the plot, so
+      // the ticks cannot be mistaken for (or wash out) spectrum stems
+      g.globalAlpha = 0.55;
       g.beginPath();
-      g.moveTo(px, mT);
-      g.lineTo(px, mT + ph);
+      g.moveTo(px, mT + ph);
+      g.lineTo(px, mT + ph + 5 * dpr);
       g.stroke();
       g.globalAlpha = 1;
       const label = xStep >= 1 ? v.toFixed(0) : v.toFixed(Math.min(4, -Math.floor(Math.log10(xStep))));
@@ -244,12 +267,13 @@ export function attachSpectrumPane(
       g.lineWidth = 1.4 * dpr;
       g.beginPath();
       if (sp.centroid && sp.fraction) {
-        // merged: peaks present in few of the spectra are drawn fainter
+        // merged: peaks present in few of the spectra are drawn fainter; the
+        // 0.45 floor keeps them clearly darker than the 0.25 gridlines
         g.stroke();
         for (let i = 0; i < sp.mz.length; i++) {
           const px = X(sp.mz[i]);
           if (px < mL - 1 || px > mL + pw + 1) continue;
-          g.globalAlpha = 0.2 + 0.8 * sp.fraction[i];
+          g.globalAlpha = 0.45 + 0.55 * sp.fraction[i];
           g.beginPath();
           g.moveTo(px, Y(0));
           g.lineTo(px, Y(sp.intensity[i] / yMax));
@@ -319,10 +343,7 @@ export function attachSpectrumPane(
     const cssX = ev.clientX - rect.left;
     const [x0, x1] = domain ?? fullDomain();
     const mz = toMzCss(cssX, rect.width, x0, x1);
-    let yMax = 1;
-    for (const sp of spectra) {
-      for (let i = 0; i < sp.intensity.length; i++) yMax = Math.max(yMax, sp.intensity[i]);
-    }
+    const yMax = fullIntensity();
     let shown: PaneSpectrum | null = null;
     let k = -1;
     let bestD = Infinity;
@@ -375,6 +396,23 @@ export function attachSpectrumPane(
     domain = null;
     draw();
   });
+  // wheel zooms the m/z axis about the cursor (camera-like exponential step);
+  // zooming out past the full domain returns to auto, as dbl-click does.
+  canvas.addEventListener("wheel", (ev) => {
+    if (spectra.length === 0 || ev.deltaY === 0) return;
+    ev.preventDefault();
+    const [x0, x1] = domain ?? fullDomain();
+    const rect = canvas.getBoundingClientRect();
+    const mz = toMzCss(ev.clientX - rect.left, rect.width, x0, x1);
+    const f = Math.exp(ev.deltaY * 0.0015);
+    const full = fullDomain();
+    if (f > 1 && (x1 - x0) * f >= full[1] - full[0]) {
+      domain = null;
+    } else if ((x1 - x0) * f > (full[1] - full[0]) * 1e-6) {
+      domain = [mz - (mz - x0) * f, mz + (x1 - mz) * f];
+    }
+    draw();
+  }, { passive: false });
 
   modeBtn.addEventListener("click", () => {
     const next: PaneMode = ctx.mode === "overlay" ? "average" : "overlay";
@@ -386,16 +424,20 @@ export function attachSpectrumPane(
   return {
     show(sp, info) {
       spectra = sp;
-      domain = null;
+      if (info.key === undefined || info.key !== lastKey) domain = null;
+      lastKey = info.key ?? null;
+      mzRange = info.mzRange ?? null;
       titleEl.textContent = info.title;
       subEl.textContent = info.subtitle ?? "";
-      modeBtn.hidden = sp.length <= 1;
+      modeBtn.hidden = info.modeVisible !== true;
       modeBtn.textContent = ctx.mode === "overlay" ? "Overlay" : "Merged";
       resize();
     },
     clear() {
       spectra = [];
       domain = null;
+      lastKey = null;
+      mzRange = null;
       titleEl.textContent = "";
       subEl.textContent = "";
       modeBtn.hidden = true;
@@ -403,6 +445,7 @@ export function attachSpectrumPane(
       mergeEl.hidden = true;
       draw();
     },
+    domainView: () => domain,
     resize,
     setMerge(info) {
       const was = mergeEl.hidden;

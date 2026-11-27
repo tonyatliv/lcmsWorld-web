@@ -202,11 +202,32 @@ describe("payload decoders (synthetic buffers)", () => {
 
 describe("HttpRangeSource", () => {
   it("throws a clear error when the server answers 200", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ status: 200, ok: true });
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      headers: new Headers({ "content-type": "application/octet-stream" }),
+    });
     vi.stubGlobal("fetch", fetchMock);
     const src = new HttpRangeSource("/file.lcms");
     await expect(src.read(0, 64)).rejects.toThrow(/range requests/);
     expect(fetchMock.mock.calls[0][1].headers.Range).toBe("bytes=0-63");
+    vi.unstubAllGlobals();
+  });
+
+  it("a missing file served as the app's web page (200, text/html) is reported as not found", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ status: 200, ok: true, headers: new Headers({ "content-type": "text/html; charset=utf-8" }) }),
+    );
+    const src = new HttpRangeSource("/missing.lcms");
+    await expect(src.read(0, 64)).rejects.toThrow(/file not found: \/missing\.lcms/);
+    vi.unstubAllGlobals();
+  });
+
+  it("a 404 is reported as not found", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 404, ok: false, headers: new Headers() }));
+    const src = new HttpRangeSource("/missing.lcms");
+    await expect(src.read(0, 64)).rejects.toThrow(/file not found: \/missing\.lcms \(HTTP 404\)/);
     vi.unstubAllGlobals();
   });
 });
