@@ -1,7 +1,7 @@
 // MS2 view 1.7: the spectrum pane (Canvas 2D). attachSpectrumPane(root, ctx):
 // root is the #ms2pane element; draws sticks (centroid) or a polyline
 // (profile) with m/z and relative-intensity axes, drag zoom, dbl-click reset,
-// hover tooltip and labels for the ten most intense peaks.
+// hover tooltip and m/z labels on the tallest peaks in view (chooseLabels).
 
 export interface PaneSpectrum {
   mz: Float64Array;
@@ -22,9 +22,78 @@ export interface MergeInfo {
   label: string;
 }
 
+/** One fragment-ion label (PLAN_FRAGMENTS 3.7): the ion matched to peak `peak`
+ * of the shown spectrum, with its calculated m/z and error against that peak.
+ * (R7) type "other": a stored ion type the file names; `name` is that name. */
+export interface PaneIonLabel {
+  peak: number;
+  type: "a" | "b" | "y" | "other";
+  pos: number;
+  charge: number;
+  ionMz: number;
+  ppm: number;
+  name?: string;
+}
+
+/** the fields ionLabelText needs, shared by peak labels and strip ticks (R7) */
+export interface PaneIonShort {
+  type: "a" | "b" | "y" | "other";
+  pos: number;
+  charge: number;
+  name?: string;
+}
+
+/** label colour per ion type (3.7) */
+export const ION_COLORS: Record<PaneIonLabel["type"], string> = {
+  b: "#1864ab",
+  y: "#c92a2a",
+  a: "#2b8a3e",
+  other: "#868e96",
+};
+
+/** `b5` at charge 1, `y3 2+` above: the short name drawn on the peak.
+ * (R7) an "other" ion shows the file's ion-type name instead of a letter+number. */
+export function ionLabelText(l: PaneIonShort): string {
+  if (l.type === "other") return `${l.name ?? "ion"}${l.charge > 1 ? ` ${l.charge}+` : ""}`;
+  return `${l.type}${l.pos}${l.charge > 1 ? ` ${l.charge}+` : ""}`;
+}
+
+/** at most this many ion labels, most intense first (3.7) */
+export const FRAG_LABEL_MAX = 30;
+
+/** one ion of the top strip drawn for a borrowed identification (3.9 amendment):
+ * a tick and optional short text at its calculated m/z, not tied to any peak */
+export interface PaneStripIon {
+  mz: number;
+  type: "a" | "b" | "y" | "other";
+  pos: number;
+  charge: number;
+  name?: string;
+}
+
+/** one peptide of the DIA list under the title (3.11): label, charge, matched ion
+ * count, and whether it is the active (labelling) identification */
+export interface PaneFragRow {
+  label: string;
+  charge: number;
+  ions: number;
+  active: boolean;
+}
+
 export interface PaneInfo {
   title: string;
   subtitle?: string;
+  /** the ions matched to peaks of the (single or merged) shown spectrum (3.7);
+   * absent = no fragment labels: normal stems and m/z labels */
+  ions?: PaneIonLabel[];
+  /** the borrowed identification's ions as a top strip (3.9 amendment; merged
+   * selections and overlays - not the plotted spectra's own ions) */
+  strip?: PaneStripIon[];
+  /** the DIA peptide drop-down under the title (3.11); choosing entry `i` calls
+   * onFragPick(i) (the placeholder calls it with -1), making that peptide the labelling one */
+  fragList?: { rows: PaneFragRow[] };
+  /** when set, a warning icon follows the title with this tooltip (3.9 amendment) */
+  warning?: string;
   /** show the Overlay/Merged toggle (a multi-spectrum selection) even when
       the merged view draws a single series (the button must not disappear,
       or the mode cannot be changed back) */
@@ -45,6 +114,8 @@ export interface PaneHandle {
   resize(): void;
   /** current m/z view (null = auto/full); used by tests */
   domainView(): [number, number] | null;
+  /** the ion labels the last draw produced (CSS x), for e2e checks */
+  debugIonLabels(): { text: string; x: number; color: string; peak: number }[];
   setMerge(info: MergeInfo | null): void;
 }
 
@@ -108,6 +179,44 @@ export function axisStep(span: number, minLabels = 5): number {
   return mag * 10;
 }
 
+/** Shift+wheel height stretch limit */
+export const Y_ZOOM_MAX = 1000;
+/** peaks drawn lower than this share of the plot height get no m/z label */
+export const LABEL_MIN_REL = 0.02;
+
+/** an axis percentage: whole numbers from 10 up, then enough digits to tell steps apart */
+export function pctLabel(v: number): string {
+  if (v >= 10) return v.toFixed(0);
+  if (v >= 1) return v.toFixed(1);
+  return v.toPrecision(2);
+}
+
+/**
+ * Which peaks get an m/z label: those in [lo, hi] (px), tallest first, each at least
+ * `minSep` px from the labels already chosen, at most `max`; peaks drawn lower than `minRel`
+ * of the plot height (`rel`: height as a share of the plot, may exceed 1 when clipped) get none.
+ */
+export function chooseLabels(
+  px: ArrayLike<number>,
+  rel: ArrayLike<number>,
+  lo: number,
+  hi: number,
+  minSep: number,
+  max: number,
+  minRel: number,
+): number[] {
+  const cand: number[] = [];
+  for (let i = 0; i < px.length; i++) if (px[i] >= lo && px[i] <= hi && rel[i] >= minRel) cand.push(i);
+  cand.sort((a, b) => rel[b] - rel[a]);
+  const out: number[] = [];
+  for (const i of cand) {
+    if (out.length >= max) break;
+    if (out.some((j) => Math.abs(px[j] - px[i]) < minSep)) continue;
+    out.push(i);
+  }
+  return out;
+}
+
 export function attachSpectrumPane(
   root: HTMLElement,
   ctx: {
@@ -116,13 +225,29 @@ export function attachSpectrumPane(
     /** add (+n) or remove (-n) spectra on one side of the merge */
     onMerge?: (side: "before" | "after", delta: number) => void;
     onMergeReset?: () => void;
+    /** a DIA peptide was chosen from the drop-down (3.11); -1 = the placeholder */
+    onFragPick?: (index: number) => void;
     onClose?: () => void;
   },
 ): PaneHandle {
   const titleEl = document.createElement("div");
   titleEl.className = "ms2-title";
+  const titleText = document.createElement("span");
+  const warnEl = document.createElement("span"); // borrowed-identification warning (3.9 amendment)
+  warnEl.className = "ms2-warn";
+  warnEl.textContent = "⚠";
+  warnEl.hidden = true;
+  titleEl.append(titleText, warnEl);
   const subEl = document.createElement("div");
   subEl.className = "ms2-sub";
+  // DIA peptide list (3.11): a drop-down so the choice costs one line of the pane
+  // (user, 2026-12-02); option 0 is the placeholder, option i+1 is entry i;
+  // picking the placeholder clears the labelling peptide (onFragPick(-1))
+  const fragEl = document.createElement("select");
+  fragEl.className = "frag-select";
+  fragEl.hidden = true;
+  fragEl.title = "Identifications in this window and at this time, best-explaining first (3.11)";
+  fragEl.addEventListener("change", () => ctx.onFragPick?.(fragEl.selectedIndex - 1));
   const modeBtn = document.createElement("button");
   modeBtn.type = "button";
   modeBtn.className = "ms2-mode";
@@ -155,16 +280,22 @@ export function attachSpectrumPane(
   const resetBtn = mkBtn("reset", "Back to the selected spectrum only", () => ctx.onMergeReset?.());
   const closeBtn = mkBtn("\u00d7", "Close the spectrum pane", () => ctx.onClose?.());
   mergeEl.append(addBefore, subBefore, mergeLabel, subAfter, addAfter, resetBtn, closeBtn);
-  root.append(titleEl, subEl, mergeEl, modeBtn, canvas, tip);
+  root.append(titleEl, subEl, fragEl, mergeEl, modeBtn, canvas, tip);
   enableDragScroll(titleEl);
   enableDragScroll(subEl);
 
   let spectra: PaneSpectrum[] = [];
   let domain: [number, number] | null = null; // m/z view; null = auto
+  let yZoom = 1; // Shift+wheel height stretch: 100 % / yZoom fills the plot; taller peaks clip
   let lastKey: string | null = null;
   let mzRange: [number, number] | null = null;
   let drag: { x0: number; x1: number } | null = null;
   let lastTap = 0;
+  // fragment labels for the shown spectrum (3.7); null = none
+  let ionLabelByPeak: Map<number, PaneIonLabel> | null = null;
+  let drawnIonLabels: { text: string; x: number; color: string; peak: number }[] = [];
+  // borrowed identification strip (3.9 amendment); null = none
+  let strip: PaneStripIon[] | null = null;
 
   function fullDomain(): [number, number] {
     let lo = mzRange ? mzRange[0] : Infinity;
@@ -203,6 +334,10 @@ export function attachSpectrumPane(
     }
     draw();
   }
+  // keep the canvas bitmap in step with the CSS box - pane-divider drags, window
+  // resizes and panel toggles all change it; a stale bitmap is scaled by the browser
+  // and the drawn text stretches with it (user, 2026-12-01)
+  new ResizeObserver(() => resize()).observe(canvas);
 
   function draw(): void {
     const w = canvas.width;
@@ -220,12 +355,18 @@ export function attachSpectrumPane(
     const dpr = window.devicePixelRatio || 1;
     const mL = ML_CSS * dpr;
     const mR = MR_CSS * dpr;
-    const mT = 20 * dpr; // room for an m/z label above a 100 % peak
+    drawnIonLabels = [];
+    const stripH = strip !== null && strip.length > 0 ? 20 * dpr : 0; // borrowed-ion strip band (3.9 amendment)
+    // one line above a 100 % peak for an m/z label, a second line while ion labels
+    // stack under them (user, 2026-12-01: print the m/z above the ion label)
+    const labelled = ionLabelByPeak !== null && spectra.length === 1;
+    const mT = (20 + (labelled ? 13 : 0)) * dpr + stripH;
     const mB = 22 * dpr;
     const pw = w - mL - mR;
     const ph = h - mT - mB;
     const X = (mz: number): number => mL + ((mz - x0) / (x1 - x0)) * pw;
     const Y = (rel: number): number => mT + ph - rel * ph;
+    const H = (rel: number): number => Y(Math.min(1, rel * yZoom)); // a peak's top, clipped at the plot top
     // axes
     g.strokeStyle = ink;
     g.lineWidth = 1 * dpr;
@@ -258,9 +399,44 @@ export function attachSpectrumPane(
     for (let p = 0; p <= 100; p += 25) {
       const py = Y(p / 100);
       g.textAlign = "right";
-      g.fillText(`${p}%`, mL - 5 * dpr, py + 4 * dpr);
+      g.fillText(`${pctLabel(p / yZoom)}%`, mL - 5 * dpr, py + 4 * dpr);
     }
-    // spectra
+    if (yZoom > 1) {
+      g.textAlign = "left";
+      g.fillText(`height \u00d7${yZoom < 10 ? yZoom.toFixed(1) : yZoom.toFixed(0)}`, mL + 6 * dpr, mT + 10 * dpr);
+    }
+    // borrowed identification (3.9 amendment): a tick per ion at its calculated m/z,
+    // short text where they do not collide (chooseLabels again, all on one line)
+    if (strip !== null && stripH > 0) {
+      g.textAlign = "center";
+      const pxs = strip.map((s) => X(s.mz));
+      const rels = strip.map(() => 1);
+      const sep = 38 * dpr;
+      const chosen = new Set(chooseLabels(pxs, rels, mL, mL + pw, sep, Math.max(1, Math.floor(pw / sep)), 0));
+      for (let i = 0; i < strip.length; i++) {
+        const s = strip[i];
+        const px = pxs[i];
+        if (px < mL - 1 || px > mL + pw + 1) continue;
+        const color = ION_COLORS[s.type];
+        g.strokeStyle = color;
+        g.globalAlpha = 0.85;
+        g.beginPath();
+        g.moveTo(px, mT - 2 * dpr);
+        g.lineTo(px, mT - 9 * dpr);
+        g.stroke();
+        g.globalAlpha = 1;
+        if (chosen.has(i)) {
+          const text = ionLabelText(s);
+          g.fillStyle = color;
+          g.fillText(text, px, mT - 10 * dpr);
+          drawnIonLabels.push({ text, x: px / dpr, color, peak: -1 });
+        }
+      }
+      g.fillStyle = ink;
+    }
+    // spectra; while ion labels are shown (single spectrum, 3.7), peaks no ion
+    // matched are drawn at 40 % opacity
+    const dimUnmatched = labelled ? ionLabelByPeak : null;
     for (let s = 0; s < spectra.length; s++) {
       const sp = spectra[s];
       g.strokeStyle = sp.color ?? SERIES_COLORS[s % SERIES_COLORS.length];
@@ -273,45 +449,87 @@ export function attachSpectrumPane(
         for (let i = 0; i < sp.mz.length; i++) {
           const px = X(sp.mz[i]);
           if (px < mL - 1 || px > mL + pw + 1) continue;
-          g.globalAlpha = 0.45 + 0.55 * sp.fraction[i];
+          g.globalAlpha = (0.45 + 0.55 * sp.fraction[i]) * (dimUnmatched && !dimUnmatched.has(i) ? 0.4 : 1);
           g.beginPath();
           g.moveTo(px, Y(0));
-          g.lineTo(px, Y(sp.intensity[i] / yMax));
+          g.lineTo(px, H(sp.intensity[i] / yMax));
           g.stroke();
         }
         g.globalAlpha = 1;
         g.beginPath();
       } else if (sp.centroid) {
-        for (let i = 0; i < sp.mz.length; i++) {
-          const px = X(sp.mz[i]);
-          if (px < mL - 1 || px > mL + pw + 1) continue;
-          g.moveTo(px, Y(0));
-          g.lineTo(px, Y(sp.intensity[i] / yMax));
+        if (dimUnmatched) {
+          // one stroke per peak: unmatched ones carry a different alpha
+          for (let i = 0; i < sp.mz.length; i++) {
+            const px = X(sp.mz[i]);
+            if (px < mL - 1 || px > mL + pw + 1) continue;
+            g.globalAlpha = dimUnmatched.has(i) ? 1 : 0.4;
+            g.beginPath();
+            g.moveTo(px, Y(0));
+            g.lineTo(px, H(sp.intensity[i] / yMax));
+            g.stroke();
+          }
+          g.globalAlpha = 1;
+          g.beginPath();
+        } else {
+          for (let i = 0; i < sp.mz.length; i++) {
+            const px = X(sp.mz[i]);
+            if (px < mL - 1 || px > mL + pw + 1) continue;
+            g.moveTo(px, Y(0));
+            g.lineTo(px, H(sp.intensity[i] / yMax));
+          }
         }
       } else {
         for (let i = 0; i < sp.mz.length; i++) {
           const px = X(sp.mz[i]);
-          const py = Y(sp.intensity[i] / yMax);
+          const py = H(sp.intensity[i] / yMax);
           if (i === 0) g.moveTo(px, py);
           else g.lineTo(px, py);
         }
       }
       g.stroke();
     }
-    // ten most intense peak labels, no overlap (single spectrum only)
+    // m/z labels on the tallest peaks in view, as many as fit without overlapping (single
+    // spectrum only): zooming in, or a wider pane, shows more (user, 2026-11-27)
     if (spectra.length === 1) {
       const sp = spectra[0];
-      const order = Array.from(sp.mz.keys()).sort(
-        (a, b) => sp.intensity[b] - sp.intensity[a],
-      );
-      const placed: number[] = [];
+      const decimals = x1 - x0 < 5 ? 3 : 2;
+      const xs = Array.from(sp.mz, (v) => X(v));
+      const rel = Array.from(sp.intensity, (v) => (v / yMax) * yZoom); // as drawn, before clipping: ranks clipped peaks too
+      const minSep = (decimals === 3 ? 44 : 38) * dpr;
+      const max = Math.max(10, Math.floor(pw / (44 * dpr)));
       g.textAlign = "center";
-      for (const i of order.slice(0, 10)) {
-        const px = X(sp.mz[i]);
-        if (px < mL || px > mL + pw) continue;
-        if (placed.some((q) => Math.abs(q - px) < 38 * dpr)) continue;
-        placed.push(px);
-        g.fillText(sp.mz[i].toFixed(2), px, Y(sp.intensity[i] / yMax) - 4 * dpr);
+      // footprints of the ion labels drawn below: an m/z label whose box crosses one
+      // moves to the line above it instead of being dropped (user, 2026-12-01)
+      const ionSpans: { x: number; hw: number; y: number }[] = [];
+      if (dimUnmatched) {
+        // ion labels (3.7): at most 30 matched peaks, most intense first, none
+        // overlapping (the separation logic of chooseLabels, over the matched subset)
+        const peaks = [...dimUnmatched.keys()];
+        const pxs = peaks.map((p) => xs[p]);
+        const rels = peaks.map((p) => rel[p]);
+        for (const pick of chooseLabels(pxs, rels, mL, mL + pw, minSep, FRAG_LABEL_MAX, LABEL_MIN_REL)) {
+          const peak = peaks[pick];
+          const ion = dimUnmatched.get(peak)!;
+          const text = ionLabelText(ion);
+          const color = ION_COLORS[ion.type];
+          const baseY = Math.max(mT - 4 * dpr, H(sp.intensity[peak] / yMax) - 4 * dpr);
+          g.fillStyle = color;
+          g.fillText(text, xs[peak], baseY);
+          ionSpans.push({ x: xs[peak], hw: g.measureText(text).width / 2 + 2 * dpr, y: baseY });
+          drawnIonLabels.push({ text, x: xs[peak] / dpr, color, peak });
+        }
+        g.fillStyle = ink;
+      }
+      for (const i of chooseLabels(xs, rel, mL, mL + pw, minSep, max, LABEL_MIN_REL)) {
+        const label = sp.mz[i].toFixed(decimals);
+        const half = g.measureText(label).width / 2 + 2 * dpr;
+        let y = Math.max(mT - 4 * dpr, H(sp.intensity[i] / yMax) - 4 * dpr);
+        // an ion label in the way (on this peak or a neighbour): print the m/z one
+        // line above it (user, 2026-12-01); mT keeps that line inside the canvas
+        const hits = ionSpans.filter((s) => Math.abs(s.x - xs[i]) < s.hw + half);
+        if (hits.length > 0) y = Math.min(...hits.map((s) => s.y)) - 13 * dpr;
+        g.fillText(label, xs[i], y);
       }
     }
     // drag rectangle
@@ -361,7 +579,11 @@ export function attachSpectrumPane(
       tip.hidden = false;
       tip.style.left = `${cssX + 10}px`;
       tip.style.top = `${ev.clientY - rect.top + 10}px`;
-      tip.textContent = `${shown.mz[k].toFixed(4)} \u00b7 ${((shown.intensity[k] / yMax) * 100).toFixed(1)}%`;
+      // a matched peak: the ion, its calculated m/z and the error in ppm (3.7)
+      const ion = spectra.length === 1 ? ionLabelByPeak?.get(k) : undefined;
+      tip.textContent = ion
+        ? `${ionLabelText(ion)}  calc ${ion.ionMz.toFixed(4)} \u00b7 ${ion.ppm >= 0 ? "+" : ""}${ion.ppm.toFixed(1)} ppm`
+        : `${shown.mz[k].toFixed(4)} \u00b7 ${((shown.intensity[k] / yMax) * 100).toFixed(1)}%`;
     } else tip.hidden = true;
   });
   canvas.addEventListener("pointerup", (ev) => {
@@ -383,6 +605,7 @@ export function attachSpectrumPane(
       const now = Date.now();
       if (now - lastTap < 350) {
         domain = null;
+        yZoom = 1;
         draw();
       }
       lastTap = now;
@@ -394,11 +617,22 @@ export function attachSpectrumPane(
   });
   canvas.addEventListener("dblclick", () => {
     domain = null;
+    yZoom = 1;
     draw();
   });
   // wheel zooms the m/z axis about the cursor (camera-like exponential step);
   // zooming out past the full domain returns to auto, as dbl-click does.
   canvas.addEventListener("wheel", (ev) => {
+    // Shift+wheel stretches the height, so small peaks can be seen (user, 2026-11-27).
+    // Chrome sends Shift+wheel as a horizontal scroll: deltaX then carries the wheel.
+    if (ev.shiftKey) {
+      const d = ev.deltaY !== 0 ? ev.deltaY : ev.deltaX;
+      if (spectra.length === 0 || d === 0) return;
+      ev.preventDefault();
+      yZoom = Math.min(Y_ZOOM_MAX, Math.max(1, yZoom * Math.exp(-d * 0.0015)));
+      draw();
+      return;
+    }
     if (spectra.length === 0 || ev.deltaY === 0) return;
     ev.preventDefault();
     const [x0, x1] = domain ?? fullDomain();
@@ -424,11 +658,35 @@ export function attachSpectrumPane(
   return {
     show(sp, info) {
       spectra = sp;
-      if (info.key === undefined || info.key !== lastKey) domain = null;
+      if (info.key === undefined || info.key !== lastKey) {
+        domain = null;
+        yZoom = 1;
+      }
       lastKey = info.key ?? null;
       mzRange = info.mzRange ?? null;
-      titleEl.textContent = info.title;
+      ionLabelByPeak = info.ions ? new Map(info.ions.map((l) => [l.peak, l])) : null;
+      strip = info.strip && info.strip.length > 0 ? info.strip : null;
+      drawnIonLabels = [];
+      titleText.textContent = info.title;
+      warnEl.hidden = info.warning === undefined;
+      warnEl.title = info.warning ?? "";
       subEl.textContent = info.subtitle ?? "";
+      fragEl.replaceChildren();
+      if (info.fragList && info.fragList.rows.length > 0) {
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = "label the spectrum with a peptide…";
+        fragEl.append(ph);
+        info.fragList.rows.forEach((r, i) => {
+          const item = document.createElement("option");
+          item.value = String(i);
+          item.textContent = `${r.label}${r.charge > 0 ? ` ${r.charge}+` : ""}  ·  ${r.ions} ions`;
+          fragEl.append(item);
+        });
+        const active = info.fragList.rows.findIndex((r) => r.active);
+        fragEl.selectedIndex = active >= 0 ? active + 1 : 0;
+        fragEl.hidden = false;
+      } else fragEl.hidden = true;
       modeBtn.hidden = info.modeVisible !== true;
       modeBtn.textContent = ctx.mode === "overlay" ? "Overlay" : "Merged";
       resize();
@@ -436,16 +694,25 @@ export function attachSpectrumPane(
     clear() {
       spectra = [];
       domain = null;
+      yZoom = 1;
       lastKey = null;
       mzRange = null;
-      titleEl.textContent = "";
+      ionLabelByPeak = null;
+      strip = null;
+      drawnIonLabels = [];
+      titleText.textContent = "";
+      warnEl.hidden = true;
+      warnEl.title = "";
       subEl.textContent = "";
+      fragEl.hidden = true;
+      fragEl.replaceChildren();
       modeBtn.hidden = true;
       tip.hidden = true;
       mergeEl.hidden = true;
       draw();
     },
     domainView: () => domain,
+    debugIonLabels: () => drawnIonLabels.map((d) => ({ ...d })),
     resize,
     setMerge(info) {
       const was = mergeEl.hidden;

@@ -1247,3 +1247,500 @@ colliding with peaks; it must not cost the normal viewer anything, else drop it.
   `// --- Tests ---` marker) in `mod.rs`. 16 methods/functions called across files and the
   two slice structs became `pub(super)`; `Builder` fields needed nothing (child modules see
   their parent's private fields).
+
+## 2026-11-27 — picking reads the drawn depth instead of ray-marching (user report)
+
+- Problem: at deep zoom the hover pick came from the background unless the cursor was near a
+  peak's top. The CPU ray-march (S11 step 3) took a fixed 256 steps from where the ray entered
+  the data box to the ground; at low elevation that stretch is ~0.8 world units, so a step
+  (~0.003) was longer than a peak is wide (~0.001) and jumped over it. Found by
+  `pick-marker.spec.ts:31`, which started failing after the selector change of 2026-11-25
+  (`1b60389`) made the test start from different points.
+- Decision (user): follow the C++ viewer (Input2.cpp:947), which reads the depth buffer in a
+  5 x 5 window round the cursor and unprojects the nearest depth. WebGL2 cannot read the depth
+  buffer, so the two tile shaders get a switch (`uPickDepth`, in FRAG_COMMON): in a pick pass
+  they write `gl_FragCoord.z` packed in 24 bits of RGB, alpha 1 = drawn.
+- The pick pass draws only the tiles whose screen rectangle covers the window (usually one or
+  two), with a pick-window matrix (like gluPickMatrix) into a 5 x 5 target. Depth is unchanged
+  by that matrix, so the window gets exactly the frame's depths.
+- The 5 x 5 read is synchronous, as in the C++: it waits for the GPU to finish the frame
+  queued before it. An asynchronous read (pixel buffer + fence) was tried and dropped:
+  Chrome only signals the fence once the canvas presents a new frame, so waiting for it
+  means drawing extra full frames (timer or animation-frame polling without drawing never
+  saw it signal; polling by re-rendering made deep-zoom picks take seconds under the e2e
+  software GPU). The pick time is in `lcmsStats().pickMs`.
+- The pick runs at the start of `render()`, before the new frame is queued, so the read
+  waits only for the small pick pass (it draws the previous frame's tiles from the current
+  camera). At the end of the frame it waited for the whole frame: in the e2e software
+  renderer a deep-zoom hover pick took ~21 s there and ~1 s at the start; on a real GPU
+  both are far smaller (not measured here).
+- `pick-marker.spec.ts:31` chose its points without checking they were visible, and hovered
+  half-way up a point's body. With the pick now following the drawn surface, that spot is
+  usually covered by the next scan's block of the same chromatographic peak, or by a taller
+  peak in front, and the cursor rightly picks those (seen in a screenshot; the old ray-march
+  picked the same front point there). The test now hovers each point's top (visible from
+  above) and takes the first of up to 12 candidate runs whose first point, hovered, picks a
+  point of its own scan; its checks are unchanged. It also runs in 2.7 min instead of ~20.
+- No tile pixel in the window: the hit is the ground under the cursor (`rayToGround`), as the
+  ray-march did when it reached the ground.
+- Which data point: the one whose drawn shape the hit is on (`pointUnderHit`, pick/nearest.ts:
+  its body or shoulders, or the nearer end of a joined segment), found with the same shape
+  code the shaders mirror (`exactPieceAt` in pick/surface.ts, shared with `heightAt`). The
+  hit is first moved a quarter pixel along the view ray so a hit on a face lies inside the
+  body. User report (2026-11-27, after the depth pick alone): the pick still went beyond the
+  surface under the cursor, because `nearest()` chose the point whose *top* projects closest
+  to the cursor among the scans either side, and a taller peak behind can win that. The C++
+  (`Landscape::findDataPoint`) uses the 3D distance to the cursor point instead; the drawn
+  shape is more direct still. `nearest()` stays for hits on bare ground and on grid tiles.
+  `pick/march.ts` and its two tests were removed (nothing used it any more); `heightAt` stays
+  (annotation labels, test hooks). Code: `pick/depth.ts` (maths, unit-tested),
+  `render/depthPick.ts` (GL), `app/pick.ts` (glue).
+
+## 2026-11-27 — minor fixes batch (user requests)
+
+- **Double-click** glides to the point under the cursor (a pending move eased like a pan) and
+  zooms in by `DOUBLE_CLICK_ZOOM` = 0.5 of the camera distance (the wheel's smooth zoom).
+  Automated browsers still get the move at once (the e2e tests read the camera straight away).
+- **Clicking an MS2 spectrum** selects it only when its marker is within `CLICK_PX` (14 CSS px)
+  of the cursor and no other spectrum's marker (DIA: the same window's other cycles) is within
+  `DISTINCT_PX` (6 px) of it, i.e. zoomed in far enough to tell them apart
+  (`clickableSpectrum`, ms2/select.ts). A click that selects nothing clears the selection,
+  as before. Shift+drag box selection is unchanged.
+- **Precursor markers only when not crowded** (user chose crowding over fixed zoom levels):
+  shown once the thinning keeps at least half (`CROWD_SHOWN`) of the visible precursors,
+  hidden below (`uncrowded`, ms2/dots.ts), decided with the thinning when the view settles;
+  the existing move/settle fade does the transitions. A first version faded them in
+  gradually with crowding; the user found it unreliable and unneeded. `lcmsMs2DotsProbe().drawn`
+  still counts the thinned set (the e2e tests check thinning with it); `lcmsMs2Fade().shown`
+  says whether they are drawn. DIA window lines are unchanged (only drawn when wider than 40 px).
+- **Spectrum pane labels**: m/z labels on the tallest peaks *in view*, as many as fit 38 px
+  apart (44 px with 3 decimals, used below a 5 m/z span), at least 10 and up to one per 44 px
+  of plot width, none on peaks under 2 % of the plot height (`chooseLabels`). Before: the ten
+  most intense peaks of the whole spectrum, so zooming in showed few.
+- **Spectrum pane height stretch** (user chose Shift+wheel): x1 to x1000; taller peaks clip at
+  the plot top; the % axis and a "height xN" note follow; double-click, double-tap and a new
+  spectrum reset it. Chrome sends Shift+wheel as horizontal scroll, so deltaX is read then.
+- **Ring game**: `GAME.safeStart` = 1.5 s (first 3 s; the user shortened it) after a level starts (the countdown flies too), at
+  GO, and after a respawn from a crash: a contact then settles the craft on what it hit
+  instead of crashing (passing through would let it sink under the floor).
+- **Detail**: `CELL_PX_AT_DETAIL_1` 20 -> 24 (refine at 4.8 px cells at detail 5 instead of
+  4 px). Measured with the selector on real files at six zooms and two elevations (views
+  over 1 M triangles): 79 % (datasetA) and 73 % (datasetB_centroid) of the old triangle count.
+  Steps are coarse (tiles refine in whole levels), so single views range 59-99 %.
+- **Touch screens** ("short" render distance, automatic there): detail distance 3 -> 4, so
+  at the draw limit (8) far tiles may be 4x coarser than near ones instead of 7x.
+- **Chrome's "Press Esc to show your cursor"** popup on drags: left as it is (user). It comes
+  with pointer lock, which Chrome announces on every lock and a page cannot hide.
+
+## 2026-11-27 — axis numbers along the near boundary, time on the left, titles inside (user report)
+
+- Report (datasetB_centroid, elevation 0.93): m/z numbers only for 1050-1400, time numbers on the
+  right, both titles cut off. Cause: each axis numbered one chain, a single edge; the near
+  data edge crossed the window diagonally, so m/z 300-~920 ended on it, not on the window's
+  bottom border, and were dropped. Titles sat 26 px outward of numbers that were already on
+  the window border (time title at x 1112 of 1100, m/z title at y 646 of 634).
+- Now: a chain is the lines' near ends towards one window border, on the border or on the
+  data edge where the line stops before it (one continuous near boundary). The side axis
+  (time, usually) goes on the left unless fewer than two lines end there and the right has
+  more (user preference; replaces "the side the camera-near ends are on").
+- Titles are centred on their point (renderAxesDom: translate(-50%, -50%) rotate), placed
+  outward when the turned text fits in the window, else inward clear of the numbers
+  (20 px across a bottom chain, 40 px across a side chain), and clamped inside. The fixes.md
+  F2 rule (left titles 15 px further left) was a workaround for top-left anchoring and is
+  gone; its test now checks that the title does not overlap the numbers.
+- Regression tests from the reported view: tests/axes.test.ts ("user view 2026-11-27").
+- Follow-ups (user, same evening): time numbers on a data edge on the left now grow
+  leftwards from their anchor, off the data (they overlapped it); at the window's left
+  border they still grow rightwards. Titles keep clear of the numbers by measuring the
+  numbers' text boxes along the chain's normal instead of a fixed 26 px.
+- Double-click is detected from the pointer events (a second quick press within 10 px while
+  the first click's 250 ms wait is still running), not from the browser's `dblclick`: with
+  pointer lock taken on every press and released on every release, Chrome did not send
+  `dblclick`, so double-click did nothing in a real browser. The e2e tests never take the
+  lock (it is skipped under automation), which is why they passed; the unit tests now drive
+  press/release pairs with the lock taken.
+- Second report (view from behind, azimuth 3.13): the time chain ran up the window's left
+  border and then along a data edge, and its title, angled from the first number to the
+  last, came out tilted at -60 degrees over the data. A side chain's title is now level,
+  just above its top number (below the bottom one if there is no room above), like a
+  column heading. Regression test: "user view 2026-11-27 #2".
+
+## 2026-12-01 — R0: annotation parsing moves to a module worker (PLAN_FRAGMENTS)
+
+- `parseAnnotations` now runs in `viewer/src/annotations/parseWorker.ts`: one worker per
+  parse, started and terminated by `annotations/parseClient.ts`. A worker that cannot
+  start is reported through the existing error banner; there is no main-thread fallback
+  parse. The pure parser stayed in `parse.ts`, so the unit tests still call it directly.
+- The message protocol (fixed now, for R2's streaming DIA-NN reader) accepts bytes
+  (transferred in), a `File` or a URL; for `File`/`URL` the worker reads the byte stream
+  itself and posts `{ progress: { bytesDone, bytesTotal } }` reports (every 8 MiB and at
+  the end). Today's callers pass bytes; the client forwards progress to an optional
+  callback.
+- Bytes are transferred, which detaches the caller's buffer. The N6 stored-copy path
+  needs the bytes after the parse, so it snapshots a `Blob` before starting the worker.
+- Cancellation ("opening another file cancels it"): one `AbortController` per load;
+  `app/open.ts` calls `cancelAnnotationParse()` when a file is installed or closed. A
+  cancelled parse's promise never settles - its result is stale by definition and its
+  caller has moved on, so it neither banners nor touches state. A checkpoint's
+  `swapFile` is the same logical file and does not cancel; the placement then uses the
+  meta captured at call time, as before.
+- The one-frame banner wait is gone: the parse no longer blocks the main thread.
+- Shared fixture corpus: `viewer/tests/fixtures/annotationParseFixtures.ts`;
+  `tests/annotations.test.ts` imports it (its tests and assertions are unchanged) and
+  `tests/parseWorker.test.ts` compares worker vs direct results for every fixture, the
+  `File`/`URL`/progress paths, the error replies and the cancellation, against a stub
+  `Worker` on `globalThis`. The real module worker starts in the browser: the annotation
+  e2e specs and the new R0 long-task spec all load annotations through it.
+- Measurements (this machine; WSL2, headless Chromium; Node 24 for direct timings):
+  direct parse of the 9.8 MB TMT_Erwinia mzid 212 ms (2,685 kept); datasetD
+  mzid 174.8 MiB direct parse 3,673 ms (14,491 kept, 39,552 skipped). While the TMT file
+  loads in the browser the longest main-thread block was 33.9 ms (test e2e
+  annotations.spec.ts "parsing a 9.8 MB mzid leaves the main thread free"). The plan's
+  PerformanceObserver `longtask` route does not fire in this headless Chromium (verified:
+  a known 150 ms task produced no entries), so the test times a 4 ms `setTimeout` chain
+  instead and proves the measurement against a known 150 ms blocking task first.
+
+## 2026-12-01 — R1: keeping charge, sequence and modification masses (PLAN_FRAGMENTS)
+
+- `Annotation` gains the 3.1 fields. They are set TOGETHER or not at all (a row with an
+  unknown charge or an unresolvable modification gets none of `charge`/`seq`/`modDeltas`),
+  so downstream code never has to re-check parts of the triple. The reasons are counted
+  per file in `ParseResult.noIon` (`charge`, `residue`, `mod`) and the load banner names
+  the non-zero counts. `label` and `mods` are untouched; `tests/fixtures/label-golden.ts`
+  holds a byte-for-byte copy of the corpus labels taken before the change and a test
+  compares against it.
+- mzid: charge from the `chargeState` attribute; modDeltas from `Modification`'s
+  `location` + `monoisotopicMassDelta` (position 0 allowed). A `location="null"`
+  (unlocalised) modification has a mass but no place to put it: counted under `mod`.
+  Verified against both real files (SILAC and MS-GF+ TMT use `chargeState`; MS-GF+
+  carries no `MS:1000041` cvParam and no `Fragmentation`).
+- mzTab: the core spec's `modifications` column is an ordered CV list without positions,
+  and the C++ tree has no mzTab loader to copy. The positions come from the bracket form
+  the mzTab writers actually use (`PEPT[UNIMOD:35]M...`, brackets before the first
+  residue = position 0); names resolve through the 3.2 UNIMOD table, other bracket names
+  (CHEBI:..., plain words) count as unknown mass.
+- Delimited: charge column names `charge` / `z` / `precursor charge` (PEAKS `Z`). The
+  sequence cell is parsed by `parseSeqField`: `(±d)` and `[UNIMOD:n]` after the modified
+  residue; PEAKS cleavage context `K.PEPTIDE.G` strips a single residue around a leading
+  and a trailing dot only - any other dot means "this is not a plain sequence" (counted
+  under `residue`), as do letters outside the 20 (digits, X, O) and the PEAKS empty tag
+  `-`. Brackets inside PEAKS cells may hold a number (a delta) or a UNIMOD name.
+- The 3.5 "stated precursor m/z" is the annotation's own m/z: for mzid that is the
+  measured `experimentalMassToCharge`. Checked and rejected the alternative
+  (`calculatedMassToCharge`): MS-GF+ writes float32(measurement) there, not a
+  theoretical mass (TMT pass rate drops to 98.4 %, and SILAC's doubles carry their own
+  isotope/0.5 Da outliers).
+- R1 gate, reported then resolved by the user: under the plan's 0.02 tolerance the
+  TMT_Erwinia mzid measured 99.479 % (< 99.9 %): 14 rows are MS-GF+ precursor measurement
+  tails (|measured - theoretical| = 0.020..0.028 past the tolerance or past the
+  +1-isotope band) while their sequences and listed modifications match the theoretical
+  mass exactly. Reported per plan; the user chose to widen the 3.5 tolerance to 0.03 m/z
+  (dated note in PLAN_FRAGMENTS.md 3.5). Every Part 2 file with complete rows then
+  measures 100.000 %; `peptide.csv` has no charge column and therefore no complete rows
+  (as its Part 2 line predicts), so its gate is vacuous. See PROGRESS.md 2026-12-01.
+
+## 2026-12-01 — R2: DIA-NN reports (PLAN_FRAGMENTS 3.10)
+
+- The streaming reader (`readAnnotationByteStream`, `annotations/diann.ts`) takes the
+  byte stream behind a `File.stream()`, a `Response.body` or a stream transferred to the
+  worker (`ParseInput` kind `"stream"`; `ReadableStream` is structured-cloneable). It
+  peeks the first line on raw bytes - so the gzip magic can be checked before anything
+  is decoded, and the byte count for progress is exact - and decodes with one
+  `TextDecoder` fed `{ stream: true }`, which is what `TextDecoderStream` does
+  internally, on the same peeked stream. `LineSplitter` keeps the part after the last
+  newline between chunks. A non-DIA-NN stream comes back as one byte array for
+  `parseAnnotations` (gzip included), so other formats keep today's behaviour.
+- Progress units are decimal MB/GB and 100 MB = 100e6 bytes: the plan's own example
+  "1.2 of 2.8 GB" matches the 2 792 046 564-byte report in decimal, not binary.
+- Run selection (3.10) needs the rows while reading, but cannot know the chosen run
+  until the stream says so. The rows whose `Run` matches the stem are collected; until
+  the first matching row, the first run seen is collected provisionally - a later
+  matching row discards the provisional set and moves its rows to the other-runs
+  count. At the end: one run and no match keeps it with the plan's warning wording;
+  more than one run and no match loads nothing and the error (shown in the banner)
+  lists up to 5 run names. Every row of a run that is not the chosen one counts in
+  "from other runs skipped" whether or not it passes q - 3.10 says "Other runs' row
+  count"; q/decoy failures inside the chosen run count in `skipped`, an empty `Run`
+  cell too.
+- `label` = `Modified.Sequence` uncut: the 60-character cut is the delimited parser's
+  rule; 3.10 defines the DIA-NN label without it. `mods` = the bracketed names joined
+  with ", "; modification position = the count of residue letters before the bracket
+  (letters inside names do not count), 0 before the first residue.
+- Without a `Precursor.Mz` column (DIA-NN 1.8) a row with an unknown modification name,
+  a letter outside the 20 or an unknown charge has no m/z to compute: it is skipped and
+  counted, with a warning line giving the unknown-modification count (3.10). With the
+  column (1.9+) the same rows keep their label and m/z and are counted in `noIon` per
+  3.1; the 3.5 mass check then applies at display time (R3/R5), not in the parser.
+- N6 (3.10): `ParseResult.companionText` carries the header plus the chosen run's lines
+  that passed the q-value and decoy filters; the app writes it as the stored companion
+  instead of the bytes. A line kept here but later skipped for a bad field stays in the
+  copy - reparsing the copy skips it the same way, so the copy is stable.
+- The companion flow keeps its main-thread fetch, its 512 MB content-length check and
+  today's silent skip of empty and HTML bodies (the first chunk is read for that), then
+  hands the rest of the body over as a stream; `?ann=` is fetched by the worker
+  (kind `"url"`). A manually dropped file is sniffed over its first 512 bytes: only a
+  DIA-NN header (or a `.parquet` name, refused without reading) takes the streaming,
+  size-limit-free path.
+- `AnnotationError` moved to `annotations/annotationError.ts`, re-exported from
+  `parse.ts`, so `diann.ts` can throw it without importing `parse.ts` (which imports
+  `diann.ts`).
+
+## 2026-12-01 — R3: fragment ions, tolerance, matching (PLAN_FRAGMENTS 3.3-3.5)
+
+- `annotations/fragments.ts` is pure (no DOM): `fragmentIons` follows 3.3 exactly,
+  including the numbering - a y ion is numbered by the residues it carries
+  (y_i = residues n-i+1..n), so `Ion.pos` is the label number a b/y ion would be
+  drawn with, not the cleavage index. A delta position outside 0..n+1 or a residue
+  outside the 20 throws: the contract says the caller excluded them (3.1).
+- `matchIons` (3.3): each ion takes the most intense peak in its tolerance window;
+  a peak several ions reached goes to the closest, ties y before b before a; an ion
+  whose peak was taken is simply unmatched (no fallback to its second-best peak -
+  3.3 words it that way). Peaks are searched by binary search on m/z, with a
+  sorted-index fallback when the spectrum is not ascending (a merge).
+- Tolerance (3.4): `FragTolerance = { unit: "ppm" | "da", value }`; the mzid
+  `<FragmentTolerance>` block is read from the MS:1001412 cvParam's value and
+  `unitAccession` (UO:0000221 -> Da - the SILAC file's 0.02; UO:0000169 -> ppm) into
+  `ParseResult.fragTolerance`; `ParentTolerance` (precursor) is not touched.
+  `resolveTolerance(user, file)` puts the user setting over the file over the
+  default 20 ppm; the MS2-menu setting itself belongs to the pane stage (3.7).
+- `ionsForAnnotation` (3.1 + 3.5) returns ions or a named reason: `no-data` (row
+  without the 3.1 triple), `bad-mass` (3.5 fails; rows with `mzCalculated` skip the
+  check), `short`. R5 draws the reason; nothing here guesses.
+- The R3 control (scripts/check-ions.ts): shuffle keeps first and last residue
+  (mulberry32 seed 20261201, one stream over the corpus); the shuffled ions skip
+  the 3.5 check by design (the shuffle breaks mass agreement on purpose), every
+  other step is identical to the real measurement.
+
+## 2026-12-01 — R4: spectrum-to-identification matching (PLAN_FRAGMENTS 3.6)
+
+- Rule a now also links rows that already carry an RT (3.6a): the native ID adds
+  `spectrumIndex` (and takes m/z from the precursor only where the row has none);
+  the row's own RT survives. Before R4 such rows were never linked to a spectrum.
+- Rule b (`scan=N` suffix) is gated on the run: it applies only when the row's
+  SpectraData is this run's - its own stem equal to the source's, or the group the
+  run selection picked by common prefix. When the run cannot be told at all
+  ("showing all runs" warning), rule b does not guess either: ID-only rows are
+  reported unmatched, rows with their own RT load unlinked. This changed the
+  "no match at all" case of `tests/place.test.ts` on purpose (plan-driven, 3.6b).
+  `index=N` (mgf) and `F1:scan` (PEAKS) are never read as scan numbers.
+- `Annotation.placedBy` = `"native" | "scan"` records how a link formed.
+- `annotations/matchSpectra.ts` (3.6c): candidates within 10 ppm and 5 s, charge
+  required to agree only where both sides know it; candidates grouped by peptide =
+  `seq`+`modDeltas` (fallback `label`+`mods`), so the same peptide at several
+  charges is ONE candidate and the best-scoring row of it answers; two or more
+  peptides answer nothing ("several identifications fit"). Rows without an m/z or
+  RT can never match; a spectrum with unusable m/z or RT answers nothing.
+- The R4 measurement (`scripts/check-dda.ts`) hides the native IDs by
+  construction: the matcher reads only m/z, charge and RT, never
+  `spectrumIndex`. Ground truth = the rows the native IDs (rules a/b) placed on a
+  spectrum; agreement = the matcher's peptide equals the native one's
+  (`peptideKey`). Answers on spectra no native ID claims are recorded but kept out
+  of the ratio (there is no native ID to agree or disagree with); the plan's gate
+  is met either way (11 such answers would still leave 99.59 %).
+
+## 2026-12-01 — R5: drawing fragment labels (PLAN_FRAGMENTS 3.7-3.9)
+
+- The pure half lives in `ms2/fragLabels.ts`: `findIdentification` (rule a/b rows
+  by `spectrumIndex`, best score wins; else rule c via `MassMatcher`),
+  `formatPeptideMods` (3.7's `PEPTM[+15.995]K[+8.014]`, three decimals, several
+  modifications of one residue stacked in file order) and `buildFragmentLabels`
+  (ions + matching + the pane line). The pane (`ui/spectrumPane.ts`) only draws.
+- The identification line goes on the pane's subtitle row (the title row keeps the
+  spectrum ID, RT, precursor as before); it carries the plan's wordings for 3.5
+  ("the modifications do not explain the precursor mass"), 3.6c ("several
+  identifications fit this spectrum") and mzCalculated ("m/z calculated from the
+  sequence"), plus the source ("ions calculated" - R7 adds "ions from the file")
+  and the rule used (3.6 "the pane says which was used").
+- A matched peak loses its plain m/z label whether or not its ion label survived
+  the 30-cap and the spacing; unmatched peaks drop to 40 % opacity (in the merged
+  view this multiplies the existing fraction dimming). A spectrum with an
+  identification but no matched peak dims nothing: nothing is labelled.
+- 3.9 read as: labels need one identification - a single selection, or the merge
+  widget's merged spectrum (its anchor's identification). A plain multi-selection
+  merged view has no single identification and gets no labels; overlay has none.
+- The tolerance menu stores a choice id in settings (`ms2FragTol`, "file" = not
+  chosen) and `resolveTolerance` orders user > file (`state.annotations.fragTolerance`)
+  > default; the pane repaints through a settings subscription, so the menu items
+  stay plain check/radio rows.
+- e2e fixture: the committed synthetic MS2 spectra of `small_ms2.lcms` are random
+  peaks - no mzid's ions could land on them - so R5 ships its own tiny fixture
+  (`scripts/make-frag-fixture.ts` -> `public/fixtures/frag_demo.mzML|.mzid|.lcms|
+  .json`): two real DDA cycles whose MS2 peaks sit exactly on the calculated ions
+  of PEPTIDEK/2 and PEPTIDELK/3, plus three unexplained peaks each. The json
+  records the expected matched counts, label texts and peak positions; the 0.1 %
+  intensity storage cannot reorder the peaks (7-unit steps, rounding 5). The
+  fixture needed an MS1 at each MS2's time: the file's RT range comes from the
+  MS1 scans, and an orphan MS2 lands outside it.
+- `window.lcmsMs2FragmentLabels()` (test hook) reports the labels the pane drew
+  last with their CSS x, so the e2e checks positions against the fixture json.
+
+## 2026-12-01 — 3.9 amendment: borrowed IDs on merged selections and overlays
+
+- User decision (same day as R5): the "overlay: no labels" rule stays the default, but an
+  opt-in View switch (`ms2FragBorrowed`, off) gives a merged multi-selection or an
+  overlay an identification of the *whole selection*, for comparison work. PLAN_FRAGMENTS
+  3.9 carries the dated amendment.
+- `selectionIdentification` (ms2/fragLabels.ts): every member's native-ID link must
+  exist and claim one peptide (best score answers, how = native/scan, no warning); else
+  rule c runs against a synthesized query - intensity-weighted precursor, majority
+  charge, mean RT - via the new `MassMatcher.matchQuery`, and its answer is "selection".
+- A borrowed identification is drawn as a top strip: a tick per ion at its calculated
+  m/z plus short labels where they do not collide (chooseLabels again), never tied to
+  plotted peaks, and nothing dims. `borrowedFragments` writes the line ("N ions", not
+  "matched of calculated") and the warning text, set only for a synthesized answer:
+  the pane then shows an orange ⚠ (span in the title, CSS in index.html) whose tooltip
+  says the labels are not of the plotted spectra.
+- The e2e fixture grew two more PEPTIDEK cycles: scan=7 (identified - overlay with
+  scan=3 must agree and show no warning) and scan=9 (absent from the mzid - overlay with
+  scan=3 must fall to the merged query and show the warning).
+
+## 2026-12-01 — box select and merges: DIA windows, cap 500
+
+- User changes to the completed `plans/PLAN_MS2_VIEW.md` 1.3/1.6 (recorded here, not
+  written back into the archived plan):
+- **DIA box selection is window-wise.** A shift-drag box selects a whole isolation window
+  as soon as it touches it in m/z (`isoLo <= boxHi && isoHi >= boxLo`); the old rule
+  (window fully inside the box) was unusable at high zoom, where a window is wider than
+  the screen. The box's RT range still decides which cycles of the window are in. DDA is
+  unchanged (precursor m/z inside the box).
+- **Caps 50.** The box and a merge may each hold 500 spectra (was 50): low- or no-gradient
+  runs concentrate a peptide across many cycles, so wide merges are useful. `MERGE_MAX`
+  is 500; the box limit is `BOX_SELECT_MAX` in `app/ms2pane.ts`, which keeps the
+  whole-box count for the "500 of N" note (`boxSelect` itself is uncapped by default,
+  `cap` stays a parameter). Fetch cost was checked: the MS2 block-peak LRU makes a
+  500-spectrum ascending traversal sequential block reads.
+
+## 2026-12-01 — R6: DIA spectra and the peptide list (3.11)
+
+- `ms2/fragList.ts` (pure): a candidate's m/z must be in the shown window
+  (`isoLo <= mz < isoHi`, the nearestSpectrum convention) and its elution cover the
+  spectrum's time (DIA-NN rows: `rtStart..rtStop`; others within 30 s). Sorted by
+  matched intensity share; ties: matched ion count, then score. 10 entries + "and N
+  more". A candidate whose ions cannot be calculated is listed with 0, never dropped.
+- `state.fragActive = { ann, how: "label" | "list" }` (3.11). `flyTo` sets it for DIA
+  files and, for the rows that carry no spectrum ID (all DIA-NN rows), selects the
+  spectrum by `nearestSpectrum` with `rtReach: 10, mzReach: 0`; with no such window the
+  plan's message goes to the banner - the pane may not be open yet, and the banner is
+  where every other "could not" message lives.
+- fragActive clears on: a 3D-view click or box selection (also the tap test hook),
+  another file opening, annotations loading or clearing, and a shown window that no
+  longer carries the peptide's m/z (checked in `diaFragment`). Step and merge keep it.
+- The list and its labels appear for a single spectrum and a widget merge only; a plain
+  multi-selection (overlay or merged) never shows the list - a box selection can span
+  several windows and 3.9's borrowed IDs already own those views. **Fragment labels
+  off hides the list too**: with labels off, picking a peptide would do nothing.
+- The DIA line wordings: "peptide from the list" / "peptide from a clicked label", and
+  the "+4.3 s from apex" time - `FragHow` grew "list" and "label", and
+  `buildFragmentLabels` an optional `apexSec`.
+- The e2e's final 3D click must dodge the annotation labels: the peptide's own label
+  sits at its projected position, and clicking it is a label click (flyTo), which sets
+  a peptide instead of clearing one.
+- Gates (`scripts/check-dia.ts`, fixed seed 20261201, DIA1 file + report): 500 of 500
+  picked identifications found a spectrum (100 %; gate 99 %); mean matched intensity
+  share real vs shuffled 0.0160 vs 0.0055 = 2.90x with a ions, 0.0132 vs 0.0040 =
+  3.31x without (gate 1.5x); peptide-list length median 22, p90 39, max 73 (Part 2
+  predicted about 16 - it counted every identified precursor, the viewer only lists
+  rows passing the report's 1 % channel-q filter and carrying a sequence).
+
+## 2026-12-01 — R7: stored ions from the identification file (3.8)
+
+- Storage follows the plan: one `Float32Array` of m/z and one `Uint8Array` of four
+  bytes per ion (type, charge, position, name index), one shared store per file
+  (`ParseResult.fragIons`, carried on `state.annotations.fragIons`), with
+  `ionStart`/`ionCount` on the rows that have ions. The spare byte is a name index so
+  an "other" ion type keeps the file's name (table entry 0 = none, capped at 256
+  names); `MS:1001229`/`MS:1001224`/`MS:1001220` become a/b/y, any other accession is
+  "other", labelled with its cvParam name minus the "frag: " prefix, grey.
+- Ion source is decided in one place, `ionsForAnnotation`: stored ions first when the
+  row has them, else calculated (3.3). 3.5 still decides for a stored row that has a
+  sequence — a precursor the sequence cannot explains loses its ions stored or not; a
+  stored row without a sequence cannot be checked and is drawn as stored. With
+  **a ions** off, stored a ions are dropped like calculated ones. The pane line says
+  "ions from the file" or "ions calculated"; borrowed views (3.9) use the same source.
+- The scanner reads the m/z from a `FragmentArray` `values` attribute whose
+  `measure_ref` names MZ, or from a `param` under `fragmentIonMzValues`/`FragmentArray`
+  (mzid 1.1). Binary-encoded ion values are not read: those ions are calculated
+  instead, and the user is told once per file (a ParseResult warning) - no silent
+  fallback. Ions are collected on rank-1 items only (one annotation per SIR, as since
+  PLAN_ANNOTATIONS); the out loop stores them only for retained annotations.
+- The Done-when says the parser's count equals the independent count (300,649 all;
+  193,985 in passing rank-1 items). Both plan numbers reproduce over the raw XML when
+  an ion is counted as a FragmentArray m/z value token (the `index` attributes carry
+  5,856 extra positions without m/z; every IonType has exactly one MZ array). The
+  store itself holds 193,427: the difference is 558 ions on 44 passing rank-1 items
+  whose peptide evidence is all decoy - rows the viewer never lists (decoy rule,
+  PLAN_ANNOTATIONS), so their offsets could point at nothing. `scripts/
+  check-stored-ions.ts` reports the reconciliation: 193,985 = 193,427 + 558, with no
+  unexplained ions either way; the accession/name table is printed with it
+  (SILAC: MS:1001220/MS:1001224 as expected, MS:1001239 "frag: immonium ion" -> other).
+- Accession/name agreement: no mismatch in the SILAC file. Names table after a real
+  parse: ["", "immonium ion"].
+- The DIA e2e's final 3D click: points spread across the isolation window's m/z fall
+  outside the view once `zoomToSpectrum` centres on the precursor (window 23 Da, view
+  4 Da), so the click can hit nothing; the R6 run only passed by luck. The points are
+  now screen offsets beside the marker's projection, still skipping label boxes.
+
+## 2026-12-02 — DIA peptide list becomes a drop-down (user request)
+
+- The 3.11 picker under the spectrum title was a scrolling list of divs; even with its
+  area fixed (0e7315d) it spent pane height the spectrum could use. The user asked for a
+  drop-down: "a more consistent use of space". It is now a native `<select>`
+  (`.frag-select`, no new dependencies), one line tall, showing the peptide currently
+  labelling the spectrum.
+- Option 0 is a placeholder ("label the spectrum with a peptide…") and choosing it
+  clears the labels: `onFragPick(-1)` sets `fragActive = null` and repaints, the same
+  clear a 3D click does. Selection stays in the same `onFragPick` path as the label and
+  panel-row routes, so 3.11's rules are untouched - only the widget changed. The e2e
+  picks an entry with `selectOption` instead of a click.
+- Same day, same user: a disabled "and N more" option hid candidates that had to be
+  reachable ("there needs to be some way to view all of the options"). A native select
+  popup scrolls, so 3.11's top-10 cut is simply gone: `fragListFor` returns every
+  candidate ranked (the `FragList` entries/more wrapper and FRAG_LIST_MAX are removed -
+  scoring already covered all candidates, the cap only trimmed the display).
+- A clicked annotation must name itself in the drop-down, even when it is not a
+  candidate for the shown spectrum's time (its DIA-NN elution limits miss the spectrum's
+  RT). `fragListFor` gained an `active` argument: that annotation joins the list like
+  any candidate (scored, sorted by its real share - usually last), never duplicated.
+  The drop-down therefore always displays the peptide that is labelling the spectrum
+  instead of falling back to the placeholder under drawn fragment labels.
+
+## 2026-12-02 — recent picks in the main view (user request)
+
+- The one-line drop-down shows only the current peptide; earlier comparisons vanish.
+  A drop-down pick now joins a list of the last 50 (same day: the user reduced the cap
+  to 25, `RECENT_MAX` - "it will fit on screen better"; off-screen or crowded-out picks
+  were accepted as a limit of the view, not the list), newest first, dedup by row
+  identity (a re-pick moves the row up). Pure rule `addRecentPick` (unit-tested); the
+  list lives in `app/recents.ts`, which imports no other app module - the re-pick
+  callback is injected at start-up.
+- Recorded, at first, were only drop-down picks; the user widened it the same day:
+  "when user selects an id, through any means, it can be added". So `flyTo` (the shared
+  route of label clicks, panel rows and re-shows) records on DIA too, and re-showing
+  moves the ID to the front (dedup, never a duplicate row). `how: "recent"` (pane line
+  "peptide from a recent pick") marks the re-show route.
+- The list is history, not state: a 3D click/box that clears the labels leaves it;
+  a new file or a new annotation set clears it, because its rows name Annotation
+  objects of that set.
+- First cut listed the picks in a panel at the bottom right; the user rejected the
+  space ("try it as a dropdown") and said the picks must "appear as an annotation in
+  the main window - as well as 'best x'". So the picks are drawn by the annotation
+  overlay itself: `drawList` gained a `forced` parameter (shown ones only - a hidden
+  row stays hidden; merged: the group's shown lead; `forced` joins the cache key).
+  Head-of-list was not enough: `layoutLabels` re-sorts by score, so it gained a
+  `priority` predicate - priority rows place first, and when two of them clash the
+  loser is still placed with `labelShown: false`, keeping its dot and stem (a pick
+  never vanishes; verified on a SILAC light/heavy pair at one spot). A dot-less
+  priority row claims no label space in the clash test. `drawAnnotations` resolves
+  the picks to indices by reference identity, memoised per (set version, pick
+  version) - `recentVersion()` is in the overlay cache key and a pick repaints
+  through the existing requestRender path.
+- The UI shrinks to a single `.recents-select` line at the bottom right, shown only
+  with two or more picks (one pick stands out as an annotation on its own), reading
+  just "recent id" - the user: "change the size and wording to just be 'recent id'".
+  Its fixed 86 px width keeps it small (an unstyled select would size to the longest
+  ident); option titles carry the full text where the narrow popup clips. Option 0 is
+  the label line the handler snaps back to, so re-picking the same row fires again.
+  Its `bottom` is a CSS variable (--recents-bottom) that applyMs2Pane sets from the
+  same maths as the pane height (frac % + 7 px divider + gap) - #ms2pane lives inside
+  #stage, and a plain offset sat the control on top of the spectrum pane (caught in a
+  screenshot check).

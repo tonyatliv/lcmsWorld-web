@@ -3,7 +3,7 @@ import type { ScanTable } from "../format/scans.ts";
 import type { TileIndex } from "../format/tidx.ts";
 import type { TileCache } from "../tiles/Cache.ts";
 import type { WorldTransform } from "../coords.ts";
-import { surfaceY } from "./surface.ts";
+import { exactPieceAt, heightAt, surfaceY, tileAt, type SurfaceCtx } from "./surface.ts";
 
 /**
  * Nearest real data point to a pick hit, measured in screen pixels
@@ -153,6 +153,43 @@ export function nearest(
     intensity: raw,
     tileIdx: tile,
     world: [hit.world[0], surfaceY(raw, ctx.ui, imax), hit.world[2]],
+  };
+}
+
+/**
+ * The data point whose drawn shape contains the hit (a point on the drawn surface, from the
+ * depth pick): its own body or shoulders, or the nearer end of the joined segment between it
+ * and the next point. null when the hit is on bare ground (no shape drawn there) or on a
+ * grid tile; the caller then uses nearest().
+ */
+export function pointUnderHit(ctx: SurfaceCtx, hit: { mz: number; rt: number }): PickResult | null {
+  const tile = tileAt(ctx, hit.mz, hit.rt);
+  if (tile < 0) return null;
+  const piece = exactPieceAt(ctx, tile, hit.mz, hit.rt);
+  if (piece === null || piece === "empty") return null;
+  if (!((heightAt(ctx, hit.mz, hit.rt)?.raw ?? 0) > 0)) return null; // a zero-height stretch is ground
+  const { ord, off, count, i, pc, f } = piece;
+  // a joined segment (point i to the next point) belongs to the nearer end; the ghost
+  // (the next tile's first point) is not in this tile, so its half stays with point i
+  const p = pc.h1 === 2 && f > 0.5 && i + 1 < count ? off + i + 1 : off + i;
+  const cpu = ctx.cache.get(tile)!.cpu!;
+  const mz = cpu.mz![p];
+  const intensity = cpu.inten![p];
+  const rt = ctx.scans.rt[ord];
+  const t = ctx.transform;
+  return {
+    exact: true,
+    mz,
+    rt,
+    intensity,
+    scanId: ord,
+    spectrumIndex: ctx.scans.spectrumIndex[ord],
+    tileIdx: tile,
+    world: [
+      (mz - ctx.target.mz) * t.kx * t.sx,
+      surfaceY(intensity, ctx.ui, ctx.meta.intensity_max),
+      (rt - ctx.target.rt) * t.kz * t.sz,
+    ],
   };
 }
 

@@ -30,6 +30,10 @@ const ARROW_STEP = 0.02; // fraction of span per key press
  * (Wheel zoom has its own easing in OrbitCamera.stepZoom.)
  */
 export const CAMERA_SMOOTHING_MS = 60;
+/** a double-click zooms in by this factor of the camera distance, toward the point it aims at */
+export const DOUBLE_CLICK_ZOOM = 0.5;
+/** the second click of a double click lands within this many px of the first */
+export const DOUBLE_CLICK_PX = 10;
 
 /**
  * Part of a pending movement to apply for a frame that lasted dtMs: exponential ease
@@ -164,6 +168,8 @@ export function attachCameraInput(
   };
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressClick = false; // second press of a double click: never pick
+  /** where the last click was released (client px): a second press near it makes a double click */
+  let lastClickAt: [number, number] = [NaN, NaN];
   let boxMode = false;
   let boxEl: HTMLElement | null = null;
   const boxStart = { x: 0, y: 0 };
@@ -231,7 +237,7 @@ export function attachCameraInput(
       updateBox(e.clientX - rect.left, e.clientY - rect.top);
       return;
     }
-    if (clickTimer !== null) {
+    if (clickTimer !== null && Math.hypot(e.clientX - lastClickAt[0], e.clientY - lastClickAt[1]) <= DOUBLE_CLICK_PX) {
       clearTimeout(clickTimer); // a second press inside the window: a double click, not a pick
       clickTimer = null;
       suppressClick = true;
@@ -330,22 +336,25 @@ export function attachCameraInput(
       }
       return;
     }
-    if (downPt && h.onClick) {
+    if (downPt) {
       const moved = Math.max(travel, Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y));
       const dur = e.timeStamp - downPt.t;
       const shift = downPt.shift;
       const px = e.clientX;
       const py = e.clientY;
       downPt = null;
-      if (moved < 4 && dur < 400 && !suppressClick && e.type !== "pointercancel") {
-        const rect = canvas.getBoundingClientRect();
+      const quick = moved < 4 && dur < 400 && e.type !== "pointercancel";
+      const rect = canvas.getBoundingClientRect();
+      if (quick && suppressClick) {
+        doubleClickAt(px - rect.left, py - rect.top); // the second click of a double click
+      } else if (quick) {
+        // a click, delivered after 250 ms unless a second press makes it a double click
+        lastClickAt = [px, py];
         clickTimer = setTimeout(() => {
           clickTimer = null;
           h.onClick?.(px - rect.left, py - rect.top, shift);
         }, 250);
       }
-    } else {
-      downPt = null;
     }
     suppressClick = false;
     if (e.pointerType === "touch") {
@@ -377,10 +386,14 @@ export function attachCameraInput(
     h.requestRender();
   });
 
-  canvas.addEventListener("dblclick", (e) => {
+  /**
+   * Double-click at canvas px (px, py): glide to the point there and zoom in. Detected from
+   * the pointer events (endDrag), not the browser's dblclick: with pointer lock taken on each
+   * press and released on each release, Chrome does not reliably send click or dblclick
+   * (user report 2026-11-27; e2e missed it, as the lock is skipped under automation).
+   */
+  const doubleClickAt = (px: number, py: number): void => {
     const rect = canvas.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
     let mz: number;
     let rt: number;
     const picked = h.pickData?.(px, py);
@@ -395,11 +408,17 @@ export function attachCameraInput(
       mz = g.mz;
       rt = g.rt;
     }
+    // glide to the point and zoom in (user, 2026-11-27): the move eases like a pan, the
+    // zoom like the wheel's; a new move replaces any pan still easing out
     const target = clampTarget(mz, rt, h.meta);
-    pend.panX = pend.panY = pend.mz = pend.rt = 0; // a jump cancels any pan still easing out
-    h.setTarget(target.mz, target.rt);
+    const cur = h.getTarget();
+    pend.panX = pend.panY = 0;
+    pend.mz = target.mz - cur.mz;
+    pend.rt = target.rt - cur.rt;
+    cam.zoomToward(DOUBLE_CLICK_ZOOM);
+    queue();
     h.requestRender();
-  });
+  };
 
   window.addEventListener("keydown", (e) => {
     // never treat typing in a field (file input, dialog inputs) as camera keys (F2)

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Ms2Index } from "../src/format/ms2.ts";
-import { MS2_DOT_CAP, buildPrecursorTree, thinToTarget, dotSpacingPx, thinPrecursors, visibleMs2Count, visibleMs2Points, type GroundProjection } from "../src/ms2/dots.ts";
+import { MS2_DOT_CAP, buildPrecursorTree, thinToTarget, dotSpacingPx, thinPrecursors, visibleMs2Count, visibleMs2Points, type GroundProjection, uncrowded, CROWD_SHOWN } from "../src/ms2/dots.ts";
 
 function fakeIndex(rts: number[], mzs: number[]): Ms2Index {
   const isoLo = new Float32Array(rts.length).fill(NaN);
@@ -164,5 +164,15 @@ describe("thinToTarget", () => {
     const ix = fakeIndex([10, 20, 30, 40], [100, 200, 300, 400]);
     const { rows } = thinToTarget(ix, all, id, 1000, 700, buildPrecursorTree(ix));
     expect(rows.sort((a, b) => a - b)).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe("uncrowded: markers shown only when zoomed in close enough", () => {
+  it("hidden while most visible precursors are thinned away, shown once most are kept", () => {
+    expect(uncrowded(300, 3000)).toBe(false); // zoomed out on a dense run
+    expect(uncrowded(Math.ceil(CROWD_SHOWN * 100) - 1, 100)).toBe(false);
+    expect(uncrowded(Math.ceil(CROWD_SHOWN * 100), 100)).toBe(true);
+    expect(uncrowded(40, 40)).toBe(true); // everything visible is drawn
+    expect(uncrowded(0, 0)).toBe(false);
   });
 });

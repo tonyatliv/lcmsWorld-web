@@ -20,7 +20,7 @@ import type { FetchReply } from "../workers/tileWorker.ts";
 import { setupMs2Pane } from "./ms2pane.ts";
 import { app, canvas, requestRender, showBanner, state, viewMeta, type GpuResources } from "./state.ts";
 import type { InputHooks } from "../camera/input.ts";
-import { annotationPanelRefresh, loadCompanionFromStore } from "./annotations.ts";
+import { annotationPanelRefresh, cancelAnnotationParse, loadCompanionFromStore } from "./annotations.ts";
 
 export interface OpenDeps {
   initGpu: () => GpuResources | null;
@@ -196,6 +196,7 @@ export function createOpener(deps: OpenDeps) {
         state.loader.dispose();
         state.loader = null;
       }
+      cancelAnnotationParse(); // R0: a parse started for the previous file must not land here
       state.file = file;
       bindMs2Fetch(file);
       void setupMs2Pane(file);
@@ -299,6 +300,7 @@ export function createOpener(deps: OpenDeps) {
   }
 
   function closeFile(): void {
+    cancelAnnotationParse(); // R0
     if (state.loader) {
       state.loader.dispose();
       state.loader = null;

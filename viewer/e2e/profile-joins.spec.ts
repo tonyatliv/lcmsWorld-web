@@ -173,7 +173,9 @@ test("a scan's last point joins its ghost across the tile boundary", { tag: "@sl
   await expect(page.locator("#ip-file")).toContainText("small.lcms");
   await page.evaluate(() => {
     const s = window.lcmsState;
-    s.camera.setDistance(0.35); // deep enough that a 0.2-0.5 m/z join spans a few pixels
+    // deep enough that a 0.2-0.5 m/z join spans a few pixels: at 0.35 the widest on screen
+    // was 2.5 px, under the 3 px this test needs to check anything (2026-11-28)
+    s.camera.setDistance(0.25);
     s.camera.setElevation(0.4);
     s.detail = 10; // see above: deepest refinement needs detail 10 on a small canvas
     window.lcmsUi.gain = 4;

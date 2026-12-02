@@ -96,6 +96,22 @@ describe("annotation selection (PLAN_ANNOTATIONS2 N1)", () => {
     expect(drawList(s, false, 0)).toEqual([]);
   });
 
+  it("draw list: forced rows draw beside the best limit, and first (user 2026-12-02)", () => {
+    const s = makeAnnotationSet(sample()); // list scores: 50, 40, 30, 20, 10, null
+    // a low row forced with limit 2: it heads the list, the best two follow
+    expect(drawList(s, false, 2, [4]).map((i) => s.list[i].score)).toEqual([10, 50, 40]);
+    // a forced row that is also in the best is not drawn twice
+    expect(drawList(s, false, 2, [1]).map((i) => s.list[i].score)).toEqual([40, 50, 30]);
+    // limit 0 still draws the forced rows
+    expect(drawList(s, false, 0, [5]).map((i) => s.list[i].score)).toEqual([null]);
+    // a hidden row is never forced
+    setShown(s, [4], false, false);
+    expect(drawList(s, false, 2, [4]).map((i) => s.list[i].score)).toEqual([50, 40]);
+    // merged: the forced row draws at its group's shown lead
+    const m = makeAnnotationSet(sample());
+    expect(drawList(m, true, 0, [4])).toEqual([m.groups[0][0]]);
+  });
+
   it("draw list is capped at MAX_SHOWN whatever the limit", () => {
     const many: Annotation[] = [];
     for (let i = 0; i < 5000; i++) many.push(ann(`P${i}`, i));

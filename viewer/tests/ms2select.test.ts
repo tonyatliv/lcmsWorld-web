@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { averageSpectra } from "../src/ms2/average.ts";
-import { boxSelect, nearestSpectrum, reachFor, stepSpectrum } from "../src/ms2/select.ts";
+import { boxSelect, CLICK_PX, clickableSpectrum, DISTINCT_PX, nearestSpectrum, reachFor, stepSpectrum } from "../src/ms2/select.ts";
 import { MS2_NO_WINDOW, type Ms2Index } from "../src/format/ms2.ts";
 
 function mkIx(rt: number[], prec: number[], iso?: [number, number][], window?: number[]): Ms2Index {
@@ -64,26 +64,39 @@ describe("nearestSpectrum (1.3)", () => {
 describe("boxSelect (1.3)", () => {
   const prec = Array.from({ length: 60 }, (_, i) => 500 + i);
   const rt = Array.from({ length: 60 }, (_, i) => i);
-  it("DDA: precursor inside the box, capped at 50 nearest RT centre", () => {
-    const sel = boxSelect(mkIx(rt, prec), 499, 599, -1, 61, "dda");
+  it("DDA: precursor inside the box, capped at the cap nearest RT centre", () => {
+    const sel = boxSelect(mkIx(rt, prec), 499, 599, -1, 61, "dda", 50);
     expect(sel.length).toBe(50);
     // centre 30: the kept ones are 5..54
     expect(sel[0]).toBe(5);
     expect(sel[49]).toBe(54);
   });
-  it("DIA: whole window must lie inside the m/z range", () => {
-    const dia = mkIx(
-      [10, 11, 12],
-      [NaN, NaN, NaN],
-      [
-        [400, 420],
-        [410, 430],
-        [780, 800],
-      ],
-      [0, 1, 2],
-    );
-    expect(boxSelect(dia, 400, 420, 5, 15, "dia")).toEqual([0]);
-    expect(boxSelect(dia, 400, 430, 5, 15, "dia")).toEqual([0, 1]);
+  it("DDA: uncapped by default", () => {
+    expect(boxSelect(mkIx(rt, prec), 499, 599, -1, 61, "dda")).toHaveLength(60);
+  });
+  // windows do not overlap here, so each box says exactly which windows it touched
+  const dia = mkIx(
+    [10, 11, 12],
+    [NaN, NaN, NaN],
+    [
+      [400, 420],
+      [440, 460],
+      [780, 800],
+    ],
+    [0, 1, 2],
+  );
+  it("DIA: a box inside a window selects the whole window (2026-12-01)", () => {
+    expect(boxSelect(dia, 405, 410, 5, 15, "dia")).toEqual([0]);
+  });
+  it("DIA: a box straddling two windows selects both", () => {
+    expect(boxSelect(dia, 415, 445, 5, 15, "dia")).toEqual([0, 1]);
+  });
+  it("DIA: a box in the gap between windows selects none", () => {
+    expect(boxSelect(dia, 425, 435, 5, 15, "dia")).toEqual([]);
+  });
+  it("DIA: the RT range still bounds the cycles", () => {
+    expect(boxSelect(dia, 405, 410, 12, 13, "dia")).toEqual([]); // window 0's rows are out of range
+    expect(boxSelect(dia, 405, 410, 10, 10.5, "dia")).toEqual([0]);
   });
 });
 
@@ -132,5 +145,36 @@ describe("averageSpectra (1.6)", () => {
     expect(avg.mz.length).toBe(4);
     // weighted mean of the 100.02 bin peaks (2 and 2, both max-scaled to 1)
     expect(avg.mz[2]).toBeCloseTo(100.02, 6);
+  });
+});
+
+describe("clickableSpectrum: a click selects only a close, distinct marker", () => {
+  // a plain linear "screen": k px per m/z and per second
+  const proj = (k: number) => (mz: number, rt: number): [number, number] => [mz * k, rt * k];
+
+  it("zoomed in: the marker under the cursor is clickable; one CLICK_PX + away is not", () => {
+    const ix = mkIx([10, 20], [500, 510]);
+    const p = proj(10); // spectra 100 px apart
+    expect(clickableSpectrum(ix, 0, "dda", 500, [5000, 100], p)).toBe(true);
+    expect(clickableSpectrum(ix, 0, "dda", 500, [5000 + CLICK_PX + 1, 100], p)).toBe(false);
+    expect(clickableSpectrum(ix, -1, "dda", 500, [5000, 100], p)).toBe(false);
+  });
+
+  it("zoomed out: neighbours closer than DISTINCT_PX on screen make it not clickable", () => {
+    const ix = mkIx([10, 10.2], [500, 500.2]); // 0.2 apart in both
+    const far = proj(10); // ~2.8 px apart: too close to tell apart
+    expect(Math.hypot(2, 2)).toBeLessThan(DISTINCT_PX);
+    expect(clickableSpectrum(ix, 0, "dda", 500, [5000, 100], far)).toBe(false);
+    const near = proj(100); // ~28 px apart: distinct
+    expect(clickableSpectrum(ix, 0, "dda", 500, [50000, 1000], near)).toBe(true);
+  });
+
+  it("DIA: only the same window's other cycles count as neighbours", () => {
+    const iso: [number, number][] = [[400, 425], [425, 450], [400, 425]];
+    const ix = mkIx([10, 10.1, 12], [NaN, NaN, NaN], iso);
+    const p = proj(10); // cycles of window 400-425 are 2 s = 20 px apart; the other window is ignored
+    expect(clickableSpectrum(ix, 0, "dia", 410, [4100, 100], p)).toBe(true);
+    const far = proj(2); // 4 px apart: not distinct
+    expect(clickableSpectrum(ix, 0, "dia", 410, [820, 20], far)).toBe(false);
   });
 });

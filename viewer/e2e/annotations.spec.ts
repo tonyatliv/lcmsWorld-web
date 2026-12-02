@@ -87,6 +87,16 @@ test("annotation labels are drawn over the demo view", async ({ page }) => {
     expect(b.y + b.height).toBeLessThanOrEqual(box.y + box.height + 0.5);
   }
 
+  // the wheel zooms with the pointer over a label (labels take pointer events for their
+  // click; they pass the wheel on to the canvas)
+  const lb = (await labels.first().boundingBox())!;
+  await page.mouse.move(lb.x + lb.width / 2, lb.y + lb.height / 2);
+  const dt0 = await page.evaluate(() => window.lcmsState.camera.distanceTarget);
+  await page.mouse.wheel(0, -200);
+  await page.waitForFunction((d) => window.lcmsState.camera.distanceTarget < d, dt0, { timeout: 10_000 });
+  await page.evaluate((d) => window.lcmsState.camera.setDistance(d), dt0); // back to the start view
+  await settled(page);
+
   // cap the number of labels (the View menu slider lands in M4; set the setting directly)
   await page.evaluate(() => window.lcmsSaveSettings({ annotationLabels: 2 }));
   await page.waitForFunction(visibleLabelsCount, undefined, { timeout: 30_000 });
@@ -243,4 +253,77 @@ test("Annotations panel: merge same idents groups SAMEPEP into one entry", async
   expect(await samepepLabels()).toBeLessThanOrEqual(1);
   await expect(panel.locator(".ann-row")).toHaveCount(1);
   await expect(panel.locator(".ann-row").first().locator(".ann-meta")).toContainText("×3");
+});
+
+// R0 (PLAN_FRAGMENTS): the annotation parse runs in a worker, so loading the 9.8 MB
+// TMT mzid leaves the main thread free - no task over 100 ms during the load.
+const localLcms = fileURLToPath(new URL("../public/local/PXD000001.lcms", import.meta.url));
+const localMzid = fileURLToPath(new URL("../public/local/TMT_Erwinia_1uLSike_Top10HCD_isol2_45stepped_60min_01-20141210.mzid", import.meta.url));
+
+test("parsing a 9.8 MB mzid leaves the main thread free (R0)", { tag: "@slow" }, async ({ page }) => {
+  test.skip(!existsSync(localLcms) || !existsSync(localMzid), "public/local/PXD000001.lcms or the TMT_Erwinia mzid missing");
+  test.setTimeout(600_000);
+  await page.goto("/?url=/local/PXD000001.lcms");
+  await page.waitForFunction(() => window.lcmsState.file !== null, undefined, { timeout: 120_000 });
+  // keep the view idle while the annotations load: tile loads and GPU installs make
+  // long main-thread tasks on headless GL and have nothing to do with the parse
+  await page.evaluate(() => {
+    window.lcmsState.showGrid = false;
+    window.lcmsState.showExact = false;
+  });
+  // warm the file-level caches the annotation load uses (M2IX, SIDS): their cost
+  // belongs to opening the file (setupMs2Pane reads them at open), not to this parse
+  await page.evaluate(async () => {
+    const f = window.lcmsState.file;
+    if (f) {
+      await f.ms2();
+      await f.ids();
+    }
+  });
+  await page.waitForFunction(() => {
+    const s = window.lcmsStats();
+    return s.inFlight === 0 && s.queued === 0;
+  }, undefined, { timeout: 120_000 });
+  // Measure main-thread blocking with a 4 ms timer chain: any task longer than the
+  // interval delays the next hop by (about) its duration. (PerformanceObserver
+  // "longtask" produces no entries in this headless Chromium, so it cannot be used.)
+  // First validate the measurement against a known ~150 ms blocking task, then reset.
+  interface BlockWatch {
+    __maxBlock: number;
+    __blockLast: number;
+    __probe: () => void;
+  }
+  await page.evaluate(() => {
+    const w = window as unknown as BlockWatch;
+    w.__maxBlock = 0;
+    w.__blockLast = performance.now();
+    const hop = (): void => {
+      const now = performance.now();
+      w.__maxBlock = Math.max(w.__maxBlock, now - w.__blockLast - 4); // minus the nominal interval
+      w.__blockLast = now;
+      setTimeout(hop, 4);
+    };
+    setTimeout(hop, 4);
+    w.__probe = (): void => {
+      const t = Date.now();
+      while (Date.now() - t < 150) {
+        /* block */
+      }
+    };
+  });
+  await page.evaluate(() => (window as unknown as BlockWatch).__probe());
+  await page.waitForFunction(() => (window as unknown as BlockWatch).__maxBlock >= 100, undefined, { timeout: 10_000 });
+  await page.evaluate(() => {
+    const w = window as unknown as BlockWatch;
+    w.__maxBlock = 0;
+    w.__blockLast = performance.now();
+  });
+  const t0 = Date.now();
+  await page.setInputFiles("#annotation-input", localMzid);
+  await page.waitForFunction(() => window.lcmsState.annotations !== null, undefined, { timeout: 120_000 });
+  const loadMs = Date.now() - t0;
+  const maxBlock = await page.evaluate(() => (window as unknown as BlockWatch).__maxBlock);
+  const n = await page.evaluate(() => window.lcmsState.annotations!.set.list.length);
+  console.log(`R0: 9.8 MB mzid loaded in ${loadMs} ms wall; ${n} annotations; longest main-thread block ~${maxBlock.toFixed(1)} ms`);
+  expect(maxBlock).toBeLessThan(100);
 });

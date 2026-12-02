@@ -346,3 +346,13 @@ export function thinToTarget(
   }
   return { rows, minPx };
 }
+
+/** Precursor markers are shown once the thinning keeps at least this share of the visible
+ *  precursors, i.e. zoomed in close enough that they are not crowded; hidden below it
+ *  (user, 2026-11-27: not on far zoomed-out views). The move/settle fade does the rest. */
+export const CROWD_SHOWN = 0.5;
+
+/** Whether the precursor markers are shown: `kept` of the `visible` precursors survive thinning. */
+export function uncrowded(kept: number, visible: number): boolean {
+  return visible > 0 && kept / visible >= CROWD_SHOWN;
+}

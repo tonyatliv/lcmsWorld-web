@@ -140,6 +140,17 @@ uniform vec3 uLightPos;      // camera-relative world position of the light
 uniform vec3 uEyePos;        // camera-relative world position of the camera
 uniform float uLightGain;    // see lighting.gain
 uniform float uFlatLighting;
+uniform float uPickDepth;    // 1 in the depth-pick pass (render/depthPick.ts): write depth, not colour
+
+// The fragment's depth (0..1) as 24 bits in R, G, B; alpha 1 marks "drawn" (pick/depth.ts decodes it).
+vec4 packDepth24(float z) {
+  float v = floor(clamp(z, 0.0, 1.0) * 16777215.0 + 0.5);
+  float r = floor(v / 65536.0);
+  v -= r * 65536.0;
+  float g = floor(v / 256.0);
+  float b = v - g * 256.0;
+  return vec4(r, g, b, 255.0) / 255.0;
+}
 
 const float AMBIENT = ${glsl(LIGHTING_CONFIG.ambient)};
 const float LIGHT_K = ${glsl(LIGHTING_CONFIG.brightness * LIGHTING_CONFIG.height * LIGHTING_CONFIG.height)};

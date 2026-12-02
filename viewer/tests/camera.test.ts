@@ -87,7 +87,7 @@ describe("OrbitCamera", () => {
   });
 });
 
-import { attachCameraInput, easeFraction, wantsPointerLock } from "../src/camera/input.ts";
+import { attachCameraInput, DOUBLE_CLICK_PX, DOUBLE_CLICK_ZOOM, easeFraction, wantsPointerLock } from "../src/camera/input.ts";
 
 describe("camera smoothing (easeFraction)", () => {
   it("applies everything at once when smoothing is off", () => {
@@ -234,5 +234,109 @@ describe("a click or the end of a drag (user: a drag must not open the MS2 windo
     expect(press([], { holdMs: 500 })).toBe(false);
     expect(press([[40, 0]], { lock: true })).toBe(false);
     expect(press([], { lock: true })).toBe(true);
+  });
+});
+
+describe("double-click glides to the point under the cursor and zooms in", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function setup(webdriver: boolean) {
+    vi.useFakeTimers();
+    const handlers = new Map<string, ((e: unknown) => void)[]>();
+    let locked = false;
+    const canvas = {
+      style: {},
+      parentElement: null,
+      clientWidth: 800,
+      clientHeight: 600,
+      addEventListener: (type: string, fn: (e: unknown) => void) => handlers.set(type, [...(handlers.get(type) ?? []), fn]),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      setPointerCapture: () => {},
+      hasPointerCapture: () => false,
+      releasePointerCapture: () => {},
+      requestPointerLock: () => {
+        locked = true; // real browsers: each press takes the lock (no dblclick event then)
+      },
+    };
+    vi.stubGlobal("navigator", { webdriver });
+    vi.stubGlobal("window", { addEventListener: () => {} });
+    vi.stubGlobal("document", {
+      createElement: () => ({ addEventListener: () => {}, style: {} }),
+      get pointerLockElement() {
+        return locked ? canvas : null;
+      },
+      exitPointerLock: () => {
+        locked = false;
+      },
+    });
+    const cam = new OrbitCamera();
+    cam.setDistance(3);
+    let target = { mz: 500, rt: 50 };
+    const clicks: number[][] = [];
+    const step = attachCameraInput(canvas as unknown as HTMLCanvasElement, cam, {
+      meta: { mz_min: 0, mz_max: 1000, rt_min: 0, rt_max: 100 } as never,
+      getTransform: () => ({ kx: 1, kz: 1, sx: 1, sz: 1 }),
+      getTarget: () => target,
+      setTarget: (mz, rt) => {
+        target = { mz, rt };
+      },
+      requestRender: () => {},
+      pickData: () => ({ mz: 600, rt: 70 }),
+      onClick: (x, y) => clicks.push([x, y]),
+    });
+    const fire = (type: string, x: number, y: number): void => {
+      const e = { type, clientX: x, clientY: y, movementX: 0, movementY: 0, pointerId: 1, pointerType: "mouse", button: 0, shiftKey: false, timeStamp: Date.now(), preventDefault: () => {} };
+      for (const fn of handlers.get(type) ?? []) fn(e);
+    };
+    /** press and release; `gapMs` before the press */
+    const click = (x: number, y: number, gapMs = 0): void => {
+      vi.advanceTimersByTime(gapMs);
+      fire("pointerdown", x, y);
+      vi.advanceTimersByTime(60);
+      fire("pointerup", x, y);
+    };
+    return { cam, step, click, clicks, target: () => target };
+  }
+
+  it("two quick clicks (pointer lock on each press, as in Chrome) glide to the point and halve the zoom target", () => {
+    const { cam, step, click, clicks, target } = setup(false);
+    click(400, 300);
+    click(401, 300, 100);
+    vi.advanceTimersByTime(1000);
+    expect(clicks).toEqual([]); // a double click is not also a click
+    expect(cam.distanceTarget).toBeCloseTo(3 * DOUBLE_CLICK_ZOOM);
+    step(1000);
+    const first = target();
+    expect(first.mz).toBeGreaterThan(500); // on its way...
+    expect(first.mz).toBeLessThan(600); // ...not there in one frame
+    for (let t = 1016; t < 3000; t += 16) step(t);
+    expect(target().mz).toBeCloseTo(600, 6);
+    expect(target().rt).toBeCloseTo(70, 6);
+  });
+
+  it("an automated browser gets the move at once (the e2e tests read the camera straight away)", () => {
+    const { click, target } = setup(true);
+    click(400, 300);
+    click(400, 300, 100);
+    expect(target()).toEqual({ mz: 600, rt: 70 });
+  });
+
+  it("two clicks far apart, or slower than the click window, are two clicks", () => {
+    const far = setup(false);
+    far.click(400, 300);
+    far.click(400 + DOUBLE_CLICK_PX + 20, 300, 100);
+    vi.advanceTimersByTime(1000);
+    expect(far.clicks.length).toBe(2);
+    expect(far.cam.distanceTarget).toBeCloseTo(3);
+    vi.unstubAllGlobals();
+    const slow = setup(false);
+    slow.click(400, 300);
+    slow.click(400, 300, 600);
+    vi.advanceTimersByTime(1000);
+    expect(slow.clicks.length).toBe(2);
+    expect(slow.cam.distanceTarget).toBeCloseTo(3);
   });
 });

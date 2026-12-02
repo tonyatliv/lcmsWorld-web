@@ -14,6 +14,7 @@ import type { Meta } from "../format/meta.ts";
 import type { ExactRenderer } from "../render/ExactRenderer.ts";
 import type { GridRenderer } from "../render/GridRenderer.ts";
 import type { GridLinesRenderer } from "../render/gridlines.ts";
+import type { DepthPicker } from "../render/depthPick.ts";
 import { LIGHTING_CONFIG } from "../render/shaders.ts";
 import { renderDistanceOf, settings } from "../ui/settings.ts";
 import type { ServerConfig } from "../server/link.ts";
@@ -21,9 +22,12 @@ import type { TileCache } from "../tiles/Cache.ts";
 import type { TileLoader } from "../tiles/Loader.ts";
 import { SizeCache, type DrawItem } from "../tiles/Selector.ts";
 import type { AnnotationSet } from "../annotations/selection.ts";
+import type { Annotation } from "../annotations/parse.ts";
+import type { FragIonStore, FragTolerance } from "../annotations/fragments.ts";
 import type { createOrientationMarker } from "../ui/orientation.ts";
 
 export interface GpuResources {
+  picker: DepthPicker; // depth-pick pass target (render/depthPick.ts)
   gl: WebGL2RenderingContext;
   program: WebGLProgram;
   litProgram: WebGLProgram;
@@ -47,6 +51,7 @@ export const state = {
   showGrid: true, // debug/e2e LOD toggles
   showExact: true,
   lastRenderMs: 0,
+  lastPickMs: 0, // time of the last cursor pick (depth pick pass + read + nearest)
   lineDraws: 0,
   frameLog: [] as {
     frame: number;
@@ -63,6 +68,9 @@ export const state = {
   minWidthOff: false, // F10 debug flag: disables the per-depth minimum width
   ms2Avail: false, // V3: the open file has an M2IX with stored peaks
   ms2Sel: [] as number[], // V4: selected MS2 index rows
+  // (3.11) DIA: the identification the user chose to label the shown spectrum
+  // (clicked annotation label, or peptide list entry); null = no labels
+  fragActive: null as null | { ann: Annotation; how: "label" | "list" | "recent" },
   frame: 0,
   lastDraw: [] as number[],
   prevRefined: new Set<number>(),
@@ -99,6 +107,8 @@ export const state = {
     outside: number; // dropped because outside the file's range
     set: AnnotationSet;
     filter: string; // the panel's filter text, as typed
+    fragTolerance: FragTolerance | null; // (3.4) the value the identification file was searched with
+    fragIons: FragIonStore | null; // (R7, 3.8) ions stored by the file; rows carry ionStart/ionCount
   },
   // F12/D5: an in-browser build being viewed while it is written
   build: null as null | {

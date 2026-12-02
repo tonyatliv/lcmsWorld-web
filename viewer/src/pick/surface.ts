@@ -4,7 +4,7 @@ import type { TileIndex } from "../format/tidx.ts";
 import type { TileCache } from "../tiles/Cache.ts";
 import { HEIGHT, stretchScale, type WorldTransform } from "../coords.ts";
 import { tOf } from "../render/GridRenderer.ts";
-import { pieceAt, type ShapeParams } from "../render/exactShape.ts";
+import { pieceAt, type Piece, type ShapeParams } from "../render/exactShape.ts";
 
 /**
  * CPU-side surface height from the CPU copies of the drawn tiles (S11/B7).
@@ -76,7 +76,28 @@ export function heightAt(ctx: SurfaceCtx, mz: number, rt: number): SurfaceHit | 
     return { y: surfaceY(raw, ui, imax), raw, tileIdx: idx, kind: "grid" };
   }
 
-  // exact: scan containing rt
+  const piece = exactPieceAt(ctx, idx, mz, rt);
+  if (piece === null) return null;
+  if (piece === "empty") return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
+  const { off, i, pc, f, nextRaw } = piece;
+  const intens = entry.cpu!.inten!;
+  const rawAt = (code: 0 | 1 | 2): number => (code === 0 ? 0 : code === 1 ? intens[off + i] : nextRaw);
+  const y0 = surfaceY(rawAt(pc.h0), ui, imax);
+  const y1 = surfaceY(rawAt(pc.h1), ui, imax);
+  return { y: y0 + (y1 - y0) * f, raw: rawAt(pc.h0) + (rawAt(pc.h1) - rawAt(pc.h0)) * f, tileIdx: idx, kind: "exact" };
+}
+
+/** The drawn piece of an exact tile under (mz, rt): the scan slot, the point it belongs to
+ *  (`i`, within the scan), the piece and where mz lies along it (`f`, 0..1).
+ *  "empty": the scan covering rt draws nothing at mz (height 0); null: no scan covers rt. */
+export function exactPieceAt(
+  ctx: SurfaceCtx,
+  idx: number,
+  mz: number,
+  rt: number,
+): { slot: number; ord: number; off: number; count: number; i: number; pc: Piece; f: number; nextRaw: number } | null | "empty" {
+  const entry = ctx.cache.get(idx);
+  if (!entry || entry.kind !== "exact") return null;
   const scans = ctx.scans;
   const scanIds = entry.cpu?.scanIds;
   const offs = entry.cpu?.scanOff;
@@ -95,8 +116,7 @@ export function heightAt(ctx: SurfaceCtx, mz: number, rt: number): SurfaceHit | 
   if (slot < 0) return null;
   const off = offs[slot];
   const count = counts[slot];
-  if (count <= 0) return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
-
+  if (count <= 0) return "empty";
   // E2: the drawn shape, via the shared reference implementation.
   const ghostMzArr = entry.cpu?.ghostMz;
   const ghostIntenArr = entry.cpu?.ghostInten;
@@ -108,12 +128,9 @@ export function heightAt(ctx: SurfaceCtx, mz: number, rt: number): SurfaceHit | 
     hasGhosts: entry.cpu?.hasGhosts ?? false,
   };
   const found = pieceAt(mzs, off, count, ghostMz, mz, params);
-  if (!found) return { y: 0, raw: 0, tileIdx: idx, kind: "exact" };
+  if (!found) return "empty";
   const { i, pc } = found;
   const f = pc.x1 > pc.x0 ? (mz - pc.x0) / (pc.x1 - pc.x0) : 0;
   const nextRaw = i + 1 < count ? intens[off + i + 1] : ghostRaw;
-  const rawAt = (code: 0 | 1 | 2): number => (code === 0 ? 0 : code === 1 ? intens[off + i] : nextRaw);
-  const y0 = surfaceY(rawAt(pc.h0), ui, imax);
-  const y1 = surfaceY(rawAt(pc.h1), ui, imax);
-  return { y: y0 + (y1 - y0) * f, raw: rawAt(pc.h0) + (rawAt(pc.h1) - rawAt(pc.h0)) * f, tileIdx: idx, kind: "exact" };
+  return { slot, ord: scanIds[slot], off, count, i, pc, f, nextRaw };
 }

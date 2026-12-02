@@ -20,10 +20,8 @@ async function streamed(page: import("@playwright/test").Page) {
 }
 
 interface Pt {
-  x: number; // marker target: projection of the point top
+  x: number; // projection of the point's top: the hover position and the marker target
   y: number;
-  hx: number; // hover point: mid-body, solidly on the surface
-  hy: number;
   mz: number;
   scan: number;
 }
@@ -43,8 +41,10 @@ test("D2 marker: the cross jumps between exact points; hidden over a grid tile @
   const st = await page.evaluate(() => window.lcmsStats());
   expect(st.exact).toBeGreaterThan(0);
 
-  // three consecutive same-scan points that project on screen
-  const pts = await page.evaluate<Pt[] | null>(() => {
+  // runs of three consecutive same-scan points that project on screen (up to 12 candidates;
+  // a run can be hidden behind a taller peak in front, which the cursor then rightly picks)
+  const runs = await page.evaluate<Pt[][]>(() => {
+    const out: Pt[][] = [];
     const s = window.lcmsState;
     for (const idx of s.lastDraw) {
       const e = s.cache!.get(idx);
@@ -59,31 +59,47 @@ test("D2 marker: the cross jumps between exact points; hidden over a grid tile @
         for (let p = off; p < off + cnt; p++) {
           const h = window.lcmsSurfaceAt(e.cpu!.mz[p], rtMid) ?? 0;
           const g = window.lcmsProject(e.cpu!.mz[p], rtMid, h);
-          const gm = window.lcmsProject(e.cpu!.mz[p], rtMid, h * 0.5);
           const cv = document.querySelector("#gl")!;
           // stage can be taller than the viewport: the mouse cannot reach
           // below it, so only consider points visible in the window too
           const hw = Math.min(cv.clientWidth, window.innerWidth);
           const hh = Math.min(cv.clientHeight, window.innerHeight);
-          if (g && gm && g[0] > 20 && g[0] < hw - 20 && g[1] > 20 && g[1] < hh - 20 && gm[0] > 20 && gm[0] < hw - 20 && gm[1] > 20 && gm[1] < hh - 20) {
-            run.push({ x: g[0], y: g[1], hx: gm[0], hy: gm[1], mz: e.cpu!.mz[p], scan: ord });
+          if (g && g[0] > 20 && g[0] < hw - 20 && g[1] > 20 && g[1] < hh - 20) {
+            run.push({ x: g[0], y: g[1], mz: e.cpu!.mz[p], scan: ord });
           } else run.length = 0;
-          if (run.length >= 5) return [run[0], run[2], run[4]];
+          if (run.length >= 5) {
+            out.push([run[0], run[2], run[4]]);
+            if (out.length >= 12) return out;
+            run.length = 0; // the next candidate starts after this one
+          }
         }
       }
     }
-    return null;
+    return out;
   });
-  expect(pts, "no five consecutive exact points project on screen").not.toBeNull();
+  expect(runs.length, "no five consecutive exact points project on screen").toBeGreaterThan(0);
   const marker = page.locator("#pick-marker");
   const cbox = (await page.locator("#gl").boundingBox())!;
 
-  // hovering each point moves the marker to the projection of the picked
-  // neighbour (adjacent points are only ~2 px apart at this zoom: which one is
-  // nearest depends on the cursor, not on which body was hovered)
+  // the first candidate that is visible: hovering its first point's top picks a point of its
+  // own scan (the cursor picks the point whose drawn shape it is on, so a run behind a
+  // taller peak, or behind the next scan's block of the same peak, picks that instead)
+  let pts: Pt[] | null = null;
+  for (const run of runs) {
+    await page.mouse.move(cbox.x + run[0].x, cbox.y + run[0].y);
+    await page.waitForTimeout(400);
+    const scan = await page.evaluate(() => window.lcmsState.pick?.scanId ?? null);
+    if (scan === run[0].scan) {
+      pts = run;
+      break;
+    }
+  }
+  expect(pts, "every candidate run is hidden behind other data").not.toBeNull();
+
+  // hovering each point's top moves the marker to the projection of the picked point
   const picked: { mz: number; x: number; y: number; scan: number }[] = [];
   for (const pt of pts!) {
-    await page.mouse.move(cbox.x + pt.hx, cbox.y + pt.hy);
+    await page.mouse.move(cbox.x + pt.x, cbox.y + pt.y);
     await page.waitForTimeout(400);
     await expect(marker, `hidden hovering m/z ${pt.mz}`).toBeVisible({ timeout: 15000 });
     const want = await page.evaluate(() => {

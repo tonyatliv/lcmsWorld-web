@@ -85,7 +85,20 @@ export function dataWindowClip(target: Target, viewMeta: () => Meta, t: WorldTra
 }
 
 /** Draw resident grid tiles from the selection; exact tiles wait for S10. */
-export function drawGrid(s: SceneState, canvas: HTMLCanvasElement | null, viewMeta: () => Meta, vp: Float32Array, t: WorldTransform): void {
+/** Depth-pick pass options (app/pick.ts): write packed depth, and draw only these tiles. */
+export interface PickDraw {
+  pickDepth: true;
+  only: Set<number>;
+}
+
+export function drawGrid(
+  s: SceneState,
+  canvas: HTMLCanvasElement | null,
+  viewMeta: () => Meta,
+  vp: Float32Array,
+  t: WorldTransform,
+  pick?: PickDraw,
+): void {
   const m = s.file!.meta;
   const tidx = s.file!.tidx;
   // fixes.md: root grid tiles may span slightly past the data window (the
@@ -101,10 +114,12 @@ export function drawGrid(s: SceneState, canvas: HTMLCanvasElement | null, viewMe
     sy: stretchScale(s.ui.sy),
     flatLighting: s.ui.flatLighting,
     smallCutoff: 10 ** -settings().smallValueDecimals,
+    pickDepth: pick !== undefined,
   };
   const worldPerMz = t.kx * t.sx;
   const pxScale = canvas && canvas.clientHeight > 0 ? (2 * Math.tan((45 * Math.PI) / 360)) / canvas.clientHeight : 0;
   for (const { idx, clip } of s.drawItems) {
+    if (pick && !pick.only.has(idx)) continue;
     const entry = s.cache!.get(idx);
     if (!entry) continue;
     if (entry.kind === "exact") {

@@ -111,8 +111,8 @@ test.describe("F6 stretch shortcuts (D3)", () => {
     await page.keyboard.press("Control+ArrowUp"); // intensity stretch up
     await page.click('.menu-top:has-text("View")');
     await page.click('.menu-row:has-text("View controls")');
-    // slider order: m/z, time, intensity; read the intensity input
-    const val = await page.evaluate(() => Number(document.querySelectorAll<HTMLInputElement>(".menu-slider input[type=range]")[2].value));
+    // the intensity stretch slider, found by its label (the View menu has another slider above these)
+    const val = Number(await page.locator('.menu-slider:has-text("Intensity stretch") input[type=range]').inputValue());
     expect(val).toBeGreaterThan(0);
   });
 });

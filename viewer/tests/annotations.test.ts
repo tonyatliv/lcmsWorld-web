@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { gzipSync, strToU8 } from "fflate";
-import { AnnotationError, detectFormat, parseAnnotations, splitLine } from "../src/annotations/parse.ts";
+import { gzipSync } from "fflate";
+import { AnnotationError, detectFormat, parseAnnotations, parseSeqField, splitLine } from "../src/annotations/parse.ts";
 import { layoutLabels, matchesFilter } from "../src/annotations/layout.ts";
 import type { Annotation } from "../src/annotations/parse.ts";
-
-const RUN = 30 * 60; // a 30-minute run, in seconds
-const u8 = (s: string) => strToU8(s);
+// fixture corpus shared with tests/parseWorker.test.ts (worker vs direct)
+import { CSV_LONG_LABEL, CSV_MINUTES, CSV_NO_COLS, CSV_PLAIN, CSV_SECONDS, MZID, MZID_CHARGE, MZID_IONS, MZID_NS, MZTAB_OPENMS, MZTAB_PEP, MZTAB_PSM, PARSE_FIXTURES, PEAKS_CSV, RUN, TSV_MIN, TSV_SEC, u8 } from "./fixtures/annotationParseFixtures.ts";
+import { LABEL_GOLDEN } from "./fixtures/label-golden.ts";
 
 describe("annotation parsers (PLAN_ANNOTATIONS L1)", () => {
   it("splits quoted CSV fields", () => {
@@ -21,11 +21,7 @@ describe("annotation parsers (PLAN_ANNOTATIONS L1)", () => {
   });
 
   it("CSV, RT in minutes (decided from the values), score and accession", () => {
-    const r = parseAnnotations(
-      "a.csv",
-      u8("Peptide,m/z,RT,Score,Accession\nPEPTIDEK,500.25,12.5,80,P1\nSAMPLER,600.5,20,,P2\nbad,x,1,2,3\n"),
-      RUN,
-    );
+    const r = parseAnnotations("a.csv", u8(CSV_MINUTES), RUN);
     expect(r.format).toBe("csv");
     expect(r.rtUnit).toBe("minutes");
     expect(r.skipped).toBe(1);
@@ -36,102 +32,45 @@ describe("annotation parsers (PLAN_ANNOTATIONS L1)", () => {
   });
 
   it("CSV, RT in seconds (values larger than the run in minutes)", () => {
-    const r = parseAnnotations("a.csv", u8("sequence,mz,retention time\nAAA,400,1500\nBBB,410,30\n"), RUN);
+    const r = parseAnnotations("a.csv", u8(CSV_SECONDS), RUN);
     expect(r.rtUnit).toBe("seconds");
     expect(r.annotations.map((a) => a.rt)).toEqual([1500, 30]);
   });
 
   it("the header names the unit", () => {
-    const m = parseAnnotations("a.tsv", u8("name\tm/z\tRT (min)\nX\t300\t2000\n"), RUN);
+    const m = parseAnnotations("a.tsv", u8(TSV_MIN), RUN);
     expect(m.rtUnit).toBe("minutes");
     expect(m.annotations[0].rt).toBe(120000);
     expect(m.warnings).toEqual([]);
-    const s = parseAnnotations("a.tsv", u8("name\tm/z\tRT (s)\nX\t300\t2\n"), RUN);
+    const s = parseAnnotations("a.tsv", u8(TSV_SEC), RUN);
     expect(s.rtUnit).toBe("seconds");
     expect(s.annotations[0].rt).toBe(2);
   });
 
   it("missing columns give a clear error", () => {
-    expect(() => parseAnnotations("a.csv", u8("foo,bar\n1,2\n"), RUN)).toThrow(AnnotationError);
+    expect(() => parseAnnotations("a.csv", u8(CSV_NO_COLS), RUN)).toThrow(AnnotationError);
   });
 
   it("long labels are cut", () => {
-    const r = parseAnnotations("a.csv", u8(`peptide,m/z,rt\n${"A".repeat(100)},500,10\n`), RUN);
+    const r = parseAnnotations("a.csv", u8(CSV_LONG_LABEL), RUN);
     expect(r.annotations[0].label.length).toBe(60);
   });
 
   it("gzip-compressed input is detected by its first bytes", () => {
-    const r = parseAnnotations("a.csv.gz", gzipSync(u8("peptide,m/z,rt\nAAA,500,10\n")), RUN);
+    const r = parseAnnotations("a.csv.gz", gzipSync(u8(CSV_PLAIN)), RUN);
     expect(r.annotations).toHaveLength(1);
   });
 
   it("mzTab: PSM section, RT in seconds, first of a list", () => {
-    const text = [
-      "MTD\tmzTab-version\t1.0.0",
-      "PSH\tsequence\tPSM_ID\taccession\texp_mass_to_charge\tretention_time\tmodifications\tsearch_engine_score[1]",
-      "PSM\tPEPTIDE\t1\tP1\t500.5\t1234.5|1240\tnull\t55",
-      "PSM\tOTHER\t2\tnull\t600\tnull\tnull\tnull",
-    ].join("\n");
-    const r = parseAnnotations("a.mztab", u8(text), RUN);
+    const r = parseAnnotations("a.mztab", u8(MZTAB_PSM), RUN);
     expect(r.format).toBe("mztab");
     expect(r.annotations).toEqual([{ mz: 500.5, rt: 1234.5, label: "PEPTIDE", score: 55, accession: "P1", mods: "" }]);
     expect(r.skipped).toBe(1);
   });
 
   it("mzTab: peptide section when there is no PSM section", () => {
-    const text = ["MTD\tx\ty", "PEH\tsequence\taccession\tmass_to_charge\tretention_time", "PEP\tAAK\tP9\t401.2\t60"].join("\n");
-    expect(parseAnnotations("a.mztab", u8(text), RUN).annotations[0]).toMatchObject({ mz: 401.2, rt: 60, label: "AAK" });
+    expect(parseAnnotations("a.mztab", u8(MZTAB_PEP), RUN).annotations[0]).toMatchObject({ mz: 401.2, rt: 60, label: "AAK" });
   });
-
-  const MZID = `<?xml version="1.0" encoding="UTF-8"?>
-<MzIdentML id="test" xmlns="http://psidev.info/psi/pi/mzIdentML/1.1">
- <SequenceCollection>
-  <DBSequence id="DB1" accession="sp|P12345|PROT_HUMAN"/>
-  <DBSequence id="DB2" accession="DECOY_P12345"/>
-  <Peptide id="PEP_1"><PeptideSequence>PEPTIDEK</PeptideSequence>
-   <Modification location="2" monoisotopicMassDelta="15.99"><cvParam accession="UNIMOD:35" name="Oxidation"/></Modification>
-  </Peptide>
-  <Peptide id="PEP_2"><PeptideSequence>DECOYK</PeptideSequence></Peptide>
-  <Peptide id="PEP_3"><PeptideSequence>LOWK</PeptideSequence></Peptide>
-  <PeptideEvidence id="PE_1" peptide_ref="PEP_1" dBSequence_ref="DB1" isDecoy="false"/>
-  <PeptideEvidence id="PE_2" peptide_ref="PEP_2" dBSequence_ref="DB2" isDecoy="true"/>
-  <PeptideEvidence id="PE_3" peptide_ref="PEP_3" dBSequence_ref="DB1" isDecoy="false"/>
- </SequenceCollection>
- <DataCollection><AnalysisData><SpectrumIdentificationList id="SIL">
-  <SpectrumIdentificationResult id="R1" spectrumID="scan=1">
-   <SpectrumIdentificationItem id="I1" rank="1" passThreshold="true" experimentalMassToCharge="500.25" peptide_ref="PEP_1">
-    <PeptideEvidenceRef peptideEvidence_ref="PE_1"/>
-    <cvParam accession="MS:1002049" name="MS-GF:RawScore" value="120"/>
-   </SpectrumIdentificationItem>
-   <SpectrumIdentificationItem id="I1b" rank="2" passThreshold="true" experimentalMassToCharge="500.25" peptide_ref="PEP_3">
-    <PeptideEvidenceRef peptideEvidence_ref="PE_3"/>
-   </SpectrumIdentificationItem>
-   <cvParam accession="MS:1000016" name="scan start time" value="12.5" unitName="minute"/>
-  </SpectrumIdentificationResult>
-  <SpectrumIdentificationResult id="R2" spectrumID="scan=2">
-   <cvParam accession="MS:1000894" name="retention time" value="900" unitName="second"/>
-   <SpectrumIdentificationItem id="I2" rank="1" passThreshold="true" experimentalMassToCharge="450" peptide_ref="PEP_2">
-    <PeptideEvidenceRef peptideEvidence_ref="PE_2"/>
-   </SpectrumIdentificationItem>
-  </SpectrumIdentificationResult>
-  <SpectrumIdentificationResult id="R3" spectrumID="scan=3">
-   <cvParam accession="MS:1000016" name="scan start time" value="1000" unitName="second"/>
-   <SpectrumIdentificationItem id="I3" rank="1" passThreshold="false" experimentalMassToCharge="460" peptide_ref="PEP_3">
-    <PeptideEvidenceRef peptideEvidence_ref="PE_3"/>
-   </SpectrumIdentificationItem>
-  </SpectrumIdentificationResult>
-  <SpectrumIdentificationResult id="R4" spectrumID="scan=4">
-   <SpectrumIdentificationItem id="I4" rank="1" passThreshold="true" experimentalMassToCharge="470" peptide_ref="PEP_3">
-    <PeptideEvidenceRef peptideEvidence_ref="PE_3"/>
-   </SpectrumIdentificationItem>
-  </SpectrumIdentificationResult>
-  <SpectrumIdentificationResult id="R5">
-   <SpectrumIdentificationItem id="I5" rank="1" passThreshold="true" experimentalMassToCharge="480" peptide_ref="PEP_3">
-    <PeptideEvidenceRef peptideEvidence_ref="PE_3"/>
-   </SpectrumIdentificationItem>
-  </SpectrumIdentificationResult>
- </SpectrumIdentificationList></AnalysisData></DataCollection>
-</MzIdentML>`;
 
   it("mzIdentML: rank 1 only, decoys, threshold and missing RT are skipped; RT units", () => {
     const r = parseAnnotations("a.mzid", u8(MZID), RUN);
@@ -146,8 +85,7 @@ describe("annotation parsers (PLAN_ANNOTATIONS L1)", () => {
   });
 
   it("mzIdentML with a namespace prefix and gzip", () => {
-    const prefixed = MZID.replace(/<(\/?)([A-Z])/g, "<$1mzid:$2");
-    const r = parseAnnotations("a.mzid.gz", gzipSync(u8(prefixed)), RUN);
+    const r = parseAnnotations("a.mzid.gz", gzipSync(u8(MZID_NS)), RUN);
     expect(r.annotations).toHaveLength(2);
     expect(r.annotations[0].label).toBe("PEPTIDEK");
     expect(r.annotations[1].spectrumId).toBe("scan=4");
@@ -180,6 +118,23 @@ describe("label layout (PLAN_ANNOTATIONS L2)", () => {
     expect(p.map((q) => list[q.index].label)).toEqual(["HIGH", "NOSCORE"]);
   });
 
+  it("priority rows head the order and keep their dot when they clash (user 2026-12-02)", () => {
+    // the priority row is unscored: it still places first, before the score-9 row
+    // (against an overlapping high-score row it would take the label instead)
+    const list = [ann(100, 100, "HIGH", 9), ann(500, 400, "PICK")];
+    const p = layoutLabels({ ...base, annotations: list, maxLabels: 10, priority: (a) => a.label === "PICK" });
+    expect(p.map((q) => list[q.index].label)).toEqual(["PICK", "HIGH"]);
+    expect(p[0].labelShown).toBeUndefined(); // the priority label drew
+  });
+
+  it("two clashing priority rows: the loser draws its dot, labelless", () => {
+    const list = [ann(500, 400, "P1", 1), ann(502, 401, "P2", 9)];
+    const p = layoutLabels({ ...base, annotations: list, maxLabels: 10, priority: () => true });
+    expect(p.map((q) => list[q.index].label)).toEqual(["P2", "P1"]); // best first among the picks
+    expect(p[0].labelShown).toBeUndefined();
+    expect(p[1].labelShown).toBe(false); // its label gave way; the point stays for the dot
+  });
+
   it("without scores, nearer the centre first", () => {
     const list = [ann(900, 700, "EDGE"), ann(505, 405, "CENTRE")];
     const p = layoutLabels({ ...base, annotations: list, maxLabels: 1 });
@@ -200,5 +155,108 @@ describe("label layout (PLAN_ANNOTATIONS L2)", () => {
     expect(p[0].y).toBe(380);
     expect(p[0].by + p[0].bh).toBeLessThan(p[0].y);
     expect(p[0].bx + p[0].bw / 2).toBeCloseTo(400);
+  });
+});
+
+describe("ion fields (PLAN_FRAGMENTS R1)", () => {
+  it("labels are byte-identical to the copy saved before R1", () => {
+    const labels = PARSE_FIXTURES.slice(0, LABEL_GOLDEN.length).map((f) => {
+      try {
+        return parseAnnotations(f.name, f.bytes, f.runRtMaxSec).annotations.map((a) => a.label);
+      } catch {
+        return null;
+      }
+    });
+    expect(labels).toEqual(LABEL_GOLDEN);
+  });
+
+  it("parseSeqField: PEAKS deltas, cleavage context, UNIMOD brackets, upper case", () => {
+    expect(parseSeqField("PEPTIDEK(+6.02)")).toEqual({ seq: "PEPTIDEK", modDeltas: [[8, 6.02]], badResidue: false, unknownMod: false });
+    expect(parseSeqField("peptidek(+6.02)")).toEqual({ seq: "PEPTIDEK", modDeltas: [[8, 6.02]], badResidue: false, unknownMod: false });
+    expect(parseSeqField("K.DEVGNNITFSK.R")).toEqual({ seq: "DEVGNNITFSK", modDeltas: [], badResidue: false, unknownMod: false });
+    expect(parseSeqField("PEPT[UNIMOD:35]MDEFGK[UNIMOD:188]")).toEqual({ seq: "PEPTMDEFGK", modDeltas: [[4, 15.994915], [10, 6.020129]], badResidue: false, unknownMod: false });
+    expect(parseSeqField("[UNIMOD:27]PEPTIDE")).toEqual({ seq: "PEPTIDE", modDeltas: [[0, -18.010565]], badResidue: false, unknownMod: false });
+    expect(parseSeqField("PEPT(UNIMOD:35)M")).toEqual({ seq: "PEPTM", modDeltas: [[4, 15.994915]], badResidue: false, unknownMod: false });
+    expect(parseSeqField("PEPT(+1)(+2)M")).toEqual({ seq: "PEPTM", modDeltas: [[4, 1], [4, 2]], badResidue: false, unknownMod: false }); // same position allowed, sorted
+  });
+
+  it("parseSeqField: what cannot give ions", () => {
+    expect(parseSeqField("PEAK1")).toMatchObject({ badResidue: true }); // digit
+    expect(parseSeqField("XX(5.0)PEPT")).toEqual({ seq: "XXPEPT", modDeltas: [[2, 5]], badResidue: true, unknownMod: false }); // X is not a standard residue; the delta is known
+    expect(parseSeqField("PEPT[CHEBI:1234]K")).toMatchObject({ seq: "PEPTK", unknownMod: true });
+    expect(parseSeqField("PEPT(3")).toMatchObject({ unknownMod: true }); // unbalanced bracket
+    expect(parseSeqField("-")).toMatchObject({ seq: "", badResidue: true }); // PEAKS empty placeholder
+    expect(parseSeqField("PEPT.DE.K")).toMatchObject({ badResidue: true }); // a dot that is not a context separator
+  });
+
+  it("delimited file: charge column, in-sequence mods, per-reason no-ion counts", () => {
+    const r = parseAnnotations("peaks.csv", u8(PEAKS_CSV), RUN);
+    expect(r.annotations).toHaveLength(4);
+    expect(r.annotations[0]).toMatchObject({ charge: 2, seq: "PEPTIDEK", modDeltas: [[8, 6.02]], label: "PEPTIDEK(+6.02)" });
+    expect(r.annotations[1]).toMatchObject({ charge: 3, seq: "DEVGNNITFSK", modDeltas: [] });
+    expect(r.annotations[2].seq).toBeUndefined(); // "PEAK1": a digit
+    expect(r.annotations[3].seq).toBeUndefined(); // "XX(...)": X
+    expect(r.noIon).toEqual({ charge: 0, residue: 2, mod: 0 });
+  });
+
+  it("mzTab (OpenMS style): bracket positions incl. the N-terminus, unknown bracket name", () => {
+    const r = parseAnnotations("a.mztab", u8(MZTAB_OPENMS), RUN);
+    expect(r.annotations).toHaveLength(3);
+    expect(r.annotations[0]).toMatchObject({ charge: 3, seq: "PEPTMDEFGK", modDeltas: [[4, 15.994915], [10, 6.020129]] });
+    expect(r.annotations[1]).toMatchObject({ charge: 2, seq: "PEPTIDE", modDeltas: [[0, -18.010565]] });
+    expect(r.annotations[2].seq).toBeUndefined(); // CHEBI name: no known mass
+    expect(r.noIon).toEqual({ charge: 0, residue: 0, mod: 1 });
+  });
+
+  it("mzIdentML: chargeState and Modification location+delta become ion fields", () => {
+    const r = parseAnnotations("a.mzid", u8(MZID_CHARGE), RUN);
+    expect(r.annotations[0]).toMatchObject({ charge: 2, seq: "PEPTIDEK", modDeltas: [[2, 15.99]] });
+    // "LOWK" carries an O: a residue outside the 20, so that row gets no ion fields
+    expect(r.annotations[1].seq).toBeUndefined();
+    expect(r.noIon).toEqual({ charge: 0, residue: 1, mod: 0 });
+    // the same file without chargeState: rows keep their label but get no ion fields
+    const noCharge = parseAnnotations("a.mzid", u8(MZID), RUN);
+    expect(noCharge.annotations[0].charge).toBeUndefined();
+    expect(noCharge.noIon).toEqual({ charge: 2, residue: 1, mod: 0 });
+    // a modification the file cannot localise (location="null") is a modification of unknown position
+    const unlocalized = MZID_CHARGE.replace('location="2"', 'location="null"');
+    const badMod = parseAnnotations("a.mzid", u8(unlocalized), RUN);
+    expect(badMod.annotations[0].seq).toBeUndefined();
+    expect(badMod.noIon).toEqual({ charge: 0, residue: 1, mod: 1 });
+  });
+});
+
+describe("mzid Fragmentation ions (PLAN_FRAGMENTS R7, 3.8)", () => {
+  const r = parseAnnotations("a.mzid", u8(MZID_IONS), RUN);
+
+  it("keeps passing rank-1 ions only, as offsets into one shared store", () => {
+    expect(r.annotations).toHaveLength(3); // the rank-2 item and the failed one add no row
+    const [peptidek, lowk620, lowk700] = r.annotations;
+    expect(peptidek.label).toBe("PEPTIDEK");
+    expect(peptidek.ionStart).toBe(0);
+    expect(peptidek.ionCount).toBe(5);
+    expect(lowk620.ionStart).toBeUndefined(); // its only Fragmentation sat on the rank-2 item
+    expect(lowk700.ionStart).toBe(5);
+    expect(lowk700.ionCount).toBe(1); // the 1.1 <param> m/z form parsed
+    expect(r.fragIons).toBeDefined();
+    expect(r.skipped).toBe(1); // I3, failed threshold
+    expect(r.warnings).toEqual([]); // every m/z form here is one the scanner reads
+  });
+
+  it("packs each ion as m/z plus type, charge, position and name index", () => {
+    const store = r.fragIons!;
+    expect(store.mz).toBeInstanceOf(Float32Array);
+    expect(store.info).toBeInstanceOf(Uint8Array);
+    expect(store.mz).toHaveLength(6);
+    expect(store.info).toHaveLength(24); // 4 bytes per ion
+    expect(store.names).toEqual(["", "precursor ion"]); // only the unknown accession names itself
+    expect(store.mz[0]).toBeCloseTo(227.1026, 3);
+    // codes: a 0, b 1, y 2, other 3 (fragments.ts ION_TYPE_CODE)
+    expect([...store.info.slice(0, 4)]).toEqual([1, 1, 2, 0]); // b2, charge 1, no name
+    expect([...store.info.slice(4, 8)]).toEqual([1, 1, 3, 0]); // b3
+    expect([...store.info.slice(8, 12)]).toEqual([0, 1, 2, 0]); // a2
+    expect([...store.info.slice(12, 16)]).toEqual([2, 2, 3, 0]); // y3 at charge 2
+    expect([...store.info.slice(16, 20)]).toEqual([3, 2, 0, 1]); // "precursor ion" 2+, name index 1
+    expect(store.mz[5]).toBeCloseTo(147.1128, 3); // R4's single b ion
   });
 });

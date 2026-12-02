@@ -1,5 +1,6 @@
 // V4 (PLAN_MS2_VIEW): click / Shift-click / Shift-drag box / [ ] in the 3D view.
 import { expect, test } from "@playwright/test";
+import { restoreView, saveView, zoomToSpectrum } from "./ms2-zoom.ts";
 
 async function canvasBox(page: import("@playwright/test").Page) {
   const b = await page.locator("#gl").boundingBox();
@@ -14,31 +15,25 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   await page.waitForFunction(() => window.lcmsState.ms2Avail, undefined, { timeout: 30_000 });
 
   const canvas = await canvasBox(page);
+  const home = await saveView(page);
 
-  // --- click near a known precursor selects it (click = <4 px, <400 ms,
+  // --- click near a known precursor selects it (zoomed in until its marker is distinct:
+  // a click selects only a close, distinct marker) (click = <4 px, <400 ms,
   // delivered after 250 ms so a double click does not also pick)
   const t1 = await page.evaluate(async () => {
     await window.lcmsSelectSpectrum(1);
     const ix = window.lcmsMs2Index()!;
     return { rt: ix.rt[1], mz: ix.precursorMz[1] };
   });
-  const sp = await page.evaluate(
-    ([mz, rt]) => window.lcmsProject(mz, rt, 0),
-    [t1.mz, t1.rt],
-  );
-  expect(sp).not.toBeNull();
+  void t1;
+  const sp = await zoomToSpectrum(page, 1);
   await page.mouse.click(canvas.x + sp![0], canvas.y + sp![1]);
   await page.waitForFunction(() => window.lcmsState.ms2Sel.length === 1, undefined, { timeout: 5_000 });
   expect(await page.evaluate(() => window.lcmsState.ms2Sel[0])).toBe(1);
   await expect(page.locator(".ms2-title")).toContainText("scan=", { timeout: 5_000 });
 
   // --- Shift+click near another precursor adds to the selection
-  const t2 = await page.evaluate(() => {
-    const ix = window.lcmsMs2Index()!;
-    return { rt: ix.rt[3], mz: ix.precursorMz[3] };
-  });
-  const sp3 = await page.evaluate(([mz, rt]) => window.lcmsProject(mz, rt, 0), [t2.mz, t2.rt]);
-  expect(sp3).not.toBeNull();
+  const sp3 = await zoomToSpectrum(page, 3);
   await page.keyboard.down("Shift");
   await page.mouse.click(canvas.x + sp3![0], canvas.y + sp3![1]);
   await page.keyboard.up("Shift");
@@ -52,6 +47,7 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   await page.mouse.click(canvas.x + sp3![0], canvas.y + sp3![1]);
   await page.keyboard.up("Shift");
   await page.waitForFunction(() => window.lcmsState.ms2Sel.length === 1, undefined, { timeout: 5_000 });
+  await restoreView(page, home); // the box and the empty-spot click below use the opening view
 
   // --- [ and ] step the selection (single selection only)
   await page.evaluate(() => window.lcmsSelectSpectrum(1));
@@ -64,7 +60,7 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   await page.keyboard.press("[");
   await page.waitForFunction(() => window.lcmsState.ms2Sel[0] === 1, undefined, { timeout: 5_000 });
 
-  // --- Shift+drag box over a region selects many spectra (cap 50)
+  // --- Shift+drag box over a region selects many spectra (cap 500)
   await page.keyboard.down("Shift");
   await page.mouse.move(canvas.x + canvas.width * 0.2, canvas.y + canvas.height * 0.2);
   await page.mouse.down();
@@ -73,7 +69,7 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   await page.keyboard.up("Shift");
   await page.waitForFunction(() => window.lcmsState.ms2Sel.length >= 2, undefined, { timeout: 5_000 });
   const boxSel = await page.evaluate(() => window.lcmsState.ms2Sel.length);
-  expect(boxSel).toBeLessThanOrEqual(50);
+  expect(boxSel).toBeLessThanOrEqual(500);
 
   // --- double-click retargets the view and must not change the selection
   const before = await page.evaluate(() => [...window.lcmsState.ms2Sel]);
@@ -84,6 +80,7 @@ test("MS2 selection by click, box, keys (small_ms2.lcms)", async ({ page }) => {
   if (dbl) await page.mouse.dblclick(canvas.x + dbl[0], canvas.y + dbl[1]);
   await page.waitForTimeout(600);
   expect(await page.evaluate(() => [...window.lcmsState.ms2Sel])).toEqual(before);
+  await restoreView(page, home); // a double-click also zooms in; the empty spot below is found file-wide
 
   // --- click where no MS2 spectrum is in reach clears the selection.
   // Find an empty spot on the ground: the grid point whose weighted distance
@@ -125,13 +122,9 @@ test.describe("touch input", () => {
     test.setTimeout(120_000);
     await page.goto("/?url=/fixtures/small_ms2.lcms");
     await page.waitForFunction(() => window.lcmsMs2Index() !== null, undefined, { timeout: 60_000 });
-    const pt = await page.evaluate(() => {
-      const ix = window.lcmsMs2Index()!;
-      const q = window.lcmsProject(ix.precursorMz[2], ix.rt[2], 0);
-      const r = document.querySelector("#gl")!.getBoundingClientRect();
-      return { x: r.x + q[0], y: r.y + q[1] };
-    });
-    await page.touchscreen.tap(pt.x, pt.y);
+    const q = await zoomToSpectrum(page, 2);
+    const r = (await page.locator("#gl").boundingBox())!;
+    await page.touchscreen.tap(r.x + q[0], r.y + q[1]);
     await page.waitForFunction(() => window.lcmsState.ms2Sel.length === 1, undefined, { timeout: 5_000 });
     await expect(page.locator("#ms2pane.on")).toHaveCount(1, { timeout: 10_000 });
   });

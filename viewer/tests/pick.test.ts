@@ -6,8 +6,7 @@ import { OrbitCamera } from "../src/camera/OrbitCamera.ts";
 import { makeTransform } from "../src/coords.ts";
 import { TileCache } from "../src/tiles/Cache.ts";
 import { heightAt, surfaceY, type SurfaceCtx } from "../src/pick/surface.ts";
-import { march } from "../src/pick/march.ts";
-import { nearest } from "../src/pick/nearest.ts";
+import { nearest, pointUnderHit } from "../src/pick/nearest.ts";
 
 const meta = {
   mz_min: 0, mz_max: 1000, rt_min: 0, rt_max: 600, intensity_max: 1000,
@@ -81,42 +80,6 @@ describe("heightAt on a synthetic single-peak grid", () => {
     expect(heightAt(ctx, mz + 100, rt)?.raw).toBe(0);
   });
 });
-
-describe("march against the single peak", () => {
-  it("a steep ray above the peak hits the surface at the peak", () => {
-    const peakCol = 64;
-    const { ctx } = fakeGridCtx(peakCol);
-    const peakMz = (peakCol + 0.5) * (1000 / 128);
-    const peakX = (peakMz - 500) * ctx.transform.kx; // world x of the peak column
-    const peakZ = (32.5 * (600 / 64) - 300) * ctx.transform.kz; // world z of the peak row
-    const hit = march(ctx, {
-      // passes over (peakX, peakZ) at y=0.35, the box entry
-      o: [peakX, 2.0, peakZ - 0.2 * 1.65],
-      d: [0, -1.0, 0.2],
-      worldBox: [-1, 1, 0, 0.35, -0.6, 0.6],
-      transform: ctx.transform,
-      target: ctx.target,
-    });
-    expect(hit).not.toBeNull();
-    if (!hit!.hitSurface) throw new Error("expected surface hit");
-    expect(hit!.world[1]).toBeCloseTo(0.35, 1);
-    const col = Math.floor((hit!.mz / 1000) * 128);
-    expect(Math.abs(col - peakCol)).toBeLessThanOrEqual(1);
-  });
-
-  it("a steep ray over empty ground lands on the base plane (intensity 0)", () => {
-    const { ctx } = fakeGridCtx(999);
-    const hit = march(ctx, {
-      o: [0, 0.3, -0.4], d: [0, -0.5, 1], worldBox: [-1, 1, 0, 0.35, -0.6, 0.6],
-      transform: ctx.transform, target: ctx.target,
-    });
-    expect(hit).not.toBeNull();
-    expect(hit!.world[1]).toBeCloseTo(0);
-    expect(hit!.mz).toBeGreaterThanOrEqual(0);
-    expect(hit!.mz).toBeLessThanOrEqual(1000);
-  });
-});
-
 
 function fakeExactCtx(mz: number[], inten: number[]): SurfaceCtx {
   const n = 1;
@@ -376,5 +339,31 @@ describe("row_rt is tile-relative (B5)", () => {
     expect(res?.exact).toBe(false);
     expect(res?.rt).toBeCloseTo(rt, 1);
     expect(res?.rt).toBeGreaterThan(1700); // pre-fix bug: tile-relative value read as absolute
+  });
+});
+
+describe("pointUnderHit: the data point whose drawn shape the hit is on", () => {
+  it("a hit on a point's body or shoulder returns that point", () => {
+    const ctx = fakeExactCtx([100, 105], [500, 500]); // gap 5 > zeroGap: two separate peaks
+    expect(pointUnderHit(ctx, { mz: 100, rt: 302 })?.mz).toBe(100);
+    expect(pointUnderHit(ctx, { mz: 100.025, rt: 302 })?.mz).toBe(100); // falling shoulder
+    expect(pointUnderHit(ctx, { mz: 104.975, rt: 302 })?.mz).toBe(105); // rising shoulder
+    const p = pointUnderHit(ctx, { mz: 105, rt: 302.5 })!;
+    expect(p.exact).toBe(true);
+    expect(p.rt).toBe(300); // the scan's start, as nearest() reports
+    expect(p.scanId).toBe(0);
+    expect(p.world[1]).toBeCloseTo(surfaceY(500, ctx.ui, 1000));
+  });
+
+  it("a joined segment belongs to its nearer end", () => {
+    const ctx = fakeExactCtx([100, 100.5], [500, 250]); // gap 0.5 = zeroGap: joined
+    expect(pointUnderHit(ctx, { mz: 100.2, rt: 302 })?.mz).toBe(100);
+    expect(pointUnderHit(ctx, { mz: 100.3, rt: 302 })?.mz).toBe(100.5);
+  });
+
+  it("bare ground between peaks, or outside every scan, is not a point (null: use nearest)", () => {
+    const ctx = fakeExactCtx([100, 105], [500, 500]);
+    expect(pointUnderHit(ctx, { mz: 102, rt: 302 })).toBeNull(); // zero between the peaks
+    expect(pointUnderHit(ctx, { mz: 100, rt: 310 })).toBeNull(); // after the scan's time span
   });
 });

@@ -65,7 +65,10 @@ export interface SelectInput {
   sizes?: SizeCache;
 }
 
-export const CELL_PX_AT_DETAIL_1 = 20; // refine when a cell is larger than this / detail (4 px at detail 5)
+// refine when a cell is larger than this / detail: 4.8 px at the default detail 5. Was 20
+// (4 px); 24 draws about 25 % fewer triangles at detail 5 (user, 2026-11-27; measured on
+// datasetA and datasetB_centroid: 79 % and 73 % of the old count, averaged over heavy views)
+export const CELL_PX_AT_DETAIL_1 = 24;
 export const HYSTERESIS = 0.8;
 export const BUDGET_FRACTION = 0.7;
 export const EXACT_BYTES_PER_POINT = 16;

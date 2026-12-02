@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
+import { zoomToSpectrum } from "./ms2-zoom.ts";
 
 const dir = fileURLToPath(new URL("../public/local", import.meta.url));
 const pxdLcms = `${dir}/PXD000001.lcms`;
@@ -65,15 +66,10 @@ test("V8.2 datasetB: MS2 index load time, click selects, block fetch time, dots 
   console.log(`V8.2 file ${fileMs} ms; MS2 index ${ms2IndexMs} ms (78,836 spectra); dots probe count=${p.count} drawn=${p.drawn} ms=${p.ms.toFixed(3)}`);
 
   // click a known precursor selects a spectrum; measure until the pane title
-  const target = await page.evaluate(() => {
-    const ix = window.lcmsMs2Index()!;
-    window.lcmsState.target = { mz: ix.precursorMz[100], rt: ix.rt[100] };
+  await page.evaluate(() => {
     window.lcmsState.detail = 1;
-    return { mz: ix.precursorMz[100], rt: ix.rt[100] };
   });
-  await page.waitForTimeout(500);
-  const sp = await page.evaluate((tg) => window.lcmsProject(tg.mz, tg.rt, 0), target);
-  expect(sp).not.toBeNull();
+  const sp = await zoomToSpectrum(page, 100); // a click selects only a close, distinct marker
   const canvas = await page.locator("#gl").boundingBox();
   const t2 = Date.now();
   await page.mouse.click(canvas!.x + sp![0], canvas!.y + sp![1]);
@@ -114,15 +110,22 @@ test("V8.3 DIA dia_c5_top: window table, click in window, ] stays in window, ave
   await expect(page.locator(".ms2-sub")).toContainText("5 spectra - merged", { timeout: 10_000 });
 
   // click inside the window selects a spectrum whose isolation window contains it
-  await page.evaluate(() => {
-    window.lcmsState.target = { mz: (window.lcmsMs2Windows()!.lo + window.lcmsMs2Windows()!.hi) / 2, rt: 6000 };
+  // (on a cycle of the window near 100 min, zoomed in until its cycles are distinct: a click
+  // selects only a close, distinct marker)
+  const row = await page.evaluate(() => {
     window.lcmsState.detail = 1;
+    const ix = window.lcmsMs2Index()!;
+    const w = window.lcmsMs2Windows()!;
+    let best = -1;
+    for (let i = 0; i < ix.count; i++) {
+      if (Math.abs(ix.isoLo[i] - w.lo) > 1e-3 || Math.abs(ix.isoHi[i] - w.hi) > 1e-3) continue;
+      if (best < 0 || Math.abs(ix.rt[i] - 6000) < Math.abs(ix.rt[best] - 6000)) best = i;
+    }
+    return best;
   });
-  await page.waitForTimeout(400);
+  expect(row).toBeGreaterThanOrEqual(0);
   const canvas = await page.locator("#gl").boundingBox();
-  const sp = await page.evaluate(
-    () => window.lcmsProject((window.lcmsMs2Windows()!.lo + window.lcmsMs2Windows()!.hi) / 2, 6000, 0),
-  );
+  const sp: [number, number] | null = await zoomToSpectrum(page, row);
   if (sp) {
     await page.mouse.click(canvas!.x + sp[0], canvas!.y + sp[1]);
     await page.waitForFunction(() => window.lcmsState.ms2Sel.length === 1, undefined, { timeout: 10_000 });

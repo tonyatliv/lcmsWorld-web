@@ -1,12 +1,15 @@
 // Picking glue: turns a screen position into the data point under it, using the live
-// view state. The maths (ray march, nearest point, surface height) lives in pick/;
-// this module only gathers its inputs from the open file and camera (PLAN_ORGANIZE O3b).
-import { HEIGHT, makeTransform, mzToWorld, rtToWorld, stretchScale } from "../coords.ts";
-import { march, type MarchHit } from "../pick/march.ts";
-import { nearest, type PickResult } from "../pick/nearest.ts";
+// view state. The point under the cursor comes from the depth of what was drawn there
+// (depth pick: maths in pick/depth.ts, GL in render/depthPick.ts), the data point from
+// nearest() (pick/nearest.ts); this module gathers their inputs from the open file and camera.
+import { CAMERA_FOV_Y } from "../camera/OrbitCamera.ts";
+import { HEIGHT, makeTransform, mzToWorld, rtToWorld, stretchScale, worldToMz, worldToRt, type WorldTransform } from "../coords.ts";
+import { insideSurface, invertVp, nearestDepth, pickMatrix, PICK_WINDOW, tilesUnderWindow, unprojectDepth, windowPixelNdc, type PickWindow } from "../pick/depth.ts";
+import { nearest, pointUnderHit, type PickResult } from "../pick/nearest.ts";
 import { heightAt, type SurfaceCtx } from "../pick/surface.ts";
 import { tOf } from "../render/GridRenderer.ts";
-import { stickHalfMz } from "../render/scene.ts";
+import { drawGrid, stickHalfMz } from "../render/scene.ts";
+import type { LcmsFile } from "../format/open.ts";
 import { canvas, state, viewMeta } from "./state.ts";
 
 export function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
@@ -25,48 +28,131 @@ export function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
   };
 }
 
-function marchHit(ctx: SurfaceCtx, px: number, py: number): MarchHit | null {
-  if (!canvas) return null;
-  const ray = state.camera.ray(px, py, canvas.clientWidth, canvas.clientHeight);
-  if (!ray) return null;
-  const t = ctx.transform;
-  const maxY = tOf(state.ui.clampN, state.ui.mode, ctx.meta.intensity_max) * HEIGHT * stretchScale(state.ui.sy);
-  const box = [
-    mzToWorld(ctx.meta.mz_min, state.target.mz, t),
-    mzToWorld(ctx.meta.mz_max, state.target.mz, t),
-    0,
-    maxY,
-    rtToWorld(ctx.meta.rt_min, state.target.rt, t),
-    rtToWorld(ctx.meta.rt_max, state.target.rt, t),
-  ];
-  return march(ctx, { o: ray.o, d: ray.d, worldBox: box, transform: t, target: state.target });
+/** Everything needed to turn the pick window's pixels into a pick, fixed when the pass is drawn. */
+interface PickRequest {
+  file: LcmsFile;
+  cursor: [number, number]; // CSS px in the canvas
+  win: PickWindow;
+  vp: Float32Array;
+  invVp: Float64Array;
+  viewW: number;
+  viewH: number;
+  target: { mz: number; rt: number };
+  transform: WorldTransform;
+  /** the ground point under the cursor, used when no tile was drawn in the window */
+  ground: [number, number, number] | null;
+  eye: [number, number, number]; // camera position, camera-relative world
 }
 
-export function doPick(px: number, py: number): PickResult | null {
-  if (!canvas || !state.file || !state.cache) return null;
-  const vp = state.camera.viewProjection(canvas.clientWidth, canvas.clientHeight) as unknown as Float32Array;
-  const t = makeTransform(viewMeta(), state.ui.sx, state.ui.sz);
-  const ctx = pickSurfaceCtx(t.kx * t.sx);
-  if (!ctx) return null;
-  const hit = marchHit(ctx, px, py);
-  if (!hit) return null;
+/** Draw the depth-pick pass for CSS pixel (px, py) of the current view; null without a file or GPU. */
+function drawPickPass(px: number, py: number): PickRequest | null {
+  const gpu = state.gpu;
+  if (!canvas || !gpu || !state.file || !state.cache || canvas.clientWidth === 0 || canvas.clientHeight === 0) return null;
+  const viewW = canvas.clientWidth;
+  const viewH = canvas.clientHeight;
+  const vp = state.camera.viewProjection(viewW, viewH) as unknown as Float32Array;
+  const invVp = invertVp(vp);
+  if (!invVp) return null;
+  const vm = viewMeta();
+  const t = makeTransform(vm, state.ui.sx, state.ui.sz);
+  const target = { ...state.target };
+  const win: PickWindow = {
+    cx: (px * canvas.width) / viewW,
+    cy: (py * canvas.height) / viewH,
+    size: PICK_WINDOW,
+    bufferW: canvas.width,
+    bufferH: canvas.height,
+  };
+  const tidx = state.file.tidx;
+  const maxHeight = tOf(state.ui.clampN, state.ui.mode, vm.intensity_max) * HEIGHT * stretchScale(state.ui.sy);
+  const only = tilesUnderWindow(
+    state.drawItems.map(({ idx }) => ({
+      idx,
+      box: [
+        mzToWorld(tidx.mzMin[idx], target.mz, t),
+        mzToWorld(tidx.mzMax[idx], target.mz, t),
+        rtToWorld(tidx.rtMin[idx], target.rt, t),
+        rtToWorld(tidx.rtMax[idx], target.rt, t),
+      ] as [number, number, number, number],
+    })),
+    maxHeight,
+    vp,
+    win,
+  );
+  const pvp = pickMatrix(vp, win) as unknown as Float32Array;
+  gpu.picker.render(() => drawGrid(state, canvas, viewMeta, pvp, t, { pickDepth: true, only }), [canvas.width, canvas.height]);
+  const g = state.camera.rayToGround(px, py, viewW, viewH);
+  return {
+    file: state.file,
+    cursor: [px, py],
+    win,
+    vp,
+    invVp,
+    viewW,
+    viewH,
+    target,
+    transform: t,
+    ground: g ? [g.x, 0, g.z] : null,
+    eye: Array.from(state.camera.eye()) as [number, number, number],
+  };
+}
+
+/**
+ * The pick for a request's pixels: the nearest drawn depth in the window (else the ground
+ * under the cursor); the data point whose drawn shape that is; on bare ground or a grid
+ * tile, nearest() instead.
+ */
+function resolvePick(req: PickRequest, pixels: Uint8Array): PickResult | null {
+  if (!state.cache || state.file !== req.file) return null;
+  const nd = nearestDepth(pixels, req.win.size);
+  let world: [number, number, number] | null = req.ground;
+  if (nd) {
+    const [nx, ny] = windowPixelNdc(req.win, nd.ix, nd.iy);
+    const onSurface = unprojectDepth(req.invVp, nx, ny, nd.depth);
+    world = onSurface && insideSurface(req.eye, onSurface, req.viewH, CAMERA_FOV_Y);
+  }
+  if (!world) return null;
+  const hit = {
+    world,
+    mz: worldToMz(world[0], req.target.mz, req.transform),
+    rt: worldToRt(world[2], req.target.rt, req.transform),
+  };
+  if (nd) {
+    const sctx = pickSurfaceCtx(req.transform.kx * req.transform.sx);
+    const own = sctx && pointUnderHit(sctx, hit);
+    if (own) return own;
+  }
   return nearest(
     {
-      tidx: state.file.tidx,
-      scans: state.file.scans,
+      tidx: req.file.tidx,
+      scans: req.file.scans,
       meta: viewMeta(),
       cache: state.cache,
-      transform: ctx.transform,
-      target: state.target,
-      ui: ctx.ui,
-      vp,
-      viewW: canvas.clientWidth,
-      viewH: canvas.clientHeight,
-      cursor: [px, py],
+      transform: req.transform,
+      target: req.target,
+      ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy },
+      vp: req.vp,
+      viewW: req.viewW,
+      viewH: req.viewH,
+      cursor: req.cursor,
     },
     hit,
     state.lastDraw,
   );
+}
+
+/**
+ * The data point under CSS pixel (px, py): draw the pick pass and read it back at once.
+ * The read waits for the GPU to finish the frame queued before it, as the C++ viewer's does;
+ * an asynchronous read would not help here, since browsers only signal it once a new frame
+ * is presented, so waiting for it means drawing extra frames (DECISIONS.md 2026-11-27).
+ */
+export function doPick(px: number, py: number): PickResult | null {
+  const t0 = performance.now();
+  const req = drawPickPass(px, py);
+  const pick = req ? resolvePick(req, state.gpu!.picker.read()) : null;
+  state.lastPickMs = performance.now() - t0;
+  return pick;
 }
 
 let markerEl: HTMLDivElement | null = null;

@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml">
+<run id="frag_demo" startTime="1970-01-01T00:00:00">
+<spectrumList count="9" spectrumRef="true">
+<spectrum index="0" id="controllerType=0 controllerNumber=1 scan=1">
+<cvParam accession="MS:1000511" name="ms level" value="1"/>
+<cvParam accession="MS:1000128"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.5" unitAccession="UO:0000031"/></scan></scanList>
+<binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtzxuU41AAx+HAQjFYWAguLBQXg4uFhWIx2LPP7jwz7847Y8XAQDEYDBYGgsVgMTBQnDNzvysf
+3HPP//6i99P8TD+MfwWnrBj9Do5Zsmf6J1iw4+hvMGfL5F9wxobx3D4rRv/ts2TPdM8+O4727bNl
+cmCfDeND+6wYHdlnyZ7psX12HObumbFgzY6DE//mhDlXbLljchr8zhmXbLhlfBb8xikXrLhhdB78
+wjHnLLlmz+GFfmYsWLPj4FI/J8y5Yssdkyv9nHHJhlvGC/2ccsGKG0bX+jnmnCXX7Dm80c+MBWt2
+HNzq54Q5V2y5Y3KnnzMu2XDL+F4/p1yw4obRg36OOWfJNXsOH/UzY8GaHT8V3vErU/5gxgMWfGbN
+F3Z85eAp+Jmjp/QNFDrIBQ==</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwt0RF3ggEAQNFgEARBEATBYDAYDAaDDwbBIAiCIAiCIAiCIAiCzlnrBEEQBEEQBEEQBEEQBEEQ
+BEEQBEGws+0+uT/ghX4LvoI/U0wzyzyLLLPKOptss8cBR5xwxgVX3HDHA0+88MZQ+98HhhlhlDHG
+mWCSj3ziM1/4yje+M+AHU/xkmhlmmWOeBRZZYpkVVlljnQ022WKbXfbY54BDjjjmhFPOOOeCS664
+5oZb7rjngUeeeOaFV954Z+jbf4YZYZQxxplgko984jNf+Mo3vjPgB1P8ZJoZZpljngUWWWKZFVZZ
+Y50NNtlim1322OeAQ4445oRTzjjngkuuuOaGW+6454FHnnjmhVfeeGeo4z/DjDDKGONMMNkJfgAJ
+F9E7</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="1" id="controllerType=0 controllerNumber=1 scan=2">
+<cvParam accession="MS:1000511" name="ms level" value="1"/>
+<cvParam accession="MS:1000128"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.55" unitAccession="UO:0000031"/></scan></scanList>
+<binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtzxuU41AAx+HAQjFYWAguLBQXg4uFhWIx2LPP7jwz7847Y8XAQDEYDBYGgsVgMTBQnDNzvysf
+3HPP//6i99P8TD+MfwWnrBj9Do5Zsmf6J1iw4+hvMGfL5F9wxobx3D4rRv/ts2TPdM8+O4727bNl
+cmCfDeND+6wYHdlnyZ7psX12HObumbFgzY6DE//mhDlXbLljchr8zhmXbLhlfBb8xikXrLhhdB78
+wjHnLLlmz+GFfmYsWLPj4FI/J8y5Yssdkyv9nHHJhlvGC/2ccsGKG0bX+jnmnCXX7Dm80c+MBWt2
+HNzq54Q5V2y5Y3KnnzMu2XDL+F4/p1yw4obRg36OOWfJNXsOH/UzY8GaHT8V3vErU/5gxgMWfGbN
+F3Z85eAp+Jmjp/QNFDrIBQ==</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwt0RF3ggEAQNFgEARBEATBYDAYDAaDDwbBIAiCIAiCIAiCIAiCzlnrBEEQBEEQBEEQBEEQBEEQ
+BEEQBEGws+0+uT/ghX4LvoI/U0wzyzyLLLPKOptss8cBR5xwxgVX3HDHA0+88MZQ+98HhhlhlDHG
+mWCSj3ziM1/4yje+M+AHU/xkmhlmmWOeBRZZYpkVVlljnQ022WKbXfbY54BDjjjmhFPOOOeCS664
+5oZb7rjngUeeeOaFV954Z+jbf4YZYZQxxplgko984jNf+Mo3vjPgB1P8ZJoZZpljngUWWWKZFVZZ
+Y50NNtlim1322OeAQ4445oRTzjjngkuuuOaGW+6454FHnnjmhVfeeGeo4z/DjDDKGONMMNkJfgAJ
+F9E7</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="2" id="controllerType=0 controllerNumber=1 scan=3">
+<cvParam accession="MS:1000511" name="ms level" value="2"/>
+<cvParam accession="MS:1000127"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.55" unitAccession="UO:0000031"/><searchList count="1"><spectrumRef spectrumID="controllerType=0 controllerNumber=1 scan=2"/></searchList></scan></scanList>
+<precursorList count="1"><precursor><activation><cvParam accession="MS:1000045" name="collision energy" value="30"/></activation><isolationWindow><cvParam accession="MS:1000827" name="isolation window target m/z" value="464.73474"/><cvParam accession="MS:1000828" name="isolation window lower offset" value="1"/><cvParam accession="MS:1000829" name="isolation window upper offset" value="1"/></isolationWindow><selectedIonList count="1"><selectedIon><cvParam accession="MS:1000744" name="selected ion m/z" value="464.73474"/><cvParam accession="MS:1000041" name="charge state" value="2"/></selectedIon></selectedIonList></precursor></precursorList><binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJzb5cnDpN0S6PBahnnT9eYIh5JoJfE5yUkOks9YcoseZzhs9Gc46pGc4xDRN6GxxqnQoefmpNCJ
+TUVQfokDF0/k3VdFFQ43vixYEHK5wmHJynln7CdXOZzf2+7dZ1DjoO3r5bi9odbh5hTtPaez6hzi
+La4bOLfUO+gpyn9Z86Te4W8Wn4DPpQaHays/2Ta/anIoOP95eW9XM4Sf1eIgdrfK9/2nVof99Z8f
+PZnU7qAa9aniVlGHQ2pvVYfb704HAEYWW4g=</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtxSEOQAAAAECbpmmapmmaYpqmaZqmaZrmPTxK0zTBcFcueK179b149uTRg3t3bt24dunCuTOn
+Thw7cuh7+798+tiqB355H/k=</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="3" id="controllerType=0 controllerNumber=1 scan=4">
+<cvParam accession="MS:1000511" name="ms level" value="1"/>
+<cvParam accession="MS:1000128"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.6" unitAccession="UO:0000031"/></scan></scanList>
+<binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtzxuU41AAx+HAQjFYWAguLBQXg4uFhWIx2LPP7jwz7847Y8XAQDEYDBYGgsVgMTBQnDNzvysf
+3HPP//6i99P8TD+MfwWnrBj9Do5Zsmf6J1iw4+hvMGfL5F9wxobx3D4rRv/ts2TPdM8+O4727bNl
+cmCfDeND+6wYHdlnyZ7psX12HObumbFgzY6DE//mhDlXbLljchr8zhmXbLhlfBb8xikXrLhhdB78
+wjHnLLlmz+GFfmYsWLPj4FI/J8y5Yssdkyv9nHHJhlvGC/2ccsGKG0bX+jnmnCXX7Dm80c+MBWt2
+HNzq54Q5V2y5Y3KnnzMu2XDL+F4/p1yw4obRg36OOWfJNXsOH/UzY8GaHT8V3vErU/5gxgMWfGbN
+F3Z85eAp+Jmjp/QNFDrIBQ==</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwt0RF3ggEAQNFgEARBEATBYDAYDAaDDwbBIAiCIAiCIAiCIAiCzlnrBEEQBEEQBEEQBEEQBEEQ
+BEEQBEGws+0+uT/ghX4LvoI/U0wzyzyLLLPKOptss8cBR5xwxgVX3HDHA0+88MZQ+98HhhlhlDHG
+mWCSj3ziM1/4yje+M+AHU/xkmhlmmWOeBRZZYpkVVlljnQ022WKbXfbY54BDjjjmhFPOOOeCS664
+5oZb7rjngUeeeOaFV954Z+jbf4YZYZQxxplgko984jNf+Mo3vjPgB1P8ZJoZZpljngUWWWKZFVZZ
+Y50NNtlim1322OeAQ4445oRTzjjngkuuuOaGW+6454FHnnjmhVfeeGeo4z/DjDDKGONMMNkJfgAJ
+F9E7</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="4" id="controllerType=0 controllerNumber=1 scan=5">
+<cvParam accession="MS:1000511" name="ms level" value="2"/>
+<cvParam accession="MS:1000127"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.6" unitAccession="UO:0000031"/><searchList count="1"><spectrumRef spectrumID="controllerType=0 controllerNumber=1 scan=4"/></searchList></scan></scanList>
+<precursorList count="1"><precursor><activation><cvParam accession="MS:1000045" name="collision energy" value="30"/></activation><isolationWindow><cvParam accession="MS:1000827" name="isolation window target m/z" value="347.8536066666666"/><cvParam accession="MS:1000828" name="isolation window lower offset" value="1"/><cvParam accession="MS:1000829" name="isolation window upper offset" value="1"/></isolationWindow><selectedIonList count="1"><selectedIon><cvParam accession="MS:1000744" name="selected ion m/z" value="347.8536066666666"/><cvParam accession="MS:1000041" name="charge state" value="3"/></selectedIon></selectedIonList></precursor></precursorList><binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwBmAFn/qbMzTeixEFA15/E507ESEC6SQwCK4RRQOscA7LXg1JA6xwDsteDWECQp+UHrgNZQCgR
+4V+Eg1xAy7p/LERTYEB0WyIXnGNiQEc6AyOvkmJAE+8AT5pSZEBpG3+i8mNoQBnmBG1y42hAk1UR
+bnLjaEBfCg+aXaNqQLFPAMVIY2xAG5lH/mCUb0DogY/ByvRvQBBaD18mQ3BAWpvG9lracECM2ZJV
+kYJyQLni4qjcUnNAzf+rjpySc0BYjpCBfEJ0QDPaqiSScnRAfpxDLHXidEDaKwYinjJ2QF/waU4+
+e3ZAiHPnnLIcd0AcsKvJ85p3QK66DtXUU3hAgoqqX+l6eEDY9KCgVNN4QJ4j8l2qg3lApKmezD+T
+ekBHxmrznyN7QK2gaYmVA3xA7dPxmAGMfUBgONcwQ4R/QC4hH/Ss5H9A/WoOEEzSgEBcsirCzUqD
+QHDP86eNioNA1qnyPYNqhEACwLFnL3OGQL9/8+LkkodAJVryeNpyiEBB8zl3m3uJQOqVsgyRG4tA
+UHCxoob7i0CQozmy8oONQHKbwQI=</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtxSEMAQEAAECbpmmaJtgEm2AT/ASbYBNsgk2wCTbBJtgEm2ATNE3TNNvbNE3TNE3TNE2w/78r
+l4pszkH8ygvPPPHIA/fcccsN11xxyQXnnXPWGaf9C5O//vjtl59++O6br7745KMP3nvnrddeeu6p
+xx66767bbrruqssuhsEfSS1Hhg==</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="5" id="controllerType=0 controllerNumber=1 scan=6">
+<cvParam accession="MS:1000511" name="ms level" value="1"/>
+<cvParam accession="MS:1000128"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.65" unitAccession="UO:0000031"/></scan></scanList>
+<binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtzxuU41AAx+HAQjFYWAguLBQXg4uFhWIx2LPP7jwz7847Y8XAQDEYDBYGgsVgMTBQnDNzvysf
+3HPP//6i99P8TD+MfwWnrBj9Do5Zsmf6J1iw4+hvMGfL5F9wxobx3D4rRv/ts2TPdM8+O4727bNl
+cmCfDeND+6wYHdlnyZ7psX12HObumbFgzY6DE//mhDlXbLljchr8zhmXbLhlfBb8xikXrLhhdB78
+wjHnLLlmz+GFfmYsWLPj4FI/J8y5Yssdkyv9nHHJhlvGC/2ccsGKG0bX+jnmnCXX7Dm80c+MBWt2
+HNzq54Q5V2y5Y3KnnzMu2XDL+F4/p1yw4obRg36OOWfJNXsOH/UzY8GaHT8V3vErU/5gxgMWfGbN
+F3Z85eAp+Jmjp/QNFDrIBQ==</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwt0RF3ggEAQNFgEARBEATBYDAYDAaDDwbBIAiCIAiCIAiCIAiCzlnrBEEQBEEQBEEQBEEQBEEQ
+BEEQBEGws+0+uT/ghX4LvoI/U0wzyzyLLLPKOptss8cBR5xwxgVX3HDHA0+88MZQ+98HhhlhlDHG
+mWCSj3ziM1/4yje+M+AHU/xkmhlmmWOeBRZZYpkVVlljnQ022WKbXfbY54BDjjjmhFPOOOeCS664
+5oZb7rjngUeeeOaFV954Z+jbf4YZYZQxxplgko984jNf+Mo3vjPgB1P8ZJoZZpljngUWWWKZFVZZ
+Y50NNtlim1322OeAQ4445oRTzjjngkuuuOaGW+6454FHnnjmhVfeeGeo4z/DjDDKGONMMNkJfgAJ
+F9E7</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="6" id="controllerType=0 controllerNumber=1 scan=7">
+<cvParam accession="MS:1000511" name="ms level" value="2"/>
+<cvParam accession="MS:1000127"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.65" unitAccession="UO:0000031"/><searchList count="1"><spectrumRef spectrumID="controllerType=0 controllerNumber=1 scan=6"/></searchList></scan></scanList>
+<precursorList count="1"><precursor><activation><cvParam accession="MS:1000045" name="collision energy" value="30"/></activation><isolationWindow><cvParam accession="MS:1000827" name="isolation window target m/z" value="464.73474"/><cvParam accession="MS:1000828" name="isolation window lower offset" value="1"/><cvParam accession="MS:1000829" name="isolation window upper offset" value="1"/></isolationWindow><selectedIonList count="1"><selectedIon><cvParam accession="MS:1000744" name="selected ion m/z" value="464.73474"/><cvParam accession="MS:1000041" name="charge state" value="2"/></selectedIon></selectedIonList></precursor></precursorList><binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJzb5cnDpN0S6PBahnnT9eYIh5JoJfE5yUkOks9YcoseZzhs9Gc46pGc4xDRN6GxxqnQoefmpNCJ
+TUVQfokDF0/k3VdFFQ43vixYEHK5wmHJynln7CdXOZzf2+7dZ1DjoO3r5bi9odbh5hTtPaez6hzi
+La4bOLfUO+gpyn9Z86Te4W8Wn4DPpQaHays/2Ta/anIoOP95eW9XM4Sf1eIgdrfK9/2nVof99Z8f
+PZnU7qAa9aniVlGHQ2pvVYfb704HAEYWW4g=</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtxSEOQAAAAECbpmmapmmaYpqmaZqmaZrmPTxK0zTBcFcueK179b149uTRg3t3bt24dunCuTOn
+Thw7cuh7+798+tiqB355H/k=</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="7" id="controllerType=0 controllerNumber=1 scan=8">
+<cvParam accession="MS:1000511" name="ms level" value="1"/>
+<cvParam accession="MS:1000128"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.7" unitAccession="UO:0000031"/></scan></scanList>
+<binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtzxuU41AAx+HAQjFYWAguLBQXg4uFhWIx2LPP7jwz7847Y8XAQDEYDBYGgsVgMTBQnDNzvysf
+3HPP//6i99P8TD+MfwWnrBj9Do5Zsmf6J1iw4+hvMGfL5F9wxobx3D4rRv/ts2TPdM8+O4727bNl
+cmCfDeND+6wYHdlnyZ7psX12HObumbFgzY6DE//mhDlXbLljchr8zhmXbLhlfBb8xikXrLhhdB78
+wjHnLLlmz+GFfmYsWLPj4FI/J8y5Yssdkyv9nHHJhlvGC/2ccsGKG0bX+jnmnCXX7Dm80c+MBWt2
+HNzq54Q5V2y5Y3KnnzMu2XDL+F4/p1yw4obRg36OOWfJNXsOH/UzY8GaHT8V3vErU/5gxgMWfGbN
+F3Z85eAp+Jmjp/QNFDrIBQ==</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwt0RF3ggEAQNFgEARBEATBYDAYDAaDDwbBIAiCIAiCIAiCIAiCzlnrBEEQBEEQBEEQBEEQBEEQ
+BEEQBEGws+0+uT/ghX4LvoI/U0wzyzyLLLPKOptss8cBR5xwxgVX3HDHA0+88MZQ+98HhhlhlDHG
+mWCSj3ziM1/4yje+M+AHU/xkmhlmmWOeBRZZYpkVVlljnQ022WKbXfbY54BDjjjmhFPOOOeCS664
+5oZb7rjngUeeeOaFV954Z+jbf4YZYZQxxplgko984jNf+Mo3vjPgB1P8ZJoZZpljngUWWWKZFVZZ
+Y50NNtlim1322OeAQ4445oRTzjjngkuuuOaGW+6454FHnnjmhVfeeGeo4z/DjDDKGONMMNkJfgAJ
+F9E7</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+<spectrum index="8" id="controllerType=0 controllerNumber=1 scan=9">
+<cvParam accession="MS:1000511" name="ms level" value="2"/>
+<cvParam accession="MS:1000127"/>
+<scanList count="1"><scan><cvParam accession="MS:1000016" name="scan start time" value="0.7" unitAccession="UO:0000031"/><searchList count="1"><spectrumRef spectrumID="controllerType=0 controllerNumber=1 scan=8"/></searchList></scan></scanList>
+<precursorList count="1"><precursor><activation><cvParam accession="MS:1000045" name="collision energy" value="30"/></activation><isolationWindow><cvParam accession="MS:1000827" name="isolation window target m/z" value="464.73474"/><cvParam accession="MS:1000828" name="isolation window lower offset" value="1"/><cvParam accession="MS:1000829" name="isolation window upper offset" value="1"/></isolationWindow><selectedIonList count="1"><selectedIon><cvParam accession="MS:1000744" name="selected ion m/z" value="464.73474"/><cvParam accession="MS:1000041" name="charge state" value="2"/></selectedIon></selectedIonList></precursor></precursorList><binaryDataArrayList count="2">
+<binaryDataArray><cvParam accession="MS:1000514"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJzb5cnDpN0S6PBahnnT9eYIh5JoJfE5yUkOks9YcoseZzhs9Gc46pGc4xDRN6GxxqnQoefmpNCJ
+TUVQfokDF0/k3VdFFQ43vixYEHK5wmHJynln7CdXOZzf2+7dZ1DjoO3r5bi9odbh5hTtPaez6hzi
+La4bOLfUO+gpyn9Z86Te4W8Wn4DPpQaHays/2Ta/anIoOP95eW9XM4Sf1eIgdrfK9/2nVof99Z8f
+PZnU7qAa9aniVlGHQ2pvVYfb704HAEYWW4g=</binary></binaryDataArray>
+<binaryDataArray><cvParam accession="MS:1000515"/><cvParam accession="MS:1000523"/><cvParam accession="MS:1000574"/>
+<binary>eJwtxSEOQAAAAECbpmmapmmaYpqmaZqmaZrmPTxK0zTBcFcueK179b149uTRg3t3bt24dunCuTOn
+Thw7cuh7+798+tiqB355H/k=</binary></binaryDataArray>
+</binaryDataArrayList>
+</spectrum>
+</spectrumList>
+</run>
+</mzML>

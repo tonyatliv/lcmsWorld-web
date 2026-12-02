@@ -55,6 +55,7 @@ export function placeBySpectrum(list: Annotation[], ctx: PlaceCtx): PlaceResult 
   const groups = new Map<string, number>();
   for (const a of list) if (a.spectraData) groups.set(a.spectraData, (groups.get(a.spectraData) ?? 0) + 1);
   let kept = list;
+  let chosenGroup: string | null = null;
   if (groups.size >= 2) {
     const src = runStem(ctx.sourceName);
     let chosen: string | null = null;
@@ -82,6 +83,7 @@ export function placeBySpectrum(list: Annotation[], ctx: PlaceCtx): PlaceResult 
     if (chosen !== null) {
       kept = list.filter((a) => !a.spectraData || a.spectraData === chosen);
       otherRuns = list.length - kept.length;
+      chosenGroup = chosen;
     } else {
       warnings.push(`could not tell which results belong to this run; showing all ${groups.size} runs`);
     }
@@ -110,39 +112,49 @@ export function placeBySpectrum(list: Annotation[], ctx: PlaceCtx): PlaceResult 
 
   const placed: Annotation[] = [];
   let unmatched = 0;
+  const srcStem = runStem(ctx.sourceName);
   for (const a of kept) {
-    if (Number.isFinite(a.rt) || !a.spectrumId) {
+    if (!a.spectrumId) {
       placed.push(a);
       continue;
     }
-    if (!ctx.ids) {
-      unmatched++;
-      continue;
-    }
-    let idx = ctx.ids.get(a.spectrumId);
-    if (idx === undefined) {
-      const m = /scan=(\d+)$/.exec(a.spectrumId);
-      if (m) {
+    // 3.6a: the native ID links the row to a spectrum - also when the row already
+    // carries an RT (those rows were never linked before R4)
+    let idx = ctx.ids?.get(a.spectrumId);
+    let by: "native" | "scan" = "native";
+    if (idx === undefined && ctx.ids) {
+      // 3.6b: scan=N in the native ID, only when this identification's run (its
+      // SpectraData) is the open file's - its own stem, or the group the run
+      // selection above identified as this run's; index=N of an mgf is never used
+      const m = /(?:^|\s)scan=(\d+)$/.exec(a.spectrumId);
+      const runOk = a.spectraData === undefined || runStem(a.spectraData) === srcStem || (chosenGroup !== null && a.spectraData === chosenGroup);
+      if (m && runOk) {
         for (const [id, v] of ctx.ids) {
-          if (id.endsWith(`scan=${m[1]}`)) {
+          if (/(?:^|\s)scan=\d+$/.test(id) && id.endsWith(`scan=${m[1]}`)) {
             idx = v;
+            by = "scan";
             break;
           }
         }
       }
     }
-    if (idx === undefined) {
-      unmatched++;
-      continue;
-    }
-    const row = specIdxToMs2Row?.get(idx) ?? -1;
+    const row = idx === undefined ? -1 : specIdxToMs2Row?.get(idx) ?? -1;
     if (row >= 0 && ctx.ms2) {
       placed.push({
         ...a,
-        rt: ctx.ms2.rt[row],
+        rt: Number.isFinite(a.rt) ? a.rt : ctx.ms2.rt[row],
         mz: Number.isFinite(a.mz) ? a.mz : ctx.ms2.precursorMz[row],
         spectrumIndex: row,
+        placedBy: by,
       });
+      continue;
+    }
+    if (Number.isFinite(a.rt)) {
+      placed.push(a); // the ID did not resolve, but the row has its own RT and m/z
+      continue;
+    }
+    if (idx === undefined || !ctx.ids) {
+      unmatched++;
       continue;
     }
     const rt = scanRt(idx); // an MS1 spectrum: RT only

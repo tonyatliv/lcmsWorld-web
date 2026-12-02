@@ -6,6 +6,23 @@
  */
 
 import { MAX_SHOWN } from "../annotations/selection.ts";
+import type { FragTolerance } from "../annotations/fragments.ts";
+
+/** PLAN_FRAGMENTS 3.4: the MS2-menu tolerance options; "file" means "not chosen". */
+export type FragTolChoice = "file" | "ppm10" | "ppm20" | "ppm50" | "da002" | "da05";
+export const FRAG_TOL_CHOICES: { value: FragTolChoice; label: string; tol: FragTolerance | null }[] = [
+  { value: "file", label: "From file or default", tol: null },
+  { value: "ppm10", label: "10 ppm", tol: { unit: "ppm", value: 10 } },
+  { value: "ppm20", label: "20 ppm", tol: { unit: "ppm", value: 20 } },
+  { value: "ppm50", label: "50 ppm", tol: { unit: "ppm", value: 50 } },
+  { value: "da002", label: "0.02 Da", tol: { unit: "da", value: 0.02 } },
+  { value: "da05", label: "0.5 Da", tol: { unit: "da", value: 0.5 } },
+];
+
+/** the chosen tolerance, null when the file's value (or the default) applies */
+export function fragTolSetting(choice: FragTolChoice): FragTolerance | null {
+  return FRAG_TOL_CHOICES.find((c) => c.value === choice)?.tol ?? null;
+}
 
 export interface AppSettings {
   showGridLines: boolean;
@@ -30,6 +47,14 @@ export interface AppSettings {
   ms2Overlay: boolean;
   /** MS2 view 1.1 item 5: precursor dots (DDA) / DIA window edge lines. */
   ms2Dots: boolean;
+  /** PLAN_FRAGMENTS 3.7: draw fragment-ion labels in the pane. */
+  ms2FragLabels: boolean;
+  /** 3.3: calculate and show a ions too (the user asked for the switch). */
+  ms2FragA: boolean;
+  /** 3.4: the user's fragment tolerance; "file" = the file's value, else 20 ppm. */
+  ms2FragTol: FragTolChoice;
+  /** 3.9 amendment: borrowed IDs (ion strip + warning) on merged selections and overlays. */
+  ms2FragBorrowed: boolean;
   /** Render distance (detail falls away beyond it; see renderDistanceOf). "auto": by device. */
   renderDistance: RenderDistance;
   /** Drawing resolution against the screen's (see resolutionOf). "auto": by device. */
@@ -76,7 +101,7 @@ export function renderDistanceOf(v: RenderDistance, touch: boolean): { detail: n
     full: { detail: Infinity, draw: Infinity },
     long: { detail: 12, draw: Infinity },
     medium: { detail: 6, draw: Infinity },
-    short: { detail: 3, draw: 8 },
+    short: { detail: 4, draw: 8 }, // was 3: a little too blocky in the background (user, 2026-11-27)
   }[choice];
 }
 
@@ -99,6 +124,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ms2PaneFrac: 0.3,
   ms2Overlay: true,
   ms2Dots: false,
+  ms2FragLabels: true,
+  ms2FragA: true,
+  ms2FragTol: "file",
+  ms2FragBorrowed: false,
   renderDistance: "auto",
   resolution: "auto",
 };
@@ -136,8 +165,14 @@ function sanitize(raw: unknown): AppSettings {
     "ms2Pane",
     "ms2Overlay",
     "ms2Dots",
+    "ms2FragLabels",
+    "ms2FragA",
+    "ms2FragBorrowed",
   ] as const) {
     if (typeof src[key] === "boolean") out[key] = src[key] as boolean;
+  }
+  if (typeof src.ms2FragTol === "string" && FRAG_TOL_CHOICES.some((c) => c.value === src.ms2FragTol)) {
+    out.ms2FragTol = src.ms2FragTol as FragTolChoice;
   }
   if (typeof src.ms2PaneFrac === "number" && Number.isFinite(src.ms2PaneFrac)) {
     out.ms2PaneFrac = Math.min(0.7, Math.max(0.15, src.ms2PaneFrac));
@@ -217,7 +252,10 @@ export function setting(
     | "showAnnotations"
     | "mergeIdents"
     | "autoAnnotations"
-    | "ms2Dots",
+    | "ms2Dots"
+    | "ms2FragLabels"
+    | "ms2FragA"
+    | "ms2FragBorrowed",
 ) {
   return (v: boolean): void => {
     saveSettings({ ...settings(), [key]: v });

@@ -89,14 +89,37 @@ describe("placeBySpectrum", () => {
     expect(r.placed[0].spectrumIndex).toBeUndefined();
   });
 
-  it("unknown IDs count as unmatched; annotations with rt pass through", () => {
-    const r = placeBySpectrum(
-      [ann({ spectrumId: "scan=999" }), ann({ rt: 12, spectrumId: "scan=5" })],
-      base,
-    );
+  it("unknown IDs count as unmatched", () => {
+    const r = placeBySpectrum([ann({ spectrumId: "scan=999" })], base);
     expect(r.unmatched).toBe(1);
-    expect(r.placed).toHaveLength(1);
-    expect(r.placed[0].rt).toBe(12);
+    expect(r.placed).toHaveLength(0);
+  });
+
+  it("R4 (3.6a): a row that already carries an RT is linked by its native ID too", () => {
+    const r = placeBySpectrum([ann({ rt: 12, spectrumId: "controllerType=0 controllerNumber=1 scan=5", mz: 432.2 })], base);
+    expect(r.placed[0].rt).toBe(12); // its own RT survives (only the link is added)
+    expect(r.placed[0].mz).toBe(432.2);
+    expect(r.placed[0].spectrumIndex).toBe(0);
+    expect(r.placed[0].placedBy).toBe("native");
+  });
+
+  it("R4 (3.6b): the scan= fallback needs this run; another run's rows are not linked that way", () => {
+    const withRun = placeBySpectrum([ann({ rt: 90, spectrumId: "scan=7", spectraData: "run_a.mzML" })], base);
+    expect(withRun.placed[0].spectrumIndex).toBe(1);
+    expect(withRun.placed[0].placedBy).toBe("scan");
+    const otherRun = placeBySpectrum([ann({ rt: 90, spectrumId: "scan=7", spectraData: "elsewhere.mzML" })], base);
+    expect(otherRun.placed[0].spectrumIndex).toBeUndefined();
+    expect(otherRun.placed[0].rt).toBe(90); // the row itself still loads, unlinked
+  });
+
+  it("index=N of an mgf is never read as a scan number (3.6)", () => {
+    // SIDS holds the real controller IDs; an "index=" ID must not suffix-match scan=46251
+    const r = placeBySpectrum([ann({ spectrumId: "index=46251" })], base);
+    expect(r.unmatched).toBe(1);
+    // nor a fraction:scan pair (PEAKS)
+    const suffix = placeBySpectrum([ann({ spectrumId: "F1:5" })], base);
+    expect(suffix.placed).toHaveLength(0);
+    expect(suffix.unmatched).toBe(1);
   });
 
   it("one spectraData group is kept", () => {
@@ -143,8 +166,17 @@ describe("placeBySpectrum", () => {
     ];
     const r = placeBySpectrum(list, { ...base, sourceName: "zzz9999.mzML" });
     expect(r.otherRuns).toBe(0);
-    expect(r.placed).toHaveLength(2);
     expect(r.warnings[0]).toContain("could not tell which results belong to this run; showing all 2 runs");
+    // R4 (3.6b): with the run unknown, the scan= fallback must not guess either -
+    // rows without their own RT are reported unmatched instead of linked by guesswork
+    expect(r.placed).toHaveLength(0);
+    expect(r.unmatched).toBe(2);
+    const withRt = placeBySpectrum(
+      [ann({ spectrumId: "scan=5", spectraData: "aaaa1111.mzML", rt: 61 }), ann({ spectrumId: "scan=7", spectraData: "bbbb2222.mzML", rt: 91 })],
+      { ...base, sourceName: "zzz9999.mzML" },
+    );
+    expect(withRt.placed).toHaveLength(2); // rows that carry their own RT still load
+    expect(withRt.placed.every((a) => a.spectrumIndex === undefined)).toBe(true);
   });
 
   it("no SIDS at all: every ID-only annotation is unmatched", () => {

@@ -21,11 +21,10 @@ export interface LabelSpec {
   flipX: boolean; // text grows leftward from x so near-right labels stay on stage
 }
 export interface TitleSpec {
-  x: number;
+  x: number; // centre of the (rotated) title text, stage px
   y: number;
   angleDeg: number;
   text: string;
-  flipX: boolean; // anchor right-to-left so titles near the right edge stay in
 }
 
 export interface AxesInput {
@@ -115,7 +114,6 @@ export function visibleRegion(input: AxesInput): { mz0: number; mz1: number; rt0
 /** step re-pick throttle (C++ caches its grid range between frames; ~250 ms) */
 const lastStep: { mz?: { step: number | null; time?: number }; rt?: { step: number | null; time?: number } } = {};
 const lastEdge: { mz?: ScreenEdge; rt?: ScreenEdge } = {};
-const lastSide: { mz?: "left" | "right"; rt?: "left" | "right" } = {};
 let lastMzBottom: boolean | undefined;
 /** the raised label row (CSS px) an axis was last numbered on, when the bottom border had too few lines */
 const lastRow: { mz?: number; rt?: number } = {};
@@ -128,12 +126,17 @@ export function resetAxesState(): void {
   delete lastStep.rt;
   delete lastEdge.mz;
   delete lastEdge.rt;
-  delete lastSide.mz;
-  delete lastSide.rt;
   lastMzBottom = undefined;
   delete lastRow.mz;
   delete lastRow.rt;
 }
+
+/** axis title text size, for keeping titles inside the stage (12 px monospace, index.html) */
+const TITLE_CHAR_PX = 7.3;
+const TITLE_H_PX = 14;
+/** axis number text size (11 px monospace), for keeping titles clear of the numbers */
+const LABEL_CHAR_PX = 6.7;
+const LABEL_H_PX = 13;
 
 export function layoutAxes(input: AxesInput): AxesLayout {
   const { meta, camera, transform: t, target, vp, viewW, viewH } = input;
@@ -370,31 +373,14 @@ export function layoutAxes(input: AxesInput): AxesLayout {
 
   /**
    * Label roles (axes fix 2): the axis whose lines run more upright on screen is
-   * numbered along the BOTTOM (its lines' lower ends); the other along ONE SIDE
-   * (left or right, the side its camera-near ends are on). The previous rule
+   * numbered along the BOTTOM (its lines' lower ends); the other along ONE SIDE,
+   * the left unless too few of its lines end there (user, 2026-11-27). The previous rule
    * (label each axis on whichever stage edge most of its lines crossed) put m/z
    * numbers on the left edge when zoomed in, where perspective makes the near
    * m/z lines splay out through the side of the window.
    */
   type Role = "bottom" | "side";
   const place = (axis: "mz" | "rt", segs: Seg[], role: Role): LabelSpec[] => {
-    let side: "left" | "right" = "right";
-    if (role === "side") {
-      // which side the camera-near ends are on, with hysteresis
-      let lv = 0;
-      let rv = 0;
-      for (const g of segs) {
-        const near = g.nearIsA ? g.qa : g.qb;
-        const far = g.nearIsA ? g.qb : g.qa;
-        if (Math.abs(near[0] - far[0]) < 2) continue;
-        if (near[0] < far[0]) lv++;
-        else rv++;
-      }
-      const prev = lastSide[axis];
-      side = lv > rv ? "left" : rv > lv ? "right" : (prev ?? "right");
-      if (prev !== undefined && prev !== side && Math.abs(lv - rv) <= 1) side = prev;
-      lastSide[axis] = side;
-    }
     const borderOf = (q: [number, number]): ScreenEdge | null => {
       const atL = q[0] <= inset + 2;
       const atR = q[0] >= viewW - inset - 2;
@@ -403,24 +389,36 @@ export function layoutAxes(input: AxesInput): AxesLayout {
       if (role === "bottom") return atB ? "bottom" : atL ? "left" : atR ? "right" : atT ? "top" : null;
       return atL ? "left" : atR ? "right" : atB ? "bottom" : atT ? "top" : null;
     };
-    const lines: { v: number; base: [number, number]; other: [number, number]; edge: ScreenEdge; clipped: boolean }[] = [];
-    for (const g of segs) {
-      let useA: boolean;
-      if (role === "bottom") useA = Math.abs(g.qa[1] - g.qb[1]) > 2 ? g.qa[1] > g.qb[1] : g.nearIsA;
-      else useA = Math.abs(g.qa[0] - g.qb[0]) > 2 ? (side === "left" ? g.qa[0] < g.qb[0] : g.qa[0] > g.qb[0]) : g.nearIsA;
-      const base = useA ? g.qa : g.qb;
-      const other = useA ? g.qb : g.qa;
-      const clipped = useA ? g.aClipped : g.bClipped;
-      let edge: ScreenEdge;
-      if (clipped) {
-        const b = borderOf(base);
-        // only the role's own border: a line leaving through another border is not numbered
-        if (b === null || (role === "bottom" ? b !== "bottom" : b !== side)) continue;
-        edge = b;
-      } else {
-        edge = useA ? g.aEdge : g.bEdge; // ends on the data edge: number it there
+    type Line = { v: number; base: [number, number]; other: [number, number]; edge: ScreenEdge; clipped: boolean };
+    /**
+     * The lines' near ends along one chain (user, 2026-11-27): each line is numbered where it
+     * ends towards `chain` (the window's bottom, left or right border), whether that end is on
+     * the border itself or on the data edge, where the line stops before reaching it. The two
+     * together are one continuous near boundary of the visible floor; numbering only the
+     * border dropped every line that ended on a data edge crossing the window.
+     */
+    const collect = (chain: "bottom" | "left" | "right"): Line[] => {
+      const out: Line[] = [];
+      for (const g of segs) {
+        let useA: boolean;
+        if (chain === "bottom") useA = Math.abs(g.qa[1] - g.qb[1]) > 2 ? g.qa[1] > g.qb[1] : g.nearIsA;
+        else useA = Math.abs(g.qa[0] - g.qb[0]) > 2 ? (chain === "left" ? g.qa[0] < g.qb[0] : g.qa[0] > g.qb[0]) : g.nearIsA;
+        const base = useA ? g.qa : g.qb;
+        const other = useA ? g.qb : g.qa;
+        const clipped = useA ? g.aClipped : g.bClipped;
+        // a line leaving through another border is not numbered
+        if (clipped && borderOf(base) !== chain) continue;
+        out.push({ v: g.v, base, other, edge: chain, clipped });
       }
-      lines.push({ v: g.v, base, other, edge, clipped });
+      return out;
+    };
+    let lines: Line[];
+    if (role === "bottom") lines = collect("bottom");
+    else {
+      // time (the side axis) on the left, as the user prefers, unless too few lines end there
+      const left = collect("left");
+      const right = collect("right");
+      lines = left.length >= MIN_CHAIN || left.length >= right.length ? left : right;
     }
     // one chain per axis: of the edges at least MIN_CHAIN lines reach, the one
     // lowest on screen (nearest the camera); else the edge most lines reach.
@@ -523,7 +521,10 @@ export function layoutAxes(input: AxesInput): AxesLayout {
       lastX = x;
       lastY = y;
       const step = axis === "mz" ? (mzStep ?? 1) : (rtStepMin ?? 1);
-      out.push({ x, y, text: fmt(axis === "rt" ? ln.v / 60 : ln.v, step), axis, edge: best, flipX: x > viewW - 60 });
+      // left-side numbers on a data edge grow leftwards, away from the data (user, 2026-11-27:
+      // they overlapped it); at the window's left border there is no room, so rightwards
+      const growLeft = (best === "left" && !ln.clipped) || x > viewW - 60;
+      out.push({ x, y, text: fmt(axis === "rt" ? ln.v / 60 : ln.v, step), axis, edge: best, flipX: growLeft });
     }
     return out;
   };
@@ -543,8 +544,28 @@ export function layoutAxes(input: AxesInput): AxesLayout {
   // titles: midpoint of first and last number of an axis, 26 px further out,
   // rotated to the screen angle between them (hidden below two numbers)
   const titles: TitleSpec[] = [];
-  const title = (ls: typeof labels, text: string): void => {
+  const title = (ls: typeof labels, text: string, role: Role): void => {
     if (ls.length < 2) return;
+    if (role === "side") {
+      // A side chain (time, usually) can bend round a corner of the data (the window border,
+      // then a data edge): a title along the line from its first number to its last came out
+      // tilted over the data (user, 2026-11-27). Level, like a column heading, just above the
+      // top number (below the bottom one when there is no room above).
+      const top = ls.reduce((a, b) => (b.y < a.y ? b : a));
+      const bottom = ls.reduce((a, b) => (b.y > a.y ? b : a));
+      const w = text.length * TITLE_CHAR_PX;
+      const lw = top.text.length * LABEL_CHAR_PX;
+      const cx = top.flipX ? top.x - lw / 2 : top.x + lw / 2; // over the top number's text
+      let cy = top.y - 3 - TITLE_H_PX / 2;
+      if (cy - TITLE_H_PX / 2 < 2) cy = bottom.y + LABEL_H_PX + 3 + TITLE_H_PX / 2;
+      titles.push({
+        x: Math.min(Math.max(cx, 2 + w / 2), viewW - 2 - w / 2),
+        y: Math.min(Math.max(cy, 2 + TITLE_H_PX / 2), viewH - 2 - TITLE_H_PX / 2),
+        angleDeg: 0,
+        text,
+      });
+      return;
+    }
     const a = ls[0];
     const b = ls[ls.length - 1];
     let ux = b.x - a.x;
@@ -555,28 +576,51 @@ export function layoutAxes(input: AxesInput): AxesLayout {
     uy /= len;
     const mx = (a.x + b.x) / 2;
     const my = (a.y + b.y) / 2;
-    // "further out": along the line normal pointing away from the stage centre
+    let deg = (Math.atan2(uy, ux) * 180) / Math.PI;
+    if (deg > 90) deg -= 180;
+    if (deg < -90) deg += 180;
+    // the title is centred on (x, y) (renderAxesDom); its half extent on screen
+    const w = text.length * TITLE_CHAR_PX;
+    const rad = (deg * Math.PI) / 180;
+    const hx = Math.abs(Math.cos(rad)) * (w / 2) + Math.abs(Math.sin(rad)) * (TITLE_H_PX / 2);
+    const hy = Math.abs(Math.sin(rad)) * (w / 2) + Math.abs(Math.cos(rad)) * (TITLE_H_PX / 2);
+    const fits = (x: number, y: number): boolean => x - hx >= 2 && x + hx <= viewW - 2 && y - hy >= 2 && y + hy <= viewH - 2;
+    // outward: along the chain's normal, away from the stage centre
     let nx = -uy;
     let ny = ux;
     if (nx * (mx - viewW / 2) + ny * (my - viewH / 2) < 0) {
       nx = -nx;
       ny = -ny;
     }
-    // fixes.md F2: numbers running down the LEFT edge overlap a title pushed
-    // only along the normal (the rotated text grows back over them); the right
-    // edge is fine. Shift a left-facing title 15 px further left. The chain
-    // can sit on the screen's left edge or on a data edge that projects to the
-    // left, so decide from the outward normal, not the chain key.
-    let px = mx + 26 * nx;
-    if (nx < -0.5) px -= 15;
-    const py = my + 26 * ny;
-    let deg = (Math.atan2(uy, ux) * 180) / Math.PI;
-    if (deg > 90) deg -= 180;
-    if (deg < -90) deg += 180;
-    titles.push({ x: px, y: py, angleDeg: deg, text, flipX: px + text.length * 8 > viewW - 4 });
+    // Outside the numbers when there is room (a chain on a data edge inside the window);
+    // when the numbers sit on the window's border there is none (user, 2026-11-27: titles
+    // were cut off), so inside them; either way clear of the numbers' text, and never past
+    // the window.
+    // how far the numbers' text reaches past their anchors, outward and inward along n
+    let out = 0;
+    let inn = 0;
+    for (const l of ls) {
+      const lw = l.text.length * LABEL_CHAR_PX;
+      const x0 = l.flipX ? l.x - lw : l.x;
+      for (const [cx, cy] of [[x0, l.y], [x0 + lw, l.y], [x0, l.y + LABEL_H_PX], [x0 + lw, l.y + LABEL_H_PX]]) {
+        const d = (cx - l.x) * nx + (cy - l.y) * ny;
+        out = Math.max(out, d);
+        inn = Math.max(inn, -d);
+      }
+    }
+    const halfT = TITLE_H_PX / 2;
+    let x = mx + (out + 6 + halfT) * nx;
+    let y = my + (out + 6 + halfT) * ny;
+    if (!fits(x, y)) {
+      x = mx - (inn + 6 + halfT) * nx;
+      y = my - (inn + 6 + halfT) * ny;
+    }
+    x = Math.min(Math.max(x, 2 + hx), viewW - 2 - hx);
+    y = Math.min(Math.max(y, 2 + hy), viewH - 2 - hy);
+    titles.push({ x, y, angleDeg: deg, text });
   };
-  title(mzLabels, "m/z");
-  title(rtLabels, "time (min)");
+  title(mzLabels, "m/z", mzBottom ? "bottom" : "side");
+  title(rtLabels, "time (min)", mzBottom ? "side" : "bottom");
 
   return { mzLines, rtLines, labels, titles };
 }
@@ -600,7 +644,8 @@ export function renderAxesDom(container: HTMLElement, layout: AxesLayout): void 
       const t = layout.titles[i - layout.labels.length];
       el.className = "axis-title";
       el.textContent = t.text;
-      el.style.transform = `rotate(${t.angleDeg.toFixed(2)}deg)${t.flipX ? " translateX(-100%)" : ""}`;
+      // centred on (x, y), then turned (layoutAxes keeps the turned text inside the stage)
+      el.style.transform = `translate(-50%, -50%) rotate(${t.angleDeg.toFixed(2)}deg)`;
       el.style.left = `${t.x}px`;
       el.style.top = `${t.y}px`;
     }

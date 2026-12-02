@@ -19,6 +19,9 @@ export const GAME = {
   ringScore: 100,
   /** points per second left at the end of a level, times the level number */
   timeBonus: 10,
+  /** seconds without crashes after a level starts (and again at GO) or the craft respawns:
+   *  a start or respawn point can be in an impossible place (user, 2026-11-27) */
+  safeStart: 1.5, // was 3 (user, 2026-11-27)
 };
 
 /** seconds of the barrel roll after a level is completed (shorter than GAME.between) */

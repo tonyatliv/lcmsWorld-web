@@ -11,6 +11,9 @@ export const MAX_ELEVATION = (89 * Math.PI) / 180;
 export const MIN_DISTANCE = 0.001; // deep enough to frame single data points (C++ parity)
 export const MAX_DISTANCE = 100;
 
+/** vertical field of view of the projection (45°) */
+export const CAMERA_FOV_Y = Math.PI / 4;
+
 export class OrbitCamera {
   private _distance = 3;
   azimuth = 0;
@@ -86,7 +89,7 @@ export class OrbitCamera {
   projection(width: number, height: number): mat4 {
     return mat4.perspective(
       mat4.create(),
-      Math.PI / 4, // 45°
+      CAMERA_FOV_Y,
       width / height,
       this.distance / 100,
       this.distance * 100,

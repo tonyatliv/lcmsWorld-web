@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MzIdentML id="t" version="1.1.0">
+ <SequenceCollection>
+  <Peptide id="PEP_0"><PeptideSequence>PEPTIDEK</PeptideSequence></Peptide>
+  <Peptide id="PEP_1"><PeptideSequence>PEPTIDELK</PeptideSequence></Peptide>
+  <Peptide id="PEP_2"><PeptideSequence>PEPTIDEK</PeptideSequence></Peptide>
+  <DBSequence id="DB1" accession="sp|P0|X" searchDatabase_ref="SDB1"/>
+  <PeptideEvidence id="PE_0" peptide_ref="PEP_0" dBSequence_ref="DB1" isDecoy="false"/>
+  <PeptideEvidence id="PE_1" peptide_ref="PEP_1" dBSequence_ref="DB1" isDecoy="false"/>
+  <PeptideEvidence id="PE_2" peptide_ref="PEP_2" dBSequence_ref="DB1" isDecoy="false"/>
+ </SequenceCollection>
+ <DataCollection><AnalysisData><SpectrumIdentificationList id="SIL">
+  <SpectrumIdentificationResult id="R0" spectrumID="controllerType=0 controllerNumber=1 scan=3" spectraData_ref="SD1">
+   <SpectrumIdentificationItem id="I0" rank="1" passThreshold="true" chargeState="2" experimentalMassToCharge="464.734740" peptide_ref="PEP_0">
+    <PeptideEvidenceRef peptideEvidence_ref="PE_0"/>
+   </SpectrumIdentificationItem>
+  </SpectrumIdentificationResult>
+  <SpectrumIdentificationResult id="R1" spectrumID="controllerType=0 controllerNumber=1 scan=5" spectraData_ref="SD1">
+   <SpectrumIdentificationItem id="I1" rank="1" passThreshold="true" chargeState="3" experimentalMassToCharge="347.853607" peptide_ref="PEP_1">
+    <PeptideEvidenceRef peptideEvidence_ref="PE_1"/>
+   </SpectrumIdentificationItem>
+  </SpectrumIdentificationResult>
+  <SpectrumIdentificationResult id="R2" spectrumID="controllerType=0 controllerNumber=1 scan=7" spectraData_ref="SD1">
+   <SpectrumIdentificationItem id="I2" rank="1" passThreshold="true" chargeState="2" experimentalMassToCharge="464.734740" peptide_ref="PEP_2">
+    <PeptideEvidenceRef peptideEvidence_ref="PE_2"/>
+   </SpectrumIdentificationItem>
+  </SpectrumIdentificationResult>
+ </SpectrumIdentificationList></AnalysisData>
+ <AnalysisCollection/>
+ <Run><SpectrumIdentificationSection/>
+  <DataFile location="x" id="DF1"/>
+  <SpectraData id="SD1" name="frag_demo.mzML">
+   <FileRef location="frag_demo.mzML"/>
+   <SpectrumFileFormatParam cvParamRef="MS:1000566"/>
+  </SpectraData>
+ </Run></DataCollection>
+</MzIdentML>

@@ -64,7 +64,16 @@
       .ms2-title.drag-scrolling, .ms2-sub.drag-scrolling { cursor: grabbing; }
       .ms2-title::-webkit-scrollbar, .ms2-sub::-webkit-scrollbar { display: none; }
       .ms2-title { font: 12px monospace; padding: 3px 72px 0 6px; }
+      .ms2-warn { color: #e8590c; margin-left: 6px; cursor: help; }
+      .ms2-warn[hidden] { display: none; }
       .ms2-sub { font: 11px monospace; padding: 0 72px 0 6px; opacity: .75; }
+      /* DIA peptide choice (PLAN_FRAGMENTS 3.11): a drop-down under the title, one line
+         of pane space (user, 2026-12-02; the list before it changed the plot height
+         between selections) */
+      .frag-select { flex: none; align-self: flex-start; max-width: calc(100% - 90px); margin: 1px 6px 2px;
+        font: 11px monospace; color: var(--ink); background: var(--bg); border: 1px solid color-mix(in srgb, var(--bg) 65%, var(--ink) 35%);
+        border-radius: 3px; padding: 1px 4px; cursor: pointer; }
+      .frag-select[hidden] { display: none; }
       .ms2-mode { position: absolute; right: 6px; top: 4px; z-index: 2; font: 11px system-ui, sans-serif;
         color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%);
         border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 4px; padding: 2px 8px; cursor: pointer; }
@@ -164,6 +173,14 @@
       /* orientation marker (F5) */
       #orient { position: absolute; top: 10px; left: 10px; width: 96px; height: 96px; pointer-events: none; z-index: 5; }
       #orient[hidden] { display: none; }
+      /* recent peptide picks (user 2026-12-02): the picks themselves draw as
+         annotations; this small "recent id" drop-down (shown only with 2+ picks)
+         re-shows one. --recents-bottom keeps it above the MS2 pane (applyMs2Pane). */
+      .recents-select { position: absolute; right: 10px; bottom: var(--recents-bottom, 10px); z-index: 7;
+        width: 86px; font: 10px monospace; color: var(--ink); background: var(--bg);
+        border: 1px solid color-mix(in srgb, var(--bg) 65%, var(--ink) 35%); border-radius: 3px;
+        padding: 1px 2px; cursor: pointer; }
+      .recents-select[hidden] { display: none; }
       /* dialog */
       .dialog-overlay { position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; }
       .dialog { background: var(--bg); color: var(--ink); border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 8px; padding: 12px 14px; min-width: 320px; max-width: 70vw; max-height: 80vh; overflow: auto; box-shadow: 0 10px 30px rgba(0,0,0,.3); }

@@ -32,7 +32,9 @@ test("side panel exists and m/z stretch pulls in finer tiles (no reloads)", asyn
   await waitStreamed(page);
   await page.click('.menu-top:has-text("View")');
   await page.click('.menu-row:has-text("View controls")');
-  await expect(page.locator(".menu-slider").first()).toContainText("m/z stretch");
+  // sliders are found by label: the View menu has its own slider (Small-value decimals) above these
+  const mzRow = page.locator('.menu-slider:has-text("m/z stretch")');
+  await expect(mzRow).toHaveCount(1);
   // FIX4/H1-H2 deviation: with two-way splits the DRAW COUNT stops being the
   // finer-LOD signal (measured: 10 drawn tiles before and after the stretch,
   // but they are 10 deeper-level ones). The finer selection shows up as more
@@ -42,7 +44,7 @@ test("side panel exists and m/z stretch pulls in finer tiles (no reloads)", asyn
     levels: window.lcmsState.lastDraw.reduce((a, i) => a + window.lcmsState.file!.tidx.level[i], 0),
   }));
 
-  const slider = page.locator(".menu-slider input[type=range]").first(); // m/z stretch
+  const slider = mzRow.locator("input[type=range]");
   await slider.evaluate((el) => {
     (el as HTMLInputElement).value = "2";
     el.dispatchEvent(new Event("input", { bubbles: true }));

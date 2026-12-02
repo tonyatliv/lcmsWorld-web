@@ -56,8 +56,9 @@ describe("mergeNeighbours", () => {
 
   it("DIA lists stop at MERGE_MAX per side", () => {
     const rows = [];
-    for (let c = 0; c < 200; c++) rows.push({ rt: c, lo: 400, hi: 425, win: 0 });
-    const nb = mergeNeighbours(index(rows), 100, "dia");
+    // well past MERGE_MAX cycles on each side of the anchor, so the cap bites
+    for (let c = 0; c < 2 * MERGE_MAX + 10; c++) rows.push({ rt: c, lo: 400, hi: 425, win: 0 });
+    const nb = mergeNeighbours(index(rows), MERGE_MAX + 5, "dia");
     expect(nb.before.length).toBe(MERGE_MAX);
     expect(nb.after.length).toBe(MERGE_MAX);
   });

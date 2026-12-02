@@ -4,7 +4,6 @@
 // The MS2 pane hooks (lcmsSelectSpectrum, lcmsMs2*) live with the pane's own state.
 import type { Offset, Pose } from "../camera/link.ts";
 import type { Ms2Index } from "../format/ms2.ts";
-import type { MarchHit } from "../pick/march.ts";
 import { nearest, type PickResult } from "../pick/nearest.ts";
 import { HEIGHT, makeTransform, mzToWorld, rtToWorld, stretchScale } from "../coords.ts";
 import type { AxesLayout } from "../ui/axes.ts";
@@ -41,6 +40,14 @@ declare global {
     lcmsProject: (x: number, y: number, z: number) => [number, number] | null;
     lcmsSelectSpectrum: (i: number) => Promise<void>;
     lcmsSpectrumDomain: () => [number, number] | null;
+    /** the fragment labels the pane drew last (PLAN_FRAGMENTS R5 e2e); x in CSS px */
+    lcmsMs2FragmentLabels: () => { text: string; x: number; color: string; peak: number }[];
+    /** the DIA peptide list as last drawn (3.11) */
+    lcmsMs2FragList: () => { label: string; charge: number; ions: number; share: number; active: boolean }[];
+    /** the DIA identification the pane labels with (3.11), or null */
+    lcmsFragActive: () => { label: string; how: "label" | "list" | "recent" } | null;
+    /** the IDs picked in the fragment drop-down, newest first (user 2026-12-02) */
+    lcmsRecentPicks: () => string[];
     lcmsMs2Index: () => Ms2Index | null;
     lcmsMs2Ids: () => [number, string][];
     lcmsMs2Windows: () => { n: number; lo: number; hi: number } | null;
@@ -351,12 +358,13 @@ export function installTestHooks(deps: TestHookDeps): void {
     evictions: state.evictions,
     installs: state.installs,
     renderMs: state.lastRenderMs,
+  pickMs: state.lastPickMs,
     lineDraws: state.lineDraws,
     scans: state.file?.scans.scanCount ?? 0,
     tiles: state.file?.tidx.tileCount ?? 0,
   });
   // Runs the real pick pipeline (tileAt + nearest) on a synthetic surface hit,
-  // bypassing GPU ray-march — used by the S15 exactness probe.
+  // bypassing the GPU depth pick — used by the S15 exactness probe.
   // F1/R1: the per-frame ground quad (world corners the renderer actually uses)
   window.lcmsGroundCorners = () =>
     state.lastGroundCorners ? Array.from(state.lastGroundCorners) : null;
@@ -377,7 +385,7 @@ export function installTestHooks(deps: TestHookDeps): void {
         }
       : null;
   window.lcmsCamPose = () => camPose();
-  // F3: CPU surface height the ray-march would report at (mz, rt), for e2e probes
+  // F3: CPU surface height at (mz, rt) (the drawn shape's top), for e2e probes
   function surfaceTopY(mz: number, rt: number): number | null {
     return makeSurfaceTop()?.(mz, rt) ?? null;
   }
@@ -397,11 +405,10 @@ export function installTestHooks(deps: TestHookDeps): void {
     const ctx = pickSurfaceCtx(t.kx * t.sx);
     if (!ctx) return null;
     const vp = state.camera.viewProjection(canvas.clientWidth, canvas.clientHeight) as unknown as Float32Array;
-    const hit: MarchHit = {
-      world: [mzToWorld(mz, state.target.mz, t), y, rtToWorld(rt, state.target.rt, t)],
+    const hit = {
+      world: [mzToWorld(mz, state.target.mz, t), y, rtToWorld(rt, state.target.rt, t)] as [number, number, number],
       mz,
       rt,
-      hitSurface: true,
     };
     return nearest(
       {

@@ -1,7 +1,7 @@
 # lcmsWorld Web — progress
 
-No plan in progress. Next agreed plan: **`PLAN_FRAGMENTS.md`** (fragment labels in the
-spectrum pane; not started). Older entries and the finished-plan summaries live in
+Plan in progress: **none**. `PLAN_FRAGMENTS` (fragment labels in the spectrum pane)
+finished on 2026-12-01 (R0–R7). Older entries and the finished-plan summaries live in
 `archive/`; the finished plan documents live in `plans/`.
 
 ## Finished plans
@@ -23,6 +23,7 @@ spectrum pane; not started). Older entries and the finished-plan summaries live 
 | Compress (P0–P7) | [`plans/PLAN_COMPRESS.md`](plans/PLAN_COMPRESS.md) | [`archive/progress-7-compress-camera.md`](archive/progress-7-compress-camera.md) |
 | Camera (L0–L5) | [`plans/PLAN_CAMERA.md`](plans/PLAN_CAMERA.md) | [`archive/progress-7-compress-camera.md`](archive/progress-7-compress-camera.md) |
 | Organize (O1–O5, D1–D7) | [`plans/PLAN_ORGANIZE.md`](plans/PLAN_ORGANIZE.md) | [`archive/progress-8-organize.md`](archive/progress-8-organize.md) |
+| Fragments (R0–R7) | [`plans/PLAN_FRAGMENTS.md`](plans/PLAN_FRAGMENTS.md) | [`archive/progress-9-fragments.md`](archive/progress-9-fragments.md) |
 
 Older entries: see `archive/`. Finished plans: see `plans/`.
 
@@ -293,3 +294,54 @@ awaiting the user's eyes on real levels for tuning.
 
 - Refine limit 20; View > Render distance and View > Resolution (see DECISIONS.md). New tests
   in `viewer/tests/selector.test.ts` and `viewer/tests/settings.test.ts`.
+
+## 2026-11-27 — fix: cursor pick went beyond the surface under the cursor (user report)
+
+- Picking now reads the depth of what was drawn in a 5 x 5 window round the cursor (as the
+  C++ viewer, Input2.cpp) and picks the data point whose drawn shape that is. Replaces the
+  CPU ray-march, which stepped over thin peaks at deep zoom. See DECISIONS.md (2026-11-27,
+  picking reads the drawn depth). New: `viewer/src/pick/depth.ts`,
+  `viewer/src/render/depthPick.ts`; `pointUnderHit` (pick/nearest.ts), `exactPieceAt`
+  (pick/surface.ts, shared with `heightAt`); `uPickDepth` in the tile shaders; removed
+  `pick/march.ts` and its two tests. `lcmsStats().pickMs` reports the pick time.
+- `pick-marker.spec.ts` hovers point tops and skips hidden candidate runs (checks unchanged).
+- Tests: vitest 366 pass (new: tests/depthPick.test.ts, pointUnderHit in tests/pick.test.ts);
+  lint, typecheck, build pass. Full `npm run e2e` (1.1 h): **93 passed / 3 failed / 1
+  skipped** — `pick-marker:31` now passes; the three failures are the long-standing
+  `profile-joins:169`, `stretch-shortcuts:108`, `view-persistence:24`. Cargo: not re-run
+  (no Rust change).
+
+## 2026-11-27 — minor fixes batch and axis labels (user requests)
+
+- Committed as separate commits 74afd98..27261e3 (ring game safe start, detail -25 %,
+  touch-screen render distance, double-click glide + zoom, MS2 click rule + markers hidden
+  while crowded, spectrum pane labels + Shift+wheel height) and the axes fix (next commit).
+  Details: DECISIONS.md 2026-11-27 "minor fixes batch" and "axis numbers along the near
+  boundary".
+- Checks: vitest 379 pass, lint, typecheck, build pass; e2e `grid-lines-axes` + fast
+  `view-persistence`: 5 pass, `view-persistence:24` fails (long-standing). The full e2e run
+  for this batch was stopped at the user's request; it runs after these commits.
+
+## 2026-11-28 — overnight e2e; MS2 click tests zoom in first
+
+- Overnight full `npm run e2e` at 72bda90 (1.1 h): 88 passed / 8 failed / 1 skipped. Three
+  are the long-standing failures (`profile-joins:169`, `stretch-shortcuts:108`,
+  `view-persistence:24`). The other five were MS2 click/tap tests clicking at the opening
+  zoom, where the new rule (a click selects only a close, distinct marker) rightly selects
+  nothing: `ms2-pane:106`, `ms2-selection:10` and `:124` (touch), `ms2-real-data` V8.2 and V8.3.
+- Fixed in the tests, not the rule: `viewer/e2e/ms2-zoom.ts` (shared helper, not a spec)
+  centres on a spectrum and zooms in until no other marker (DIA: same-window cycle) is
+  within 10 px, then returns where to click; `saveView` / `restoreView` put the opening view
+  back for the later box-select and empty-spot steps (a double-click now also zooms in).
+  The DIA test clicks a real cycle of the window near 100 min instead of an arbitrary time.
+- Re-run: `ms2-selection` + `ms2-pane` 4 / 4 pass; `ms2-real-data` 3 / 3 pass.
+
+## 2026-11-28 — the three long-standing e2e failures fixed (test problems, not viewer bugs)
+
+- `view-persistence:24` and `stretch-shortcuts:108`: found View-controls sliders by position;
+  the "Small-value decimals" slider added to the View menu on 2026-11-22 (8e3b9f8) is now the
+  first `.menu-slider`, so both read the wrong one. They now find sliders by label.
+- `profile-joins:169` (@slow): at camera distance 0.35 the widest ghost join on screen was
+  2.5 px (166 candidates on screen), under the 3 px the test needs before it checks anything;
+  distance 0.25 now. Its checks are unchanged.
+- The three specs run alone: 3 / 3 pass.

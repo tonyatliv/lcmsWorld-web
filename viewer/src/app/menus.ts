@@ -12,7 +12,8 @@ import type { attachAnnotationPanel } from "../ui/annotationPanel.ts";
 import type { attachBuildUi } from "../ui/build.ts";
 import { showDialog, type DialogButton } from "../ui/dialog.ts";
 import { buildMenuBar, type MenuItem } from "../ui/menu.ts";
-import { RENDER_DISTANCES, RESOLUTIONS, saveSettings, setting, settings } from "../ui/settings.ts";
+import { FRAG_TOL_CHOICES, RENDER_DISTANCES, RESOLUTIONS, saveSettings, setting, settings } from "../ui/settings.ts";
+import { refreshMs2Pane } from "./ms2pane.ts";
 import { app, bannerEl, requestRender, showBanner, state, touchScreen } from "./state.ts";
 
 /** what the menus need from the rest of the app */
@@ -207,6 +208,18 @@ function transformItems(actions: MenuActions): MenuItem[] {
   }));
 }
 
+/** 3.4: the fragment tolerance the pane matches ions with; "file" defers to the
+ * identification file's value, else the default 20 ppm (repaint via settings subscription) */
+function fragTolItems(): MenuItem[] {
+  return FRAG_TOL_CHOICES.map((c) => ({
+    kind: "radio" as const,
+    label: c.label,
+    group: "fragTol",
+    get: () => settings().ms2FragTol === c.value,
+    choose: () => saveSettings({ ...settings(), ms2FragTol: c.value }),
+  }));
+}
+
 function renderDistanceItems(): MenuItem[] {
   return RENDER_DISTANCES.map((r) => ({
     kind: "radio" as const,
@@ -366,6 +379,30 @@ function viewItems(actions: MenuActions): MenuItem[] {
       set: setting("ms2Dots"),
       enabled: () => state.ms2Avail,
     },
+    // PLAN_FRAGMENTS 3.7: the fragment labels of the spectrum pane
+    {
+      kind: "check",
+      label: "Fragment labels",
+      get: () => settings().ms2FragLabels,
+      set: setting("ms2FragLabels"),
+      enabled: () => state.ms2Avail,
+    },
+    {
+      kind: "check",
+      label: "a ions",
+      get: () => settings().ms2FragA,
+      set: setting("ms2FragA"),
+      enabled: () => state.ms2Avail && settings().ms2FragLabels,
+    },
+    { kind: "submenu", label: "Fragment tolerance", items: fragTolItems },
+    {
+      kind: "check",
+      label: "IDs from merged selection",
+      title: "Give a merged or overlaid selection the identification of the whole selection, drawn as an ion strip with a warning",
+      get: () => settings().ms2FragBorrowed,
+      set: setting("ms2FragBorrowed"),
+      enabled: () => state.ms2Avail && settings().ms2FragLabels,
+    },
     {
       kind: "check",
       label: "Uniform lighting",
@@ -393,9 +430,11 @@ function annotationItems(actions: MenuActions): MenuItem[] {
       label: "Clear annotations",
       run: () => {
         state.annotations = null;
+        state.fragActive = null; // 3.11: the picked DIA peptide is one of these identifications
         invalidateAnnotations();
         app.infoRefresh?.();
         actions.annotationPanelRefresh();
+        refreshMs2Pane(); // (3.7) drop the pane's fragment labels with the identifications
         requestRender();
         if (state.storedName) void actions.removeStoredCompanions(state.storedName);
       },

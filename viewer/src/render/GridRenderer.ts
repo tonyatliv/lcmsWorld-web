@@ -88,6 +88,7 @@ void main() {
   if (uUseClip > 0.5 && (vWorld.x < uClip.x || vWorld.x > uClip.y || vWorld.z < uClip.z || vWorld.z > uClip.w)) discard;
   // wireframe pass: as in the C++ original the lines are not lit; they are a dark
   // version of the surface colour (see WIREFRAME_CONFIG in shaders.ts)
+  if (uPickDepth > 0.5) { outColor = packDepth24(gl_FragCoord.z); return; }
   if (uUseFade > 0.5) { outColor = wireColour(vColorCoord, vFade); return; }
   outColor = shaded(vWorld, vColorCoord);
 }
@@ -115,7 +116,7 @@ export class GridRenderer {
     const UNIS = [
       "uVP", "uOrigin", "uCellX", "uWorldPerSec", "uSize", "uLayer", "uExtent",
       "uGrid", "uRowRt", "uGain", "uClampN", "uTClampN", "uMode",
-      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting",
+      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uPickDepth",
       "uLine", "uShowSmall", "uSmallCutoff", "uFade", "uMixBlack", "uUseFade",
       "uClip", "uUseClip",
     ];
@@ -407,6 +408,7 @@ export class GridRenderer {
     gl.uniform3f(u.uEyePos, lighting.eyePos[0], lighting.eyePos[1], lighting.eyePos[2]);
     gl.uniform1f(u.uLightGain, lighting.gain);
     gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
+    gl.uniform1f(u.uPickDepth, ui.pickDepth ? 1 : 0);
     gl.uniform1f(u.uSmallCutoff, ui.smallCutoff);
   }
 
@@ -424,6 +426,7 @@ export interface GridUniforms {
   sy: number;
   flatLighting: boolean;
   smallCutoff: number; // wireframe: lines off below this fraction of the height scale
+  pickDepth?: boolean; // depth-pick pass: write packed depth instead of colour (pick/depth.ts)
 }
 
 export interface GridDrawInfo {

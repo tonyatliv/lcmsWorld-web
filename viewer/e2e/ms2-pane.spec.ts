@@ -1,5 +1,6 @@
 // V3 (PLAN_MS2_VIEW): the MS2 spectrum pane with the small_ms2 fixture.
 import { expect, test } from "@playwright/test";
+import { zoomToSpectrum } from "./ms2-zoom.ts";
 
 test("pane shows a spectrum, zooms and hides (small_ms2.lcms)", async ({ page }) => {
   test.setTimeout(180_000);
@@ -114,10 +115,7 @@ test("Overlay/Merged toggle stays visible in the merged view (small_ms2.lcms)", 
 
   // Shift+click a second precursor: two spectra, toggle appears
   const gl = await page.locator("#gl").boundingBox();
-  const pt = await page.evaluate(() => {
-    const ix = window.lcmsMs2Index()!;
-    return window.lcmsProject(ix.precursorMz[3], ix.rt[3], 0);
-  });
+  const pt = await zoomToSpectrum(page, 3); // a click selects only a close, distinct marker
   await page.keyboard.down("Shift");
   await page.mouse.click(gl.x + pt[0], gl.y + pt[1]);
   await page.keyboard.up("Shift");

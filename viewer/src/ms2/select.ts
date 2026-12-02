@@ -61,8 +61,12 @@ export function nearestSpectrum(
 
 /**
  * Shift+drag box (1.1 item 3): DDA selects spectra whose precursor m/z and RT
- * fall inside; DIA whose isolation window lies inside the m/z range and whose
- * RT is inside. At most `cap` spectra: the ones nearest the box centre in RT.
+ * fall inside; DIA selects a whole isolation window as soon as the box touches
+ * it in m/z (user change 2026-12-01: DIA windows are wide - too wide to drag
+ * across at high zoom - and the window, not the precursor, is the object), the
+ * RT range still deciding which cycles are in. At most `cap` spectra (uncapped
+ * by default; the caller caps at its own limit and says so): the ones nearest
+ * the box centre in RT.
  */
 export function boxSelect(
   ix: Ms2Index,
@@ -71,7 +75,7 @@ export function boxSelect(
   rt0: number,
   rt1: number,
   acquisition: "dda" | "dia" | "unknown",
-  cap = 50,
+  cap = Number.POSITIVE_INFINITY,
 ): number[] {
   const [a0, a1] = mz0 <= mz1 ? [mz0, mz1] : [mz1, mz0];
   const [t0, t1] = rt0 <= rt1 ? [rt0, rt1] : [rt1, rt0];
@@ -80,7 +84,7 @@ export function boxSelect(
   for (let i = first; i < ix.count && ix.rt[i] <= t1; i++) {
     if (acquisition === "dia") {
       if (Number.isNaN(ix.isoLo[i]) || Number.isNaN(ix.isoHi[i])) continue;
-      if (ix.isoLo[i] >= a0 && ix.isoHi[i] <= a1) hits.push(i);
+      if (ix.isoLo[i] <= a1 && ix.isoHi[i] >= a0) hits.push(i); // touching the window selects it
     } else {
       const pm = ix.precursorMz[i];
       if (!Number.isNaN(pm) && pm >= a0 && pm <= a1) hits.push(i);
@@ -128,13 +132,70 @@ export function reachFor(
   };
 }
 
+/** A click selects a spectrum only when its marker is this close to the cursor (CSS px) ... */
+export const CLICK_PX = 14;
+/** ... and no other spectrum's marker is this close to it: zoomed in far enough to tell them
+ *  apart (user, 2026-11-27). Also bounds the search: more candidates than this is crowded. */
+export const DISTINCT_PX = 6;
+const MAX_NEIGHBOURS = 2000;
+
+/** The m/z where spectrum i is marked: its precursor, else its isolation window's centre;
+ *  DIA windows are bands across m/z, so there it is the cursor's own m/z. */
+function markMz(ix: Ms2Index, i: number, acquisition: "dda" | "dia" | "unknown", cursorMz: number): number {
+  if (acquisition === "dia") return cursorMz;
+  const pm = ix.precursorMz[i];
+  return Number.isNaN(pm) ? (ix.isoLo[i] + ix.isoHi[i]) / 2 : pm;
+}
+
+/**
+ * Whether a click at `cursor` (CSS px, ground m/z `cursorMz`) may select spectrum i (from
+ * nearestSpectrum): its marker is within CLICK_PX of the cursor, and no other spectrum's
+ * marker (DIA: the same window's other cycles) is within DISTINCT_PX of it.
+ * `project` maps a ground point (m/z, RT) to CSS px, or null when it is behind the camera.
+ */
+export function clickableSpectrum(
+  ix: Ms2Index,
+  i: number,
+  acquisition: "dda" | "dia" | "unknown",
+  cursorMz: number,
+  cursor: [number, number],
+  project: (mz: number, rt: number) => [number, number] | null,
+): boolean {
+  if (i < 0) return false;
+  const mz = markMz(ix, i, acquisition, cursorMz);
+  const rt = ix.rt[i];
+  const p = project(mz, rt);
+  if (!p || Math.hypot(p[0] - cursor[0], p[1] - cursor[1]) > CLICK_PX) return false;
+  // how much data DISTINCT_PX covers here, to bound the neighbour search
+  const perPx = (dm: number, dr: number): number => {
+    const q = project(mz + dm, rt + dr);
+    const d = q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 0;
+    return d > 0 ? (dm + dr) / d : Infinity;
+  };
+  const rtWin = DISTINCT_PX * perPx(0, 1);
+  const mzWin = DISTINCT_PX * perPx(0.01, 0);
+  let seen = 0;
+  for (let j = lowerBoundRt(ix.rt, rt - rtWin); j < ix.count && ix.rt[j] <= rt + rtWin; j++) {
+    if (j === i) continue;
+    if (++seen > MAX_NEIGHBOURS) return false;
+    if (acquisition === "dia") {
+      if (ix.isoLo[j] !== ix.isoLo[i] || ix.isoHi[j] !== ix.isoHi[i]) continue;
+    } else if (Math.abs(markMz(ix, j, acquisition, cursorMz) - mz) > mzWin) continue;
+    const q = project(markMz(ix, j, acquisition, cursorMz), ix.rt[j]);
+    if (q && Math.hypot(q[0] - p[0], q[1] - p[1]) < DISTINCT_PX) return false;
+  }
+  return true;
+}
+
 /** Merge neighbours (user, 2026-11-18): DDA repeats of one precursor are matched
  * within this many ppm ... */
 export const MERGE_PPM = 10;
 /** ... and within this many seconds of the selected spectrum. */
 export const MERGE_RT_S = 60;
 /** At most this many spectra in one merge (the selected one included). */
-export const MERGE_MAX = 50;
+/** merging a DIA window across a long time range (flat gradients concentrate a
+ * peptide in a few windows) needs hundreds of cycles (user change 2026-12-01) */
+export const MERGE_MAX = 500;
 
 /**
  * Spectra that can be merged with `anchor`, nearest first on each side.

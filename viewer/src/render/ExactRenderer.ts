@@ -130,6 +130,7 @@ uniform float uUseFade;  // 1 for the wireframe pass
 void main() {
   // wireframe pass: as in the C++ original the lines are not lit; they are a dark
   // version of the surface colour (see WIREFRAME_CONFIG in shaders.ts)
+  if (uPickDepth > 0.5) { outColor = packDepth24(gl_FragCoord.z); return; }
   if (uUseFade > 0.5) { outColor = wireColour(vColorCoord, vFade); return; }
   outColor = shaded(vWorld, vColorCoord);
 }
@@ -215,7 +216,7 @@ export class ExactRenderer {
     for (const name of [
       "uVP", "uOrigin", "uWorldPerMz", "uWorldPerSec", "uZeroGap",
       "uHasGhosts", "uPxScale", "uGain", "uClampN", "uTClampN", "uMode", "uIntensityMax",
-      "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uLine", "uShowSmall",
+      "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uPickDepth", "uLine", "uShowSmall",
       "uSmallCutoff", "uMixBlack", "uUseFade", "uMinWidthOff",
     ]) {
       this.u[name] = gl.getUniformLocation(this.program, name);
@@ -290,6 +291,7 @@ export class ExactRenderer {
       sy: number;
       flatLighting: boolean;
       smallCutoff: number;
+      pickDepth?: boolean;
     },
     rampTex: WebGLTexture,
     height: number,
@@ -320,6 +322,7 @@ export class ExactRenderer {
       sy: number;
       flatLighting: boolean;
       smallCutoff: number;
+      pickDepth?: boolean;
     },
     rampTex: WebGLTexture,
     height: number,
@@ -347,7 +350,7 @@ export class ExactRenderer {
     worldPerMz: number,
     worldPerSec: number,
     opts: { zeroGap: number; hasGhosts: boolean; pxScale: number; minWidthOff?: boolean },
-    ui: { gain: number; clampN: number; mode: number; intensityMax: number; sy: number; flatLighting: boolean; smallCutoff: number },
+    ui: { gain: number; clampN: number; mode: number; intensityMax: number; sy: number; flatLighting: boolean; smallCutoff: number; pickDepth?: boolean },
     rampTex: WebGLTexture,
     height: number,
     line: number,
@@ -384,6 +387,7 @@ export class ExactRenderer {
     gl.uniform3f(u.uEyePos, lighting.eyePos[0], lighting.eyePos[1], lighting.eyePos[2]);
     gl.uniform1f(u.uLightGain, lighting.gain);
     gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
+    gl.uniform1f(u.uPickDepth, ui.pickDepth ? 1 : 0);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, rampTex);
     gl.uniform1i(u.uRamp, 2);

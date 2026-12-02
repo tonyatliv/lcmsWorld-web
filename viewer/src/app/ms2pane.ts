@@ -4,24 +4,30 @@
 // markers, DIA window edges). The pane widget is ui/spectrumPane.ts; the maths is in ms2/.
 // All MS2 state is private to this module.
 
-import { saveSettings, settings } from "../ui/settings.ts";
-import { attachSpectrumPane, type PaneHandle, type PaneMode, type MergeInfo } from "../ui/spectrumPane.ts";
+import { fragTolSetting, saveSettings, settings, subscribe } from "../ui/settings.ts";
+import { attachSpectrumPane, type PaneFragRow, type PaneHandle, type PaneIonLabel, type PaneMode, type PaneStripIon, type MergeInfo } from "../ui/spectrumPane.ts";
+import { resolveTolerance } from "../annotations/fragments.ts";
+import { MassMatcher } from "../annotations/matchSpectra.ts";
+import type { Annotation } from "../annotations/parse.ts";
+import { AMBIGUOUS_TEXT, borrowedFragments, buildFragmentLabels, findIdentification, selectionIdentification } from "../ms2/fragLabels.ts";
+import { fragListFor, type FragListEntry, windowContains } from "../ms2/fragList.ts";
 import { MS2_FLAG_PEAKS } from "../format/ms2.ts";
-import { boxSelect, MERGE_MAX, mergeNeighbours, nearestSpectrum, reachFor, stepSpectrum } from "../ms2/select.ts";
+import { boxSelect, clickableSpectrum, MERGE_MAX, mergeNeighbours, nearestSpectrum, reachFor, stepSpectrum } from "../ms2/select.ts";
 import { commonMzRange, mergeSpectra } from "../ms2/average.ts";
 import type { PaneSpectrum } from "../ui/spectrumPane.ts";
 import { HIGHLIGHT } from "../ui/theme.ts";
 import { visibleRegion } from "../ui/axes.ts";
-import { visibleMs2Count, type GroundProjection, buildPrecursorTree, type PrecursorTree, thinToTarget } from "../ms2/dots.ts";
+import { uncrowded, visibleMs2Count, type GroundProjection, buildPrecursorTree, type PrecursorTree, thinToTarget } from "../ms2/dots.ts";
 import type { Ms2Data } from "../format/open.ts";
 import { parseHex } from "../ui/theme.ts";
-import { HEIGHT, mzToWorld, rtToWorld, worldToMz, worldToRt, stretchScale, type WorldTransform } from "../coords.ts";
+import { mzToWorld, rtToWorld, worldToMz, worldToRt, type WorldTransform } from "../coords.ts";
 import { fmtMz, fmtRtMin } from "../ui/format.ts";
 import { type LcmsFile } from "../format/open.ts";
 import type { Meta } from "../format/meta.ts";
 import { GridLinesRenderer } from "../render/gridlines.ts";
 import { projectData } from "./pick.ts";
-import { requestRender, state, viewMeta } from "./state.ts";
+import { requestRender, showBanner, state, viewMeta } from "./state.ts";
+import { clearRecentPicks, noteRecentPick, recentPickLabels } from "./recents.ts";
 
 function infoPanelSuppressed(): boolean {
   // portrait screens: while the spectrum pane is open the info panel hides,
@@ -53,6 +59,8 @@ const MS2_DOT_SETTLE_MS = 150;
 /** fade in / out time */
 const MS2_DOT_FADE_MS = 200;
 let ms2DotAlpha = 0;
+/** markers shown (not crowded: uncrowded), decided with the thinning when the view settles */
+let ms2Shown = false;
 let ms2FadeT = 0;
 let ms2Moved = true;
 let ms2LastMoveAt = 0;
@@ -113,6 +121,117 @@ function groundProjection(vp: Float32Array, t: WorldTransform, target: { mz: num
 let ms2SelNote = "";
 const ms2IdBySpecIdx = new Map<number, string>();
 
+// ---- fragment labels (PLAN_FRAGMENTS 3.6-3.9) ----
+/** rule c's index over the loaded identifications; rebuilt when the set changes */
+let fragMatcher: MassMatcher | null = null;
+let fragMatcherSet: unknown = null;
+
+function fragmentView(row: number, spec: PaneSpectrum): { ions: PaneIonLabel[] | null; text: string } | null {
+  const rec = state.annotations;
+  if (!settings().ms2FragLabels || !ms2Data || rec === null) return null;
+  // 3.6 answers DDA (and unknown) files only; DIA spectra are labelled for the
+  // peptide the user picked (3.11, diaFragment) - never automatically
+  if (state.file?.meta.ms2?.acquisition === "dia") return null;
+  if (fragMatcherSet !== rec.set || fragMatcher === null) {
+    fragMatcher = new MassMatcher(rec.set.list);
+    fragMatcherSet = rec.set;
+  }
+  const ans = findIdentification(row, rec.set.list, ms2Data.index, fragMatcher);
+  if (ans === null) return null; // no identification for this spectrum: today's pane
+  if ("ambiguous" in ans) return { ions: null, text: AMBIGUOUS_TEXT }; // 3.6c: no ions, no dimming
+  const tol = resolveTolerance(fragTolSetting(settings().ms2FragTol), rec.fragTolerance);
+  const r = buildFragmentLabels(ans.ann, spec, tol, settings().ms2FragA, ans.how, undefined, rec.fragIons);
+  // no matched peak (or no ions at all): the line explains why, nothing is dimmed
+  return { ions: r.labels.length > 0 ? r.labels : null, text: r.text };
+}
+
+/** repaint the pane after a setting or annotation-set change (menus, load, clear) */
+export function refreshMs2Pane(): void {
+  if (state.ms2Sel.length > 0) void paintSelection();
+}
+
+/**
+ * The borrowed identification of a multi-spectrum view (3.9 amendment): drawn as an
+ * ion strip with a warning when it was synthesized, never claiming the plotted peaks.
+ * null when the switch is off or nothing applies.
+ */
+function borrowedFor(rows: number[]): { strip: PaneStripIon[] | undefined; text: string; warning: string | undefined } | null {
+  const rec = state.annotations;
+  if (!settings().ms2FragLabels || !settings().ms2FragBorrowed || !ms2Data || rec === null) return null;
+  if (state.file?.meta.ms2?.acquisition === "dia") return null; // R6 gives DIA its own source
+  if (fragMatcherSet !== rec.set || fragMatcher === null) {
+    fragMatcher = new MassMatcher(rec.set.list);
+    fragMatcherSet = rec.set;
+  }
+  const ans = selectionIdentification(rows, rec.set.list, ms2Data.index, fragMatcher);
+  if (ans === null) return { strip: undefined, text: "no identification fits the selection", warning: undefined };
+  if ("ambiguous" in ans) return { strip: undefined, text: AMBIGUOUS_TEXT, warning: undefined };
+  const r = borrowedFragments(ans.ann, settings().ms2FragA, ans.how, rec.fragIons);
+  return { strip: r.ions.length > 0 ? r.ions : undefined, text: r.text, warning: r.warning ?? undefined };
+}
+
+/** the entries behind the pane's DIA peptide list, so a list click can resolve its
+ * index to the identification (3.11); rewritten by every diaFragment() */
+let lastFragList: FragListEntry[] = [];
+
+/**
+ * A DIA single spectrum or widget merge (3.11): the peptide list for this window and
+ * time, and - when the user has picked one (label or list click) and the shown window
+ * still carries its m/z - that peptide's ion labels with the time from its apex.
+ * A fragActive the window no longer contains is cleared here (3.11's clear rule).
+ */
+function diaFragment(anchor: number, shown: PaneSpectrum): { text?: string; ions?: PaneIonLabel[]; fragList?: { rows: PaneFragRow[] } } {
+  const rec = state.annotations;
+  if (!settings().ms2FragLabels || !ms2Data || rec === null) {
+    lastFragList = [];
+    return {};
+  }
+  const ix = ms2Data.index;
+  const lo = ix.isoLo[anchor];
+  const hi = ix.isoHi[anchor];
+  if (Number.isNaN(lo) || Number.isNaN(hi)) {
+    lastFragList = [];
+    return {};
+  }
+  const rt = ix.rt[anchor];
+  if (state.fragActive !== null && !windowContains(state.fragActive.ann, lo, hi)) state.fragActive = null;
+  const tol = resolveTolerance(fragTolSetting(settings().ms2FragTol), rec.fragTolerance);
+  const fa = state.fragActive;
+  const list = fragListFor(rec.set.list, lo, hi, rt, shown, tol, settings().ms2FragA, rec.fragIons, fa?.ann ?? null);
+  lastFragList = list;
+  const out: { text?: string; ions?: PaneIonLabel[]; fragList: { rows: PaneFragRow[] } } = {
+    fragList: {
+      rows: list.map((e) => ({
+        label: e.ann.label,
+        charge: e.ann.charge ?? 0,
+        ions: e.ions,
+        active: fa !== null && fa.ann === e.ann,
+      })),
+    },
+  };
+  if (fa !== null) {
+    const r = buildFragmentLabels(fa.ann, shown, tol, settings().ms2FragA, fa.how, rt - fa.ann.rt, rec.fragIons);
+    out.text = r.text;
+    if (r.labels.length > 0) out.ions = r.labels;
+  }
+  return out;
+}
+
+/**
+ * 3.11: the DIA spectrum to show for a clicked identification - nearestSpectrum's
+ * window-contains-m/z, nearest-RT rule (10 s reach). With no such window the pane's
+ * message is shown as a banner; the selection stays as it was.
+ */
+export function selectDiaSpectrum(a: Annotation): void {
+  if (!ms2Data) return;
+  const row = nearestSpectrum(ms2Data.index, a.mz, a.rt, { acquisition: "dia", rtReach: 10, mzReach: 0 });
+  if (row < 0) {
+    showBanner(`No MS2 window contains m/z ${fmtMz(a.mz)} near RT ${fmtRtMin(a.rt)} min`);
+    return;
+  }
+  void selectAnnotationSpectrum(row);
+}
+
 export function attachMs2Pane(): void {
   const el = document.querySelector<HTMLElement>("#ms2pane");
   if (!el) return;
@@ -127,6 +246,20 @@ export function attachMs2Pane(): void {
       if (!ms2Merge) return;
       ms2Merge = { anchor: ms2Merge.anchor, before: 0, after: 0 };
       applyMerge();
+    },
+    onFragPick: (i: number) => {
+      // 3.11: a peptide list entry becomes the labelling identification;
+      // -1 is the drop-down's placeholder: no peptide labels the spectrum
+      if (i < 0) {
+        state.fragActive = null;
+        void paintSelection().then(() => requestRender());
+        return;
+      }
+      const e = lastFragList[i];
+      if (!e) return;
+      state.fragActive = { ann: e.ann, how: "list" };
+      noteRecentPick(e.ann); // the main view keeps a list of picked IDs (user 2026-12-02)
+      void paintSelection().then(() => requestRender());
     },
     onClose: () => closeSpectrumPane(),
   });
@@ -148,6 +281,8 @@ export function attachMs2Pane(): void {
       if (!stage || stage.clientHeight === 0) return;
       const frac = Math.min(0.7, Math.max(0.15, startFrac - (ev.clientY - startY) / stage.clientHeight));
       if (el) el.style.height = `${frac * 100}%`;
+      paneHandle?.resize(); // the canvas bitmap must follow the CSS box (user, 2026-12-01):
+      // a stale bitmap gets scaled non-uniformly by the browser, stretching the drawn text
     });
     divider.addEventListener("pointerup", () => {
       if (!dragging) return;
@@ -156,10 +291,21 @@ export function attachMs2Pane(): void {
       if (stage && stage.clientHeight > 0) {
         saveSettings({ ...settings(), ms2PaneFrac: el.offsetHeight / stage.clientHeight });
       }
+      paneHandle?.resize();
       requestRender();
     });
   }
   window.matchMedia("(orientation: portrait)").addEventListener("change", applyPanelVisibility);
+  // the fragment menu items (3.7/3.4, incl. the 3.9 amendment switch) repaint the pane when they change
+  const fragCfg = (): string =>
+    `${settings().ms2FragLabels}|${settings().ms2FragA}|${settings().ms2FragTol}|${settings().ms2FragBorrowed}`;
+  let lastFragCfg = fragCfg();
+  subscribe(() => {
+    const cfg = fragCfg();
+    if (cfg === lastFragCfg) return;
+    lastFragCfg = cfg;
+    refreshMs2Pane();
+  });
   applyMs2Pane();
 }
 
@@ -173,6 +319,12 @@ export function applyMs2Pane(): void {
     el.style.height = `${settings().ms2PaneFrac * 100}%`;
   }
   if (divider) divider.classList.toggle("on", on);
+  const stage = document.querySelector<HTMLElement>("#stage");
+  if (stage) {
+    // the recent-picks panel floats above the pane: pane height (same % of the stage)
+    // + the 7 px divider + a 10 px gap (user, 2026-12-02)
+    stage.style.setProperty("--recents-bottom", on ? `calc(${(settings().ms2PaneFrac * 100).toFixed(2)}% + 17px)` : "10px");
+  }
   applyPanelVisibility();
   paneHandle?.resize();
   requestRender();
@@ -209,6 +361,8 @@ export async function setupMs2Pane(file: LcmsFile): Promise<void> {
   state.ms2Avail =
     m !== null && m.index.count > 0 && m.index.flags.some((f) => (f & MS2_FLAG_PEAKS) !== 0);
   state.ms2Sel = [];
+  state.fragActive = null; // 3.11: another file opened
+  clearRecentPicks(); // the recent picks named rows of the previous file's set
   ms2Merge = null;
   ms2MergeNb = null;
   if (!state.ms2Avail) paneHandle?.clear();
@@ -361,19 +515,35 @@ async function paintSelection(): Promise<void> {
   const spectra: PaneSpectrum[] = [];
   const fetched = await Promise.all(sel.map((i) => m.spectrum(i)));
   if (epoch !== ms2SelEpoch) return;
+  const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
   // top-N filtered profile spectra are no longer continuous: joining the kept
   // points with a line would draw peak shapes that are not there, so sticks
   const filtered = state.file?.meta.ms2?.peaks === "top";
   const sticks = (c: boolean): boolean => c || filtered;
   if (sel.length === 1) {
     const sp = fetched[0];
-    pane.show([{ mz: sp.mz, intensity: sp.intensity, centroid: sticks(sp.centroid) }], {
+    const shown: PaneSpectrum = { mz: sp.mz, intensity: sp.intensity, centroid: sticks(sp.centroid) };
+    if (acq === "dia") {
+      // 3.11: the peptide list, plus the picked peptide's labels if there is one
+      const d = diaFragment(sel[0], shown);
+      pane.show([shown], {
+        title: ms2TitleFor(sel[0]),
+        key: sel.join(","),
+        subtitle: d.text,
+        ions: d.ions,
+        fragList: d.fragList,
+      });
+      return;
+    }
+    const frag = fragmentView(sel[0], shown); // 3.9: a single spectrum is labelled
+    pane.show([shown], {
       title: ms2TitleFor(sel[0]),
       key: sel.join(","),
+      subtitle: frag === null ? undefined : frag.text,
+      ions: frag?.ions ?? undefined,
     });
     return;
   }
-  const acq = state.file?.meta.ms2?.acquisition ?? "unknown";
   // the two views the toggle switches between share one m/z range
   const mzRange = commonMzRange(fetched) ?? undefined;
   // merges from the widget always show the merged spectrum; overlay is for box selections
@@ -382,14 +552,41 @@ async function paintSelection(): Promise<void> {
       spectra.push({ mz: sp.mz, intensity: sp.intensity, centroid: sticks(sp.centroid) });
     }
     const legend = sel.length > 8 ? `showing first 8 of ${sel.length}` : `${sel.length} spectra - overlay`;
-    pane.show(spectra, { title: `${acq.toUpperCase()}`, subtitle: legend, modeVisible: true, key: sel.join(","), mzRange });
+    const b = borrowedFor(sel); // 3.9 amendment: strip + warning, off by default
+    pane.show(spectra, {
+      title: `${acq.toUpperCase()}`,
+      subtitle: b === null ? legend : `${legend}  ·  ${b.text}`,
+      modeVisible: true,
+      key: sel.join(","),
+      mzRange,
+      strip: b?.strip,
+      warning: b?.warning,
+    });
   } else {
     // summed in 10 ppm bins; peaks seen in few of the spectra drawn fainter
     const merged = mergeSpectra(fetched);
     const centroid = fetched.every((sp) => sticks(sp.centroid));
-    pane.show([{ mz: merged.mz, intensity: merged.intensity, centroid, fraction: centroid ? merged.fraction : undefined }], {
+    const shown: PaneSpectrum = { mz: merged.mz, intensity: merged.intensity, centroid, fraction: centroid ? merged.fraction : undefined };
+    // 3.9: a widget merge is labelled with its anchor's identification; a plain
+    // multi-selection merged view has none of its own - with the 3.9 amendment
+    // switch on it gets the borrowed identification of the whole selection.
+    // DIA (3.11): a widget merge labels with the picked peptide and shows the list.
+    const dia = ms2Merge && acq === "dia" ? diaFragment(ms2Merge.anchor, shown) : null;
+    const frag = ms2Merge && dia === null ? fragmentView(ms2Merge.anchor, shown) : null;
+    const b = ms2Merge === null ? borrowedFor(sel) : null;
+    pane.show([shown], {
       title: ms2Merge ? ms2TitleFor(ms2Merge.anchor) : `${acq.toUpperCase()}`,
-      subtitle: ms2Merge ? "" : `${sel.length} spectra - merged${ms2SelNote ? ` (${ms2SelNote})` : ""}`,
+      subtitle: ms2Merge
+        ? dia !== null
+          ? dia.text ?? ""
+          : frag === null
+            ? ""
+            : frag.text
+        : `${sel.length} spectra - merged${ms2SelNote ? ` (${ms2SelNote})` : ""}${b === null ? "" : `  ·  ${b.text}`}`,
+      ions: dia !== null ? dia.ions : frag?.ions ?? undefined,
+      fragList: dia?.fragList,
+      strip: b?.strip,
+      warning: b?.warning,
       // a widget merge ignores the overlay setting (it always shows the merged
       // spectrum), so the toggle is only offered for a plain multi-selection
       modeVisible: !ms2Merge,
@@ -410,10 +607,8 @@ export function ms2SelVertices(
   vm: Meta,
   t: WorldTransform,
   target: { mz: number; rt: number },
-  sy: number,
 ): Float32Array {
   const acq = vm.ms2?.acquisition ?? "unknown";
-  const markerTop = 0.25 * HEIGHT * stretchScale(sy);
   const v: number[] = [];
   const corner = (mz: number, rt: number, y = 0): void => {
     v.push(mzToWorld(mz, target.mz, t), y, rtToWorld(rt, target.rt, t));
@@ -447,10 +642,8 @@ export function ms2SelVertices(
     corner(lo, rt1);
     corner(lo, rt1);
     corner(lo, rt);
-    if (Number.isFinite(prec)) {
-      corner(prec, rt, 0);
-      corner(prec, rt, markerTop);
-    }
+    // the precursor's tall orange tick is gone (user, 2026-12-01): the ground box
+    // alone marks the selection; the tick towered over the view at every fragment pick
   }
   return new Float32Array(v);
 }
@@ -478,7 +671,9 @@ export async function pickSpectrumAt(px: number, py: number, shift: boolean): Pr
     viewH: canvas.clientHeight,
   });
   const reach = reachFor(region.rt1 - region.rt0, region.mz1 - region.mz0, acq);
-  const i = nearestSpectrum(m.index, mz, rt, { acquisition: acq, ...reach });
+  const near = nearestSpectrum(m.index, mz, rt, { acquisition: acq, ...reach });
+  // only a marker close to the cursor and distinct from its neighbours: zoomed in far enough to see it
+  const i = clickableSpectrum(m.index, near, acq, mz, [px, py], (gm, gr) => projectData(gm, gr, 0)) ? near : -1;
   if (shift) {
     const at = state.ms2Sel.indexOf(i);
     if (i >= 0 && at < 0) state.ms2Sel = [...state.ms2Sel, i].sort((a, b) => a - b);
@@ -492,9 +687,14 @@ export async function pickSpectrumAt(px: number, py: number, shift: boolean): Pr
     ms2Merge = null;
   }
   ms2SelNote = "";
+  state.fragActive = null; // 3.11: selecting in the 3D view drops the picked peptide
   await paintSelection();
   requestRender();
 }
+
+/** the most spectra a shift-drag box selects (user change 2026-12-01: 50 was
+ * too few for DIA window selection and for wide merges) */
+const BOX_SELECT_MAX = 500;
 
 export function selectBoxOnGround(x0: number, y0: number, x1: number, y1: number): void {
   const m = ms2Data;
@@ -520,11 +720,11 @@ export function selectBoxOnGround(x0: number, y0: number, x1: number, y1: number
     Math.min(...rts),
     Math.max(...rts),
     acq,
-    Number.POSITIVE_INFINITY,
   );
-  ms2SelNote = all.length > 50 ? `50 of ${all.length}` : "";
-  state.ms2Sel = all.slice(0, 50);
+  ms2SelNote = all.length > BOX_SELECT_MAX ? `${BOX_SELECT_MAX} of ${all.length}` : "";
+  state.ms2Sel = all.slice(0, BOX_SELECT_MAX);
   ms2Merge = null;
+  state.fragActive = null; // 3.11: box selection drops the picked peptide
   void paintSelection().then(() => requestRender());
 }
 
@@ -562,6 +762,7 @@ async function showSpectrum(i: number): Promise<void> {
   state.ms2Sel = [i];
   setMergeAnchor(i);
   ms2SelNote = "";
+  state.fragActive = null; // the tap test hook: like a 3D-view selection (3.11)
   await paintSelection();
   applyMs2Pane();
 }
@@ -586,14 +787,14 @@ export function ms2Overlays(
   lastT = t;
   lastVp = vp;
 
-  // MS2 overlays (selection boxes, precursor crosses, DIA window lines) are
+  // MS2 overlays (selection boxes, precursor dots, DIA window lines) are
   // collected here and drawn AFTER the tiles with the depth test off: on the
   // ground they sat under the surface's own zero-intensity floor and were never
   // visible (user check 2026-11-18), and a precursor is usually under a peak.
   const ms2Overlay: Ms2Overlay[] = [];
-  // MS2 view 1.4: ground boxes + precursor markers for the selection.
+  // MS2 view 1.4: ground boxes for the selection.
   if (state.ms2Avail && ms2Data && state.ms2Sel.length) {
-    const verts = ms2SelVertices(ms2Data.index, state.ms2Sel, vm, t, state.target, state.ui.sy);
+    const verts = ms2SelVertices(ms2Data.index, state.ms2Sel, vm, t, state.target);
     if (verts.length > 0) {
       ms2Overlay.push({ verts, rgb: parseHex(HIGHLIGHT), alpha: 0.95 });
     }
@@ -671,6 +872,7 @@ export function ms2Overlays(
         }
         const tThin = performance.now();
         ms2ThinRows = thinToTarget(ix0, region, pr, cw, ch, ms2Tree!).rows;
+        ms2Shown = uncrowded(ms2ThinRows.length, visibleMs2Count(ix0, region));
         lastMs2ThinMs = performance.now() - tThin;
         ms2ThinIndex = ix0;
         requestRender();
@@ -718,7 +920,8 @@ export function ms2Overlays(
           put(mz + dw, rt); put(mz, rt + dt);
           put(mz, rt + dt); put(mz - dw, rt);
         }
-        ms2Overlay.push({ verts: verts.subarray(0, o), rgb: parseHex(HIGHLIGHT), alpha: 0.95 * ms2DotAlpha });
+        // not drawn while crowded (zoomed out): see uncrowded
+        if (ms2Shown) ms2Overlay.push({ verts: verts.subarray(0, o), rgb: parseHex(HIGHLIGHT), alpha: 0.95 * ms2DotAlpha });
       }
     } else if (acq === "dia") {
       // The M2WN table is the window list; draw the edges of every window that
@@ -762,6 +965,18 @@ export function installMs2TestHooks(): void {
     ms2SelNote = "";
     return paintSelection();
   };
+  window.lcmsMs2FragmentLabels = (): { text: string; x: number; color: string; peak: number }[] => paneHandle?.debugIonLabels() ?? [];
+  // the DIA peptide list as last drawn (3.11, e2e)
+  window.lcmsMs2FragList = () =>
+    lastFragList.map((e) => ({
+      label: e.ann.label,
+      charge: e.ann.charge ?? 0,
+      ions: e.ions,
+      share: e.share,
+      active: state.fragActive !== null && state.fragActive.ann === e.ann,
+    }));
+  window.lcmsFragActive = () => (state.fragActive === null ? null : { label: state.fragActive.ann.label, how: state.fragActive.how });
+  window.lcmsRecentPicks = () => recentPickLabels(); // main-view recent list (user 2026-12-02)
   window.lcmsMs2Ids = () => {
     // e2e: up to 100 (spectrum_index, native ID) pairs, sampled evenly
     const all = [...ms2IdBySpecIdx.entries()];
@@ -772,7 +987,7 @@ export function installMs2TestHooks(): void {
   };
   window.lcmsMs2Dots = () => lastMs2DotCount;
   // marker fade state (e2e/debug): moving flag, alpha, last per-frame shift in px
-  (window as unknown as { lcmsMs2Fade: () => object }).lcmsMs2Fade = () => ({ moved: ms2Moved, alpha: ms2DotAlpha, shift: ms2LastShift, sinceMove: performance.now() - ms2LastMoveAt });
+  (window as unknown as { lcmsMs2Fade: () => object }).lcmsMs2Fade = () => ({ moved: ms2Moved, alpha: ms2DotAlpha, shown: ms2Shown, shift: ms2LastShift, sinceMove: performance.now() - ms2LastMoveAt });
   window.lcmsMs2DotsProbe = () => {
     const f = state.file;
     if (!f || !ms2Data || !lastT || !lastVp) return null;

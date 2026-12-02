@@ -151,21 +151,44 @@ export function shownEntryCount(set: AnnotationSet, merge: boolean): number {
 }
 
 /**
- * The annotations to draw: the best `limit` shown entries (limit capped at MAX_SHOWN),
- * one annotation each, best first. Cached until `shown`, `merge` or `limit` change.
+ * The annotations to draw: `forced` indices first (shown ones only - recent picks,
+ * user 2026-12-02), then the best `limit` shown entries (limit capped at MAX_SHOWN;
+ * `forced` adds on top of the limit), one annotation each, best first. In merge mode a
+ * forced row is drawn at its group's shown lead. Cached until `shown`, `merge`,
+ * `limit` or `forced` change.
  */
-export function drawList(set: AnnotationSet, merge: boolean, limit: number): number[] {
+export function drawList(set: AnnotationSet, merge: boolean, limit: number, forced: readonly number[] = []): number[] {
   const lim = Math.max(0, Math.min(MAX_SHOWN, Math.floor(limit)));
-  const key = `${set.version},${merge ? 1 : 0},${lim}`;
+  const key = `${set.version},${merge ? 1 : 0},${lim},${forced.join(",")}`;
   if (set.drawCache && set.drawCache.key === key) return set.drawCache.result;
+  // Forced rows (recent picks, user 2026-12-02) go first: they are shown as annotations
+  // whatever the "show best" slider says, and the list being best-first means they keep
+  // their labels when the two groups crowd each other out.
   const out: number[] = [];
+  const taken = new Set<number>();
+  for (const i of forced) {
+    if (set.shown[i] !== 1) continue; // never resurrect what the user hid
+    const lead = merge ? set.groups[set.groupOf[i]].find((m) => set.shown[m] === 1) ?? -1 : i;
+    if (lead >= 0 && !taken.has(lead)) {
+      taken.add(lead);
+      out.push(lead);
+    }
+  }
+  const fromForced = out.length;
   if (lim > 0) {
     if (!merge) {
-      for (let i = 0; i < set.list.length && out.length < lim; i++) if (set.shown[i] === 1) out.push(i);
+      for (let i = 0; i < set.list.length && out.length < lim + fromForced; i++)
+        if (set.shown[i] === 1 && !taken.has(i)) {
+          taken.add(i);
+          out.push(i);
+        }
     } else {
-      for (let g = 0; g < set.groups.length && out.length < lim; g++) {
+      for (let g = 0; g < set.groups.length && out.length < lim + fromForced; g++) {
         const lead = set.groups[g].find((i) => set.shown[i] === 1);
-        if (lead !== undefined) out.push(lead);
+        if (lead !== undefined && !taken.has(lead)) {
+          taken.add(lead);
+          out.push(lead);
+        }
       }
     }
   }

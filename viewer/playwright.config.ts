@@ -31,9 +31,5 @@ export default defineConfig({
     url: "http://localhost:5173",
     reuseExistingServer: true,
     timeout: 180_000,
-  // one browser at a time: deep-zoom e2e tests saturate the headless swiftshader
-  // GPU process on this VM and starve each other when run in parallel
-  workers: 1,
-  fullyParallel: false,
   },
 });

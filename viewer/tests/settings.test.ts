@@ -124,7 +124,7 @@ test("subscribe fires on save and can be unsubscribed", () => {
 test("render distance: automatic is short on touch screens (with a draw limit), medium elsewhere", async () => {
   const { renderDistanceOf, DEFAULT_SETTINGS: D } = await import("../src/ui/settings.ts");
   expect(D.renderDistance).toBe("auto");
-  expect(renderDistanceOf("auto", true)).toEqual({ detail: 3, draw: 8 });
+  expect(renderDistanceOf("auto", true)).toEqual({ detail: 4, draw: 8 });
   expect(renderDistanceOf("auto", false)).toEqual({ detail: 6, draw: Infinity });
   expect(renderDistanceOf("full", true)).toEqual({ detail: Infinity, draw: Infinity });
 });

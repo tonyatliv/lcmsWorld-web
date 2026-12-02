@@ -15,6 +15,28 @@ Accepted files (any may be gzip-compressed, `.gz`):
 - **mzTab** (PSM section, else the peptide section); RT in seconds.
 - **mzIdentML** (`.mzid`): the rank-1 identification of each spectrum; decoys, items with
   `passThreshold="false"` and spectra without a retention time are skipped.
+- **DIA-NN reports** (`.tsv`; recognised by their header columns, not the name):
+  - Rows with `Q.Value` above 0.01 are dropped; if the report has a `Channel.Q.Value`
+    column, rows above 0.01 in that are dropped too; rows with `Decoy = 1` are dropped.
+  - In a multi-run report only the rows whose `Run` names the open file are loaded
+    (case-insensitive); the other runs' rows are counted in the notice. If nothing
+    matches and the report holds a single run, that run is used with a warning; if
+    nothing matches and there are several runs, nothing is loaded and the notice lists
+    the run names.
+  - Each row is placed by m/z and retention time (`RT`, with `RT.Start`/`RT.Stop` as the
+    elution limits); the score is `CScore`. Report rows carry no spectrum ID.
+  - DIA-NN 1.8 has no precursor m/z column, so the m/z is computed from the sequence and
+    the modification masses (the load notice says so).
+  - SILAC channel modifications (`SILAC-K-M`, `SILAC-R-H`, …) use DIA-NN's standard L/M/H
+    channel masses; the notice says this was assumed. A modification name with no known
+    mass cannot give an m/z: those rows are skipped and counted in the notice.
+  - Reports are read as a stream, so a several-gigabyte report loads with the interface
+    still responsive and a progress notice every 100 MB; loading by hand has no size
+    limit. Automatic companion loading keeps its 512 MB limit, and when a hand-loaded
+    report is kept next to a stored `.lcms`, only the header and this run's kept rows
+    are stored, not the whole report.
+  - `.parquet` reports are not supported (that would need a Parquet reader): export a
+    `.tsv` report from DIA-NN.
 
 Loading: **Annotations > Load annotations…** with a file open, or drag the identification
 file onto the viewer. A link can open both at once:
@@ -38,6 +60,9 @@ default 50), **Merge same idents** (annotations with the same peptide label beco
 entry, drawn once at its best-scoring member), **Show all** / **Hide all**, and the
 **Annotation panel**. On loading, annotations outside the file's m/z and time range are
 dropped and the rest are sorted best first; each has a *shown* flag, all shown at first.
+Peptides you select through the DIA fragment pane (drop-down entry, clicked label,
+panel row) are drawn beside that set, whatever **Show best** says — the last 25 of
+them, heading the list so they keep their labels ([the MS2 pane](ms2-pane.md)).
 
 The **Annotation panel** (Annotations > Annotation panel) has a filter box matching (case
 insensitively) anywhere in the label or the protein accession; text made only of letters

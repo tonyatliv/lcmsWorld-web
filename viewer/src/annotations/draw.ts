@@ -22,6 +22,10 @@ export interface AnnDeps {
   makeProjector: () => Proj | null;
   makeSurfaceTop: () => TopFn | null;
   flyTo: (a: Annotation) => void;
+  /** the peptides picked in the fragment drop-down (user 2026-12-02): drawn as
+   * annotations beside the best-`limit` set; recentVersion bumping repaints */
+  recentPicks: () => Annotation[];
+  recentVersion: () => number;
 }
 
 let annCharW: number | null = null; // cached width of one monospace character at 11px
@@ -29,6 +33,8 @@ let annCharW: number | null = null; // cached width of one monospace character a
 /** N3: reuse the overlay DOM elements instead of rebuilding them every frame. */
 const annPool: { dot: HTMLDivElement; stem: HTMLDivElement; lab: HTMLDivElement; ann: Annotation | null }[] = [];
 let annKey = "";
+/** the canvas a wheel over a label is passed on to (set by each drawAnnotations call) */
+let wheelTarget: HTMLCanvasElement | null = null;
 
 /** N3: force the next drawAnnotations() to repaint (cache key stale). */
 export function invalidateAnnotations(): void {
@@ -44,10 +50,15 @@ function hideAnnPool(): void {
   }
 }
 
+/** recent picks resolved to indices of the set/version they were computed for
+ * (reference identity in the sorted list; ≤ 25 rows, done only on a cache miss) */
+let forcedCache: { key: string; idx: number[] } | null = null;
+
 /** M3: rebuild the DOM overlay of annotation dots, stems and labels. */
 export function drawAnnotations(d: AnnDeps): void {
   const el = document.querySelector<HTMLElement>("#annotations");
   if (!el) return;
+  wheelTarget = d.canvas;
   const a = d.annotations;
   if (!d.hasFile || !a || !settings().showAnnotations) {
     hideAnnPool();
@@ -64,6 +75,7 @@ export function drawAnnotations(d: AnnDeps): void {
     d.canvas?.clientWidth ?? 0,
     d.canvas?.clientHeight ?? 0,
     d.residentTiles, // label heights change as tiles arrive
+    d.recentVersion(), // a new pick adds a forced annotation (user 2026-12-02)
   ].join("|");
   if (key === annKey) return;
   annKey = key;
@@ -74,7 +86,16 @@ export function drawAnnotations(d: AnnDeps): void {
     annCharW = ctx.measureText("M").width;
   }
   const charW = annCharW;
-  const idx = drawList(a.set, s.mergeIdents, s.annotationLabels);
+  const fkey = `${a.set.version}|${d.recentVersion()}`;
+  if (!forcedCache || forcedCache.key !== fkey) {
+    const fi: number[] = [];
+    for (const p of d.recentPicks()) {
+      const i = a.set.list.indexOf(p);
+      if (i >= 0) fi.push(i);
+    }
+    forcedCache = { key: fkey, idx: fi };
+  }
+  const idx = drawList(a.set, s.mergeIdents, s.annotationLabels, forcedCache.idx);
   const drawn = idx.map((i) => a.set.list[i]);
   const proj = d.makeProjector();
   const top = d.makeSurfaceTop();
@@ -83,6 +104,7 @@ export function drawAnnotations(d: AnnDeps): void {
     annKey = "";
     return;
   }
+  const prio = new Set(forcedCache.idx.map((i) => a.set.list[i]));
   const placed = layoutLabels({
     annotations: drawn,
     filter: "", // the filter no longer affects drawing (N3)
@@ -92,6 +114,7 @@ export function drawAnnotations(d: AnnDeps): void {
     projectGround: (mz, rt) => proj(mz, rt, 0),
     projectTop: (mz, rt) => proj(mz, rt, top?.(mz, rt) ?? 0),
     textWidth: (str) => str.length * charW,
+    priority: (ann) => prio.has(ann), // recent picks head the placement and keep their dot
   });
   for (let k = 0; k < placed.length; k++) {
     const p = placed[k];
@@ -110,6 +133,16 @@ export function drawAnnotations(d: AnnDeps): void {
       lab.addEventListener("click", () => {
         if (entry.ann) d.flyTo(entry.ann);
       });
+      // Labels take pointer events (for the click), so a wheel over one never reached
+      // the canvas: pass it on, so zoom and Ctrl/Shift stretch work over labels too.
+      lab.addEventListener(
+        "wheel",
+        (ev) => {
+          ev.preventDefault(); // no page scroll / browser zoom
+          wheelTarget?.dispatchEvent(new WheelEvent("wheel", ev));
+        },
+        { passive: false },
+      );
     }
     const annotation = drawn[p.index];
     entry.dot.style.left = `${p.x}px`;
@@ -135,7 +168,7 @@ export function drawAnnotations(d: AnnDeps): void {
     }
     entry.dot.style.display = "";
     entry.stem.style.display = "";
-    entry.lab.style.display = "";
+    entry.lab.style.display = p.labelShown === false ? "none" : "";
   }
   for (let k = placed.length; k < annPool.length; k++) {
     const e = annPool[k];

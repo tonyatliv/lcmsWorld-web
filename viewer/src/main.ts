@@ -25,6 +25,8 @@ import { GridRenderer, tOf } from "./render/GridRenderer.ts";
 import { rampBase } from "./render/rampData.ts";
 import { FRAG_COMMON, lighting, LIGHT_HEIGHT, LIGHTING_CONFIG } from "./render/shaders.ts";
 import { GridLinesRenderer } from "./render/gridlines.ts";
+import { DepthPicker } from "./render/depthPick.ts";
+import { PICK_WINDOW } from "./pick/depth.ts";
 import { createOrientationMarker } from "./ui/orientation.ts";
 import { createWebGL2, linkProgram, ShaderError } from "./render/gl.ts";
 import { type CacheEntry } from "./tiles/Cache.ts";
@@ -49,6 +51,7 @@ import {
   flyTo,
 } from "./app/annotations.ts";
 import { applyMs2Pane, applyPanelVisibility, attachMs2Pane, changeMerge, installMs2TestHooks, ms2Overlays, ms2PanelInfo, pickSpectrumAt, selectBoxOnGround, stepMs2Selection } from "./app/ms2pane.ts";
+import { attachRecentPicks, recentPicks, recentVersion } from "./app/recents.ts";
 import { app, bannerEl, canvas, requestRender, renderDistance, setRenderFn, showBanner, state, touchScreen, viewMeta, type GpuResources } from "./app/state.ts";
 
 const fileInput = document.querySelector<HTMLInputElement>("#file");
@@ -288,6 +291,18 @@ let lastAxesLayout: AxesLayout | null = null;
 /** the last layoutAxes input, as one copyable JSON line in Diagnostics (to reproduce axis layouts) */
 let lastAxesView = "";
 let lastInfoAt = 0;
+/** the view (viewSig) at the last cursor pick */
+let lastPickSig = "";
+
+/** Everything that moves the drawn surface on screen: camera, target, drawn tiles, scales. */
+function viewSig(): string {
+  return [
+    state.camera.azimuth, state.camera.elevation, state.camera.distance,
+    state.target.mz, state.target.rt, state.lastDraw.length,
+    state.ui.gain, state.ui.clampN, state.ui.mode, state.ui.sy, state.ui.sx, state.ui.sz,
+    state.ui.zeroGap,
+  ].join(",");
+}
 
 function initGpu(): GpuResources | null {
   if (!canvas) return null;
@@ -329,6 +344,7 @@ function initGpu(): GpuResources | null {
     vbo,
     uVP: gl.getUniformLocation(program, "uVP")!,
     uColor: gl.getUniformLocation(program, "uColor")!,
+    picker: new DepthPicker(gl, PICK_WINDOW),
   };
 }
 
@@ -398,6 +414,8 @@ function annotationDeps() {
     makeProjector,
     makeSurfaceTop,
     flyTo,
+    recentPicks,
+    recentVersion,
   };
 }
 
@@ -419,6 +437,17 @@ function render(): void {
   if (canvas.width !== w || canvas.height !== hh) {
     canvas.width = w;
     canvas.height = hh;
+  }
+  // Cursor pick first, before this frame is queued: its read then waits only for the small
+  // pick pass, not for this frame (app/pick.ts). It draws the previous frame's tiles from
+  // the current camera. (No pick while flying: the view moves every frame, nobody points.)
+  if (state.hover && !flight) {
+    const ps = viewSig();
+    if (state.pickDirty || ps !== lastPickSig) {
+      state.pick = doPick(state.hover.x, state.hover.y);
+      state.pickDirty = false;
+      lastPickSig = ps;
+    }
   }
   const gl = gpu.gl;
   gl.viewport(0, 0, w, hh);
@@ -649,12 +678,7 @@ function render(): void {
   }
   flight?.draw(vp);
 
-  const sig = [
-    state.camera.azimuth, state.camera.elevation, state.camera.distance,
-    state.target.mz, state.target.rt, state.lastDraw.length,
-    state.ui.gain, state.ui.clampN, state.ui.mode, state.ui.sy, state.ui.sx, state.ui.sz,
-    state.ui.zeroGap,
-  ].join(",");
+  const sig = viewSig();
   const viewChanged = sig !== state.camSig;
   state.camSig = sig;
   if (app.orientMarker && settings().showOrientation) {
@@ -662,11 +686,6 @@ function render(): void {
   }
   // camera moves are persisted per file (S12 step 4); not while flying (the view is restored on exit)
   if (viewChanged && !flight) scheduleSave();
-  // (no cursor pick while flying: the view moves every frame and nobody is pointing)
-  if (state.hover && (state.pickDirty || viewChanged) && !flight) {
-    state.pick = doPick(state.hover.x, state.hover.y);
-    state.pickDirty = false;
-  }
   // F3: information panel tracks file / cursor / view / diagnostics (4 times a second while flying)
   if (!flight || renderT0 - lastInfoAt > 250) {
     lastInfoAt = renderT0;
@@ -878,6 +897,9 @@ function boot(): void {
   loadSettings();
   applyTheme();
   attachMs2Pane();
+  // the re-pick drop-down for IDs picked in the fragment pane (the picks themselves
+  // draw as annotations, fed to drawAnnotations() through recentPicks/recentVersion)
+  attachRecentPicks({ onPick: (a) => flyTo(a, "recent") });
   subscribe(() => {
     applyTheme();
     applyPanelVisibility();

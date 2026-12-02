@@ -171,6 +171,8 @@ export function startFlight(host: FlightHost): FlightHooks {
   let camIdx = 0;
   let mode: "fly" | "crashed" = "fly";
   let crashT = 0;
+  /** ring game: seconds left in which contacts settle the craft instead of crashing it */
+  let safeT = 0;
   let paused = false;
   let lastMs = 0;
   let clock = 0; // simulated seconds, for light flashes
@@ -686,6 +688,7 @@ export function startFlight(host: FlightHost): FlightHooks {
       camYaw = yaw;
       history.length = 0;
       mode = "fly";
+      safeT = GAME.safeStart;
       return;
     }
     const back = afterCrash ? history[Math.max(0, history.length - 9)] : undefined;
@@ -891,6 +894,7 @@ export function startFlight(host: FlightHost): FlightHooks {
     debris.length = 0;
     wreck = null;
     history.length = 0;
+    safeT = GAME.safeStart; // the countdown flies too: no crash from the start position
     say(`Level ${level}\n${spec.rings} rings, ${levelTime(level)} s`, GAME.countdown - 0.2);
   }
 
@@ -950,6 +954,7 @@ export function startFlight(host: FlightHost): FlightHooks {
       if (g.phaseT >= GAME.countdown) {
         g.phase = "play";
         g.phaseT = 0;
+        safeT = GAME.safeStart;
         say("GO!", 0.8);
         audio?.count(true);
       }
@@ -1349,6 +1354,7 @@ export function startFlight(host: FlightHost): FlightHooks {
         body.y = ceiling;
         if (body.vy > 0) body.vy = 0;
       }
+      if (safeT > 0) safeT = Math.max(0, safeT - dt);
       if (!last) {
         // not the frame's last step: only the bookkeeping that is per step
         stats.time += dt;
@@ -1386,6 +1392,10 @@ export function startFlight(host: FlightHost): FlightHooks {
           body.grounded = true;
           if (body.vy < 0) body.vy = 0;
           if (body.craft === "plane") body.pitch = Math.max(body.pitch, 0);
+        } else if (game && safeT > 0) {
+          // GAME.safeStart: no crash just after a start or respawn; stand on what was hit
+          body.y += Math.max(0, ct.gearPen);
+          if (body.vy < 0) body.vy = 0;
         } else {
           crash(ct);
         }
