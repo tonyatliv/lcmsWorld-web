@@ -421,10 +421,21 @@ function viewItems(actions: MenuActions): MenuItem[] {
   ];
 }
 
-/** N4: the top-level Annotations menu (replaces the M4 File items and View submenu). */
-function annotationItems(actions: MenuActions): MenuItem[] {
+/** N4: the top-level Annotations menu (replaces the M4 File items and View submenu).
+ * `embed` (PLAN_EMBED 3.2) drops the items that load files: an embedded copy gets its
+ * identifications from the host. */
+function annotationItems(actions: MenuActions, embed: boolean): MenuItem[] {
   return [
-    { kind: "action", label: "Load annotations\u2026", run: () => actions.openAnnotationPicker(), enabled: () => state.file !== null },
+    ...(embed
+      ? []
+      : [
+          {
+            kind: "action" as const,
+            label: "Load annotations\u2026",
+            run: () => actions.openAnnotationPicker(),
+            enabled: () => state.file !== null,
+          },
+        ]),
     {
       kind: "action",
       label: "Clear annotations",
@@ -461,7 +472,16 @@ function annotationItems(actions: MenuActions): MenuItem[] {
         actions.annotationPanelRefresh();
       },
     },
-    { kind: "check", label: "Load matching annotation files", get: () => settings().autoAnnotations, set: setting("autoAnnotations") },
+    ...(embed
+      ? []
+      : [
+          {
+            kind: "check" as const,
+            label: "Load matching annotation files",
+            get: () => settings().autoAnnotations,
+            set: setting("autoAnnotations"),
+          },
+        ]),
     { kind: "separator" },
     {
       kind: "action",
@@ -500,7 +520,7 @@ function annotationItems(actions: MenuActions): MenuItem[] {
   ];
 }
 
-function helpItems(actions: MenuActions): MenuItem[] {
+function helpItems(actions: MenuActions, embed: boolean): MenuItem[] {
   return [
     {
       kind: "action",
@@ -532,8 +552,12 @@ function helpItems(actions: MenuActions): MenuItem[] {
         const pre = document.createElement("pre");
         pre.textContent =
           "lcmsWorld viewer\nA browser viewer for LC-MS data in the .lcms format.\n" +
-          "Drop an mzML file to convert it in the tab, or a .lcms file to open it.\n" +
-          "Files convert in your browser and stay on your machine.\n\n" +
+          (embed
+            ? "This copy runs inside another application: it opens no files of its own;\n" +
+              "the host chooses the data and the identifications.\n"
+            : "Drop an mzML file to convert it in the tab, or a .lcms file to open it.\n" +
+              "Files convert in your browser and stay on your machine.\n") +
+          "\n" +
           `Version: ${buildLabel()}` +
           actions.plugins().map((p) => `\n\n${p.name}: ${p.about}`).join("");
         showDialog("About lcmsWorld", pre);
@@ -551,16 +575,20 @@ function helpItems(actions: MenuActions): MenuItem[] {
   ];
 }
 
-export function wireMenus(actions: MenuActions): void {
+/** `embed` (PLAN_EMBED 3.2): the embedded menu bar. The File menu and the items that
+ * open, build, store or load a file are gone (the host does all of that); Plugins is
+ * absent anyway because plugins are never loaded in embedded mode. The item builders
+ * re-run on every open, so main.ts calling this again rebuilds the bar. */
+export function wireMenus(actions: MenuActions, embed = false): void {
   const menuRoot = document.querySelector<HTMLElement>("#menubar");
   if (!menuRoot) return;
   buildMenuBar(menuRoot, [
-    { label: "File", items: () => fileItems(actions) },
+    ...(embed ? [] : [{ label: "File", items: () => fileItems(actions) }]),
     { label: "View", items: () => viewItems(actions) },
-    { label: "Annotations", items: () => annotationItems(actions) },
+    { label: "Annotations", items: () => annotationItems(actions, embed) },
     // only when the server lists at least one valid plugin
     ...(actions.plugins().length ? [{ label: "Plugins", items: actions.pluginItems }] : []),
-    { label: "Help", items: () => helpItems(actions) },
+    { label: "Help", items: () => helpItems(actions, embed) },
   ]);
   // the favicon doubles as the product mark: small and quiet, at the bar's edge
   const brand = document.createElement("img");

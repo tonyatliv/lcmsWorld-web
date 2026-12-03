@@ -23,7 +23,16 @@ function keyFor(fileName: string): string {
   return `lcmsworld.view.${fileName}`;
 }
 
+// PLAN_EMBED 3.2: per-file view persistence is off in embedded mode (the host owns the
+// view); the embed chunk calls setViewStoreEnabled(false) at install. Standalone never
+// touches this, so behaviour is unchanged there.
+let viewStoreEnabled = true;
+export function setViewStoreEnabled(on: boolean): void {
+  viewStoreEnabled = on;
+}
+
 export function loadView(fileName: string): SavedView | null {
+  if (!viewStoreEnabled) return null;
   try {
     const raw = localStorage.getItem(keyFor(fileName));
     if (!raw) return null;

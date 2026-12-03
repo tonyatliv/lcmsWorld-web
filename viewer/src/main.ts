@@ -6,9 +6,10 @@ import {
   type Pose,
 } from "./camera/link.ts";
 import { layoutAxes, renderAxesDom, type AxesLayout } from "./ui/axes.ts";
+import { MAX_DISTANCE, MIN_DISTANCE } from "./camera/OrbitCamera.ts";
 import { saveView } from "./ui/store.ts";
 import type { FlightHooks } from "./flight/types.ts";
-import { loadSettings, setting, settings, subscribe, resolutionOf } from "./ui/settings.ts";
+import { loadSettings, saveSettings, setting, settings, subscribe, resolutionOf, type AppSettings } from "./ui/settings.ts";
 import {
   applyTheme,
   groundOutlineColor,
@@ -33,7 +34,8 @@ import { type CacheEntry } from "./tiles/Cache.ts";
 import { TileLoader } from "./tiles/Loader.ts";
 import { heightAt } from "./pick/surface.ts";
 import { select } from "./tiles/Selector.ts";
-import { drawAnnotations } from "./annotations/draw.ts";
+import { drawAnnotations, invalidateAnnotations } from "./annotations/draw.ts";
+import { setShown, showOnly } from "./annotations/selection.ts";
 import { groundQuad, groundCorners, drawGrid, drawWire } from "./render/scene.ts";
 import type { FetchReply } from "./workers/tileWorker.ts";
 import { installTestHooks } from "./app/testHooks.ts";
@@ -50,9 +52,13 @@ import {
   removeStoredCompanions,
   flyTo,
 } from "./app/annotations.ts";
-import { applyMs2Pane, applyPanelVisibility, attachMs2Pane, changeMerge, installMs2TestHooks, ms2Overlays, ms2PanelInfo, pickSpectrumAt, selectBoxOnGround, stepMs2Selection } from "./app/ms2pane.ts";
-import { attachRecentPicks, recentPicks, recentVersion } from "./app/recents.ts";
-import { app, bannerEl, canvas, requestRender, renderDistance, setRenderFn, showBanner, state, touchScreen, viewMeta, type GpuResources } from "./app/state.ts";
+import { applyMs2Pane, applyPanelVisibility, attachMs2Pane, changeMerge, installMs2TestHooks, ms2HasRow, ms2Overlays, ms2PanelInfo, ms2RowForNativeId, pickSpectrumAt, refreshMs2Pane, selectAnnotationSpectrum, selectBoxOnGround, stepMs2Selection } from "./app/ms2pane.ts";
+import { attachRecentPicks, clearRecentPicks, recentPicks, recentVersion } from "./app/recents.ts";
+import { app, bannerEl, canvas, embed, requestRender, renderDistance, setRenderFn, showBanner, state, touchScreen, viewMeta, type GpuResources } from "./app/state.ts";
+import type { Annotation } from "./annotations/parse.ts";
+// PLAN_EMBED 3.1: a type-only import (erased at build, like the FlightHooks above).
+// The chunk itself is fetched by a dynamic import in boot(), only with ?embed=1.
+import type { EmbedDeps } from "./embed/index.ts";
 
 const fileInput = document.querySelector<HTMLInputElement>("#file");
 const annInput = document.querySelector<HTMLInputElement>("#annotation-input");
@@ -413,7 +419,12 @@ function annotationDeps() {
     canvas,
     makeProjector,
     makeSurfaceTop,
-    flyTo,
+    // PLAN_EMBED 3.3: a label click is a user choice; the hook is on this call site
+    // (not in flyTo), so a host-driven fly (E5 `select`) does not echo back.
+    flyTo: (a: Annotation) => {
+      embed.hooks?.annotationClicked(a);
+      flyTo(a, "label");
+    },
     recentPicks,
     recentVersion,
   };
@@ -681,6 +692,7 @@ function render(): void {
   const sig = viewSig();
   const viewChanged = sig !== state.camSig;
   state.camSig = sig;
+  if (viewChanged) embed.hooks?.viewChanged(); // PLAN_EMBED 3.3 (the chunk throttles it)
   if (app.orientMarker && settings().showOrientation) {
     app.orientMarker.draw(state.camera.azimuth, state.camera.elevation, inkColor(settings().background));
   }
@@ -788,7 +800,15 @@ function cameraHooks() {
       return r ? { mz: r.mz, rt: r.rt } : null;
     },
     // MS2 view 1.8: click picks the nearest spectrum; Shift+drag selects a box
-    onClick: (px: number, py: number, shift: boolean) => void pickSpectrumAt(px, py, shift),
+    onClick: (px: number, py: number, shift: boolean) => {
+      // PLAN_EMBED 3.3: an embedded copy also reports the point under the click
+      // (the pick runs only when a host is listening; standalone is unchanged).
+      if (embed.hooks !== null) {
+        const r = doPick(px, py);
+        if (r !== null) embed.hooks.pointPicked(r);
+      }
+      void pickSpectrumAt(px, py, shift);
+    },
     onBoxSelect: (x0: number, y0: number, x1: number, y1: number) =>
       selectBoxOnGround(x0, y0, x1, y1),
     adjustStretch: (axis, delta) => {
@@ -804,38 +824,44 @@ function cameraHooks() {
 }
 
 function wireUi(): void {
-  fileInput?.addEventListener("change", () => {
-    const f = fileInput.files?.[0];
-    if (f) pluginUi.acceptFile(f);
-    fileInput.value = ""; // allow re-opening the same file
-  });
-  annInput?.addEventListener("change", () => {
-    const f = annInput.files?.[0];
-    if (f) loadAnnotationFile(f);
-    annInput.value = ""; // allow re-loading the same file
-  });
-  document.querySelector("#landing-open")?.addEventListener("click", () => fileInput?.click());
-  document.addEventListener("dragover", (e) => e.preventDefault());
-  document.addEventListener("drop", (e) => {
-    e.preventDefault();
-    const f = e.dataTransfer?.files[0];
-    if (!f) return;
-    // M2: with a file open, identification files load as annotations
-    if (state.file && /\.(csv|tsv|txt|mztab|mzid)(\.gz)?$/i.test(f.name)) {
-      loadAnnotationFile(f);
-      return;
-    }
-    pluginUi.acceptFile(f);
-  });
-  // F2: Ctrl+O opens the file picker (skip while typing in a field)
+  // PLAN_EMBED 3.2: an embedded copy opens nothing by hand, so none of this is wired.
+  // The check is on the hook seam itself (install() ran before wireUi()).
+  if (embed.hooks === null) {
+    fileInput?.addEventListener("change", () => {
+      const f = fileInput.files?.[0];
+      if (f) pluginUi.acceptFile(f);
+      fileInput.value = ""; // allow re-opening the same file
+    });
+    annInput?.addEventListener("change", () => {
+      const f = annInput.files?.[0];
+      if (f) loadAnnotationFile(f);
+      annInput.value = ""; // allow re-loading the same file
+    });
+    document.querySelector("#landing-open")?.addEventListener("click", () => fileInput?.click());
+    document.addEventListener("dragover", (e) => e.preventDefault());
+    document.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const f = e.dataTransfer?.files[0];
+      if (!f) return;
+      // M2: with a file open, identification files load as annotations
+      if (state.file && /\.(csv|tsv|txt|mztab|mzid)(\.gz)?$/i.test(f.name)) {
+        loadAnnotationFile(f);
+        return;
+      }
+      pluginUi.acceptFile(f);
+    });
+  }
+  // F2: Ctrl+O opens the file picker (skip while typing in a field). One listener for
+  // all keys so the field guard and the order of checks below are exactly as before.
   window.addEventListener("keydown", (e) => {
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+    const embedded = embed.hooks !== null; // PLAN_EMBED 3.2: no picker, no flight words
+    if (!embedded && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
       e.preventDefault();
       fileInput?.click();
     }
-    if (e.key.length === 1) {
+    if (!embedded && e.key.length === 1) {
       secretKeys = (secretKeys + e.key.toLowerCase()).slice(-32);
       if (secretKeys.endsWith("flyby")) startFlight();
       pluginUi.checkUnlockWords(secretKeys);
@@ -891,7 +917,92 @@ function wireUi(): void {
   }
 }
 
-function boot(): void {
+/** PLAN_EMBED: what the embed chunk gets from here (EmbedDeps, 3.3): the host's `open`
+ * opens silently so the reason reaches the `reply` (3.5), never a banner. */
+/** PLAN_EMBED 3.8: aim/fit a pose from the host. The eased branch mirrors flyTo (set
+ * the wheel target and let stepZoom ease it); the instant branch is applyCamPose. The
+ * target is clamped into the file like every other move. */
+function navTo(p: Pose, animate: boolean): void {
+  const vm = viewMeta();
+  const t = makeTransform(vm, state.ui.sx, state.ui.sz);
+  const c = clampTarget(p.mz, p.rt, vm);
+  state.target = { mz: c.mz, rt: c.rt };
+  const world = p.dMz * t.kx * t.sx;
+  state.camera.setAzimuth(p.az);
+  state.camera.setElevation(p.el);
+  if (animate) {
+    state.camera.distanceTarget = Math.max(MIN_DISTANCE, Math.min(world, MAX_DISTANCE));
+  } else {
+    state.camera.setDistance(world); // setDistance clamps to [MIN, MAX]
+  }
+  requestRender();
+}
+
+function embedDeps(): EmbedDeps {
+  return {
+    showFile: (source, label, silent) => showFile(source, label, null, { silent }),
+    closeFile,
+    requestRender,
+    resetView,
+    camPose,
+    navTo,
+    setMs2Pane: (open) => {
+      saveSettings({ ...settings(), ms2Pane: open }); // the embed key (3.2)
+      applyMs2Pane();
+    },
+    setAnnotationPanel: (open) => {
+      if (open) annPanel.open();
+      else annPanel.close();
+    },
+    // PLAN_EMBED 3.7: the housekeeping the file loader does when a new set lands
+    annotationsReplaced: () => {
+      state.fragActive = null; // 3.11: a peptide of the previous set must not label the next
+      clearRecentPicks(); // recent picks identify rows of the set they came from
+      app.infoRefresh?.();
+      annotationPanelRefresh();
+      refreshMs2Pane(); // (3.6/3.7) a spectrum may now carry an identification and labels
+    },
+    // PLAN_EMBED 3.5 `select`: identical to a label click minus the echo (3.3)
+    selectAnnotation: (a) => flyTo(a),
+    // PLAN_EMBED 3.5 `selectSpectrum`: as today's selectAnnotationSpectrum, by row or ID
+    selectSpectrum: async (sel) => {
+      const row = "row" in sel ? (ms2HasRow(sel.row) ? sel.row : null) : ms2RowForNativeId(sel.nativeId);
+      if (row === null) return null;
+      void selectAnnotationSpectrum(row);
+      return row;
+    },
+    // PLAN_EMBED 3.5 `settings`: the same save path as the menu items, under the
+    // embed key; the panel reflects the label cap and the merge checkbox
+    applyEmbedSettings: (partial: Partial<AppSettings>) => {
+      saveSettings({ ...settings(), ...partial });
+      annotationPanelRefresh();
+      requestRender();
+    },
+    // PLAN_EMBED 3.5 `show`: the same shown-flag path as the panel's Show / Show-only
+    showAnnotations: (anns, only) => {
+      const rec = state.annotations;
+      if (rec === null) return 0;
+      const indexOf = new Map(rec.set.list.map((a, i) => [a, i]));
+      const entries = anns.map((a) => indexOf.get(a)).filter((i): i is number => i !== undefined);
+      if (entries.length === 0) return 0;
+      const merge = settings().mergeIdents;
+      if (only) showOnly(rec.set, entries, merge);
+      else setShown(rec.set, entries, merge, true);
+      invalidateAnnotations();
+      annotationPanelRefresh();
+      requestRender();
+      return entries.length;
+    },
+  };
+}
+
+async function boot(): Promise<void> {
+  const params = new URL(window.location.href).searchParams;
+  // PLAN_EMBED 3.1: the embed chunk is fetched only with the URL switch (the flight
+  // mode is the precedent). install() runs before loadSettings() so embedded mode
+  // reads its own settings key (3.2).
+  const embedMod = params.get("embed") === "1" ? await import("./embed/index.ts") : null;
+  embedMod?.install();
   TileLoader.onWorkerError = (m) => showBanner(m);
   void loadServerConfig(); // K6: fetch server.json up front so menus/links are ready
   loadSettings();
@@ -936,14 +1047,22 @@ function boot(): void {
     });
   }
   applyPanelVisibility();
-  initCamLink(); // PLAN_CAMERA: open the BroadcastChannel at boot (1.5)
-  void pluginUi.load(); // input plugins: one manifest fetch at boot
-  wireMenus(menuActions);
+  if (embedMod === null) {
+    // PLAN_EMBED 3.2: linked cameras and input plugins are standalone-only features
+    initCamLink(); // PLAN_CAMERA: open the BroadcastChannel at boot (1.5)
+    void pluginUi.load(); // input plugins: one manifest fetch at boot
+  }
+  wireMenus(menuActions, embedMod !== null); // PLAN_EMBED 3.2: trimmed bar when embedded
   wireUi();
   updateLanding();
   app.infoRefresh?.();
   requestRender();
-  const params = new URL(window.location.href).searchParams;
+  if (embedMod !== null) {
+    // PLAN_EMBED: the host drives the page from here; ?url= / ?file= are not read,
+    // embedded mode opens nothing on its own (3.2)
+    embedMod.start(embedDeps(), params);
+    return;
+  }
   const url = params.get("url");
   const fileParam = params.get("file");
   if (url) {
@@ -985,7 +1104,7 @@ function boot(): void {
 /** M2: ?url=x.lcms&ann=x.mzid opens the annotations after the .lcms file has opened. */
 
 
-boot();
+void boot();
 
 installTestHooks({
   camPose,

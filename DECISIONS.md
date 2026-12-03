@@ -1744,3 +1744,167 @@ colliding with peaks; it must not cost the normal viewer anything, else drop it.
   same maths as the pane height (frac % + 7 px divider + gap) - #ms2pane lives inside
   #stage, and a plain offset sat the control on top of the spectrum pane (caught in a
   screenshot check).
+
+## 2026-12-03 — PLAN_EMBED E1: hook seam call sites (plan 3.3 leaves the where to the code)
+
+- `annotationClicked` sits on the two `flyTo` **call sites a user reaches** (the
+  `annotationDeps()` object's `flyTo` wrapper in `main.ts`, the Annotations panel ctx
+  wrapper in `app/annotations.ts`), not inside `flyTo` itself: the host's own `select`
+  message (E5) will fly the view through `flyTo`, and that must not echo an
+  `annotationClicked` back to the host. The recent-picks drop-down (how "recent") does
+  not report; the plan names only "a label or panel row".
+- `pointPicked` runs in `cameraHooks.onClick`: when hooks exist, `doPick(px, py)` runs
+  first and its `PickResult` is reported; `pickSpectrumAt` still runs, so the MS2 pane
+  behaves identically embedded or not. Standalone never evaluates the pick.
+- The Ctrl+O and flyby/plugin-word handling are guarded **inside** the existing keydown
+  listener (an `embedded` flag), not split into a second listener: one listener keeps
+  the exact check order of the standalone handler, and the file/annotation/drop wiring
+  block moves whole into `if (embed.hooks === null)`.
+- `boot()` became `async` solely so `await import("./embed/index.ts")` can precede
+  `loadSettings()` (the settings-key swap of 3.2 must be in place first). Standalone
+  takes no await (`?embed=1` absent → the ternary picks `null`), so its start-up stays
+  synchronous and frame-for-frame as before; measured main-chunk growth 689 B (< 2 KB),
+  the chunk itself 552 B and never fetched without the switch (e2e-checked).
+- E1's `embed/index.ts` carries the console-logging transport stub the plan names; its
+  `ready` lists `capabilities: []` until the protocol (E2) gives it something to name.
+
+## 2026-12-03 — PLAN_EMBED E2: transport and protocol choices the plan leaves open
+
+- `config` gained a boolean `allowCrossOrigin`: the 3.5 table only *names*
+  `config.allowCrossOrigin` in the `open` row without listing it under `config`, and the
+  open rule has to live in some message - a config boolean matches how the other page
+  switches are set.
+- A message from an origin other than `parentOrigin` is dropped with ONE console warning
+  per session, then silently (3.4 says "dropped", not "reported"): a hostile or confused
+  embedder must not be able to fill the console, and a viewer reply to the wrong origin
+  is dropped by `postMessage(targetOrigin)` without a browser warning of its own.
+- The landing text "Waiting for data…" is set by the chunk's `start()` in E2 rather than
+  waiting for E3: E2's Done-when already requires `close` to return to it. The rest of
+  the 3.2 page work (menus, panels) stays in E3.
+- `TileLoader.onWorkerError` is replaced in embedded mode to also send `{type:"error"}`
+  (3.6); the standalone banner stays (the handler shows both).
+- e2e: the wrong-origin test needs a public/null-context parent (about:blank), which
+  Chromium's Local Network Access check blocks from reaching localhost entirely
+  (ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS; 127.0.0.1 and other localhost ports are
+  blocked as well). The spec file turns the check off via `test.use({ launchOptions:
+  { args: ["--disable-features=LocalNetworkAccessChecks"] } })`; Playwright starts a
+  separate browser for that file, so every other spec runs unchanged.
+
+## 2026-12-03 — PLAN_EMBED E3: the embedded page (menus, landing, config)
+
+- Menu trimming is `wireMenus(actions, embed)`: a second parameter, not a MenuActions
+  field. The bar is rebuilt by calling `wireMenus` again (buildMenuBar clears the root),
+  and the embedded call passes `true` once at boot from `embedMod !== null`. The item
+  builders are lazy (re-run on every open), so the trimmed File/annotation-loader/
+  plugin-item omissions reflect the flag with no per-item state. (3.3 "the means to
+  omit items" = this flag.)
+- Hiding the menu bar and the landing Open row uses inline `style.display`, not the
+  `hidden` attribute: `.menubar{display:flex}` and `#landing .row{display:flex}` outrank
+  the `[hidden]` UA rule, so `el.hidden = true` left them visible. The `config.menus`
+  handler toggles `#menubar` display between "none" and "".
+- `config` panel start states route through new `EmbedDeps.setMs2Pane/setAnnotationPanel`
+  rather than the chunk importing ms2pane/panel code: `setMs2Pane` does the same
+  `saveSettings({ms2Pane}) + applyMs2Pane()` the View menu checkbox does, so it persists
+  under the embed key (3.2); `setAnnotationPanel` opens/closes the panel object that lives
+  in main.ts and cannot be imported from the chunk.
+
+## 2026-12-03 — PLAN_EMBED E4: navigation (fitRegion, goto, viewChanged throttle)
+
+- `fitRegion` (new `camera/fit.ts`) treats the plan's "viewport and the 5 % margin"
+  as: every region corner lands at |NDC| ≤ 0.95 on both axes, found by bisection on the
+  camera distance (the smallest distance that still satisfies it, so the fit is not
+  looser than needed). The margin is per-axis in NDC, which is what a "5 % margin
+  around the screen" means in clip space; the target is the region centre clamped into
+  the file as any target is.
+- `goto` without spans keeps the current angles and distance unless the distance is
+  larger than 0.15 world units, then zooms to 0.15 - the existing flyTo zoom-in rule
+  (`app/annotations.ts`), reused so a host `goto` feels like clicking an annotation.
+- `view` in `getView`/`viewChanged` is `null`/suppressed while no file is open:
+  `visibleGroundRect` around a default camera would report a rectangle around nothing.
+- `navTo` animates like flyTo: azimuth/elevation set at once, distance eased by
+  pointing `distanceTarget` (the existing `stepZoom` loop); `animate:false` uses
+  `setDistance` for an instant jump. `dMz` converts to world distance as
+  `dMz · kx · sx` and clamps to the camera's distance limits.
+- The `viewChanged` throttle leaves a trailer armed after every immediate send, so
+  "once after movement stops" holds even when the last frame of a drag sent
+  immediately; the trailer re-checks the 250 ms gate before sending (an immediate send
+  after it was scheduled must not produce a second view inside the period) and never
+  re-arms itself, so an idle page sends nothing. `viewSig` includes `lastDraw.length`,
+  so progressive tile draws also raise `viewChanged` - intended (3.6: the drawn surface
+  on screen changed), and the e2e counts them like any other event.
+- e2e: the ≤1.25× bound after `region` only holds for a screen-shaped, near-file
+  region: `fitRegion` fits the region to the NDC box, but a small interior region
+  legitimately shows much more ground than itself (the slack axis plus the rotation
+  mix in file extent). The region used (m/z 120–480, RT 5–485 of the file's
+  100–499.96 / 0–489.94) measures 1.111×/1.021×, identically at four canvas aspects -
+  the ratio is aspect-invariant because the fit and the read-back are both in NDC.
+
+## 2026-12-03 — PLAN_EMBED E5: annotations from the host
+
+- Host-item validation (embed/hostAnn.ts) follows the parser rules with the 3.7
+  deviations: a residue outside the 20 is an error for the item (a CSV row keeps its
+  label without ions); `seq` is upper-cased like a parsed sequence; `rtStart`/`rtStop`
+  must be given together; `score`, when present, must be a finite number; the label is
+  cut with parse.ts's `cutLabel`, now exported so the truncation cannot drift. A
+  message's `annId`s must be non-empty and unique; repeats are counted skips.
+- `AnnotationFormat` gains "host" (the rule is that the *Annotation* type does not
+  change; the format string only feeds the info panel line). `tolerance` maps to
+  `state.annotations.fragTolerance`, the pane's ion window (PLAN_FRAGMENTS 3.4), which
+  is the role a file's tolerance has today.
+- The annId map is rebuilt after placement: `placeBySpectrum` preserves list order and
+  either keeps an object or returns a spread copy, so one walk over (pairs, placed)
+  matches by reference or by `sameAnnotation` (every host-set field equal; the spread
+  copies share the modDeltas array identity). Only in-range annotations are bound, so
+  `select`/`show` cannot reach what is not drawn.
+- The chunk does not import the app UI (annotationPanel, ms2pane): a first build that
+  did pulled their shared subtree into a new eager chunk and reshuffled the standalone
+  chunk layout. The refresh work is one EmbedDeps method (`annotationsReplaced`,
+  mirroring the file loader's housekeeping incl. refreshMs2Pane); `select` and `show`
+  likewise act through deps (flyTo / setShown / showOnly live in main.ts). The chunk
+  keeps only pure annotation modules, so its import graph stays a subset of the
+  entry's.
+- `config.annotationPanel` true is remembered and applied again when annotations
+  arrive (opening the panel without data is a no-op).
+- e2e caveats found (Playwright 1.65, fake-webview pages): `expect.poll` and
+  `waitForFunction` read a stale `window.lcmsState` at some points while a node-side
+  `page.evaluate` loop sees the true value - state waits after a protocol reply use
+  the node-side read. For the 200 ms task bound, LoAF must be observed with
+  `durationThreshold: 16` (the 50 ms default hides everything), a `t0` initialised to
+  Infinity (callbacks fire while the item-building loop yields), and a two-frame wait
+  before disconnecting so the frame carrying the last chunk is recorded.
+
+## 2026-12-03 — PLAN_EMBED E6: picks, spectra, settings, and the host docs
+
+- `spectrumSelected` carries `nativeIds` parallel to `rows`; the id is `""` for a
+  row the file gave no SIDS entry for. A parallel array keeps the message JSON-flat
+  and the empty string is distinguishable from a real id (native IDs are never empty).
+- `selectSpectrum` resolves the selector first (`ms2HasRow` / `ms2RowForNativeId`,
+  a linear scan — the ID map is keyed the other way and this is a rare host message),
+  then runs exactly today's `selectAnnotationSpectrum`, so a host-driven selection is
+  a label click's MS2 behaviour (merge anchor, note, paint). It therefore *does*
+  echo a `spectrumSelected` (the hook sits on `paintSelection`): 3.6 says the message
+  fires when "the MS2 selection changed", and a host that just set the selection can
+  ignore one echo, while a host driving from a list learns the final merged rows.
+- `settings` validates values at the protocol boundary (`SETTING_TYPES` per key) and
+  filters to present allow-list keys in the executor; unknown keys are refused with
+  the key named, and a message with no allowed key answers an error rather than ok —
+  a typo must not look applied. Applied values go through the ordinary `saveSettings`
+  subscriber path (under the embed key set by `install()`), the same code the menu
+  items use, so panel, canvas and persistence update together.
+- `pointPicked` reuses the existing pick at the click site (E3's hook line): the
+  clicked point equals the Cursor panel's hover pick (same `doPick`, same view); the
+  click still also selects the nearest MS2 spectrum as standalone does.
+- The C# WebView2 example is shown, not built (plan E6). Whether the virtual-host
+  folder mapping answers Range with 206 is **not run** — no Windows machine; the docs
+  say so and present the `WebResourceRequested` handler as the route to use until
+  someone checks the mapping on Windows.
+- e2e: "applied" for `settings` is observed through the canvas backing-store ratio
+  (`resolution: "low"` is 0.6 px per CSS px, the default is 1) rather than pixels —
+  cheap, exact and specific to the settings subscriber having run.
+
+## 2026-12-03 — PLAN_EMBED closes at E6 (user decision)
+
+- The user chose to close the plan at E6: E7 (Windows `lcms.exe` — needs a toolchain
+  install here and a Windows machine for the byte-identical check) and E8 (build from
+  a host stream — needs a design) are dropped, not deferred mid-plan. `PLAN_EMBED.md`
+  moved to `plans/`, its PROGRESS sections to `archive/progress-10-embed.md`.

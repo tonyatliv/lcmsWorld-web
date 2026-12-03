@@ -107,6 +107,14 @@ export function renderDistanceOf(v: RenderDistance, touch: boolean): { detail: n
 
 export const SETTINGS_KEY = "lcmsworld.settings";
 
+// PLAN_EMBED 3.2: embedded mode reads and saves under a different key so an embedded
+// copy on the same origin never touches the standalone settings; the embed chunk calls
+// useSettingsKey() before loadSettings(). Standalone keeps SETTINGS_KEY.
+let storageKey = SETTINGS_KEY;
+export function useSettingsKey(key: string): void {
+  storageKey = key;
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   showGridLines: true,
   showAxisNumbers: true,
@@ -202,7 +210,7 @@ const listeners = new Set<() => void>();
 export function loadSettings(): AppSettings {
   let raw: string | null;
   try {
-    raw = storage()?.getItem(SETTINGS_KEY) ?? null;
+    raw = storage()?.getItem(storageKey) ?? null;
   } catch {
     raw = null;
   }
@@ -222,7 +230,7 @@ export function loadSettings(): AppSettings {
 export function saveSettings(next: AppSettings): void {
   current = sanitize(next);
   try {
-    storage()?.setItem(SETTINGS_KEY, JSON.stringify(current));
+    storage()?.setItem(storageKey, JSON.stringify(current));
   } catch {
     /* private mode / quota: persistence is optional */
   }

@@ -1,8 +1,8 @@
 # lcmsWorld Web — progress
 
-Plan in progress: **none**. `PLAN_FRAGMENTS` (fragment labels in the spectrum pane)
-finished on 2026-12-01 (R0–R7). Older entries and the finished-plan summaries live in
-`archive/`; the finished plan documents live in `plans/`.
+Plan in progress: **none**. `PLAN_EMBED` (E0–E6) finished on 2026-12-03; its stages, gates
+and numbers are in `archive/progress-10-embed.md`. Older entries and the finished-plan
+summaries live in `archive/`; the finished plan documents live in `plans/`.
 
 ## Finished plans
 
@@ -24,6 +24,7 @@ finished on 2026-12-01 (R0–R7). Older entries and the finished-plan summaries 
 | Camera (L0–L5) | [`plans/PLAN_CAMERA.md`](plans/PLAN_CAMERA.md) | [`archive/progress-7-compress-camera.md`](archive/progress-7-compress-camera.md) |
 | Organize (O1–O5, D1–D7) | [`plans/PLAN_ORGANIZE.md`](plans/PLAN_ORGANIZE.md) | [`archive/progress-8-organize.md`](archive/progress-8-organize.md) |
 | Fragments (R0–R7) | [`plans/PLAN_FRAGMENTS.md`](plans/PLAN_FRAGMENTS.md) | [`archive/progress-9-fragments.md`](archive/progress-9-fragments.md) |
+| Embed (E0–E6; E7/E8 dropped) | [`plans/PLAN_EMBED.md`](plans/PLAN_EMBED.md) | [`archive/progress-10-embed.md`](archive/progress-10-embed.md) — [summary](archive/progress-10-embed.md) |
 
 Older entries: see `archive/`. Finished plans: see `plans/`.
 
@@ -345,3 +346,4 @@ awaiting the user's eyes on real levels for tuning.
   2.5 px (166 candidates on screen), under the 3 px the test needs before it checks anything;
   distance 0.25 now. Its checks are unchanged.
 - The three specs run alone: 3 / 3 pass.
+

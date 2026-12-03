@@ -60,7 +60,9 @@ export interface Annotation {
   ionCount?: number;
 }
 
-export type AnnotationFormat = "csv" | "tsv" | "mztab" | "mzid" | "diann";
+/** "host": identifications set by an embedding application over the embed protocol
+ * (PLAN_EMBED 3.7) - no file format, so no parser ran */
+export type AnnotationFormat = "csv" | "tsv" | "mztab" | "mzid" | "diann" | "host";
 
 export interface ParseResult {
   annotations: Annotation[];
@@ -111,7 +113,8 @@ export function detectFormat(name: string, text: string): AnnotationFormat {
 
 // --------------------------------------------------------------------------- shared
 
-function cutLabel(s: string): string {
+/** exported for PLAN_EMBED 3.7: host items cut their label exactly like a file row */
+export function cutLabel(s: string): string {
   const t = s.trim();
   return t.length > MAX_LABEL ? t.slice(0, MAX_LABEL - 1) + "…" : t;
 }

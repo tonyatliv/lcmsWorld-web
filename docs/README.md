@@ -19,8 +19,10 @@ here link to it rather than restating it.
 - [Input plugins](plugins.md)
 - [Running the tests](dev/tests.md)
 - [The `lcms` command-line tool](cli.md)
+- [Embedding the viewer in an application](embedding.md)
 - [`server.json` reference](reference/server-json.md)
 - [Plugin manifest reference](reference/plugin-manifest.md)
+- [Embed protocol reference](reference/embed-protocol.md)
 
 ## Deploying
 

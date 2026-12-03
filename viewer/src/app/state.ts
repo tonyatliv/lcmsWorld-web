@@ -25,6 +25,7 @@ import type { AnnotationSet } from "../annotations/selection.ts";
 import type { Annotation } from "../annotations/parse.ts";
 import type { FragIonStore, FragTolerance } from "../annotations/fragments.ts";
 import type { createOrientationMarker } from "../ui/orientation.ts";
+import type { EmbedHooks } from "../embed/hooks.ts";
 
 export interface GpuResources {
   picker: DepthPicker; // depth-pick pass target (render/depthPick.ts)
@@ -138,6 +139,13 @@ export const app = {
   // "ms2block" messages; null keeps the main-thread fallback in open.ts).
   ms2Fetcher: null as Ms2BlockFetcher | null,
 };
+
+/**
+ * PLAN_EMBED 3.3: the embed seam. The hooks are set only by the embed chunk (loaded
+ * solely with ?embed=1). Null in standalone: the one-line `embed.hooks?.x()` call sites
+ * no-op, and the boot guards keyed on `embed.hooks !== null` keep the old behaviour.
+ */
+export const embed = { hooks: null as EmbedHooks | null };
 
 let renderFn: (() => void) | null = null;
 

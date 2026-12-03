@@ -1,0 +1,75 @@
+{
+ "menus": [
+  {
+   "label": "File",
+   "items": [
+    "Open…",
+    "Open from URL…",
+    "Open demo",
+    "Stored files",
+    "Save a copy of the .lcms…",
+    "Properties…",
+    "Close"
+   ]
+  },
+  {
+   "label": "View",
+   "items": [
+    "Reset view",
+    "Link cameras across windows",
+    "Reset camera offset",
+    "Show grid lines",
+    "Show axis numbering",
+    "Show information panel",
+    "Show orientation marker",
+    "Wireframe",
+    "Show small values",
+    "Render distance",
+    "Resolution",
+    "Small-value decimals",
+    "MS2 spectrum pane",
+    "Show MS2 precursors",
+    "Fragment labels",
+    "a ions",
+    "Fragment tolerance",
+    "IDs from merged selection",
+    "Uniform lighting",
+    "Intensity transform",
+    "Background colour",
+    "View controls"
+   ]
+  },
+  {
+   "label": "Annotations",
+   "items": [
+    "Load annotations…",
+    "Clear annotations",
+    "Show annotations",
+    "Show best",
+    "Merge same idents",
+    "Load matching annotation files",
+    "Show all",
+    "Hide all",
+    "Annotation panel"
+   ]
+  },
+  {
+   "label": "Plugins",
+   "items": [
+    "Enable RAW input (Thermo RawFileReader)",
+    "Open .raw file…",
+    "About RAW input (Thermo RawFileReader)…"
+   ]
+  },
+  {
+   "label": "Help",
+   "items": [
+    "Controls and shortcuts…",
+    "About…",
+    "Version aefc1dc-modified, built 12/2/2026, 10:39:04 PM"
+   ]
+  }
+ ],
+ "landingVisible": true,
+ "dropPrevented": true
+}

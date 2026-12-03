@@ -1,0 +1,9 @@
+peptide,m/z,rt (s),score,accession,modifications,spectrum id,charge
+KIDRIGLY,348.0400,0.000,99.9,SPOTA,,controllerType=0 controllerNumber=1 scan=2,2
+CANCERPEPK,348.6332,81.030,90.0,SPOTB,,controllerType=0 controllerNumber=1 scan=120,2
+THIRDPEPTID,161.8827,159.280,80.0,SPOTC,,controllerType=0 controllerNumber=1 scan=240,2
+FIFTHPEPTIDE,161.3755,246.230,70.0,SPOTD,,controllerType=0 controllerNumber=1 scan=360,2
+SEVENTHPEP,349.7628,327.560,60.0,SPOTE,,controllerType=0 controllerNumber=1 scan=480,2
+EIGHTPEPTIDE,348.1163,406.750,50.0,SPOTF,,controllerType=0 controllerNumber=1 scan=600,2
+NINHYDRINPEP,200.0000,100.000,40.0,SPOTG,,,2
+FARAWAYPEPK,999.0000,100.000,10.0,SPOTH,,,2

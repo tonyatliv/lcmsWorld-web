@@ -11,10 +11,11 @@ deployed page lists ES-module plugins whose file extensions join the Open/drop r
 feed the existing scan-stream build path, with a per-plugin notice dialog. No
 vendor-specific code lives in this repository; with no plugin installed the viewer behaves
 exactly as before. Plugins themselves are developed outside this repository.
-**Current work: none in progress.** `PLAN_FRAGMENTS` (fragment labels in the spectrum
-pane, R0–R7) finished on 2026-12-01 (`plans/PLAN_FRAGMENTS.md`); before it,
-`PLAN_ORGANIZE` (tidy-up, code splits, docs) finished on 2026-11-27
-(`plans/PLAN_ORGANIZE.md`). No plan is agreed for next.
+**Current work: none in progress.** `PLAN_EMBED` (embeddable viewer driven by a host
+application, E0–E6) finished on 2026-12-03 (`plans/PLAN_EMBED.md`); its optional stages
+E7/E8 were dropped by the user (DECISIONS.md). Before it, `PLAN_FRAGMENTS` (fragment
+labels in the spectrum pane, R0–R7) finished on 2026-12-01 (`plans/PLAN_FRAGMENTS.md`).
+No plan is agreed for next.
 Commit each stage when its checks pass, without waiting for review. The real-data files are
 in `testdata/ms2/` and `D:\mzml` (read-only; gitignored copies in `testdata/`, never commit
 or delete them).

@@ -23,7 +23,7 @@ import { isDiannHeader } from "../annotations/diann.ts";
 import { invalidateAnnotations } from "../annotations/draw.ts";
 import { makeAnnotationSet } from "../annotations/selection.ts";
 import { refreshMs2Pane, selectAnnotationSpectrum, selectDiaSpectrum } from "./ms2pane.ts";
-import { app, requestRender, showBanner, state, viewMeta } from "./state.ts";
+import { app, embed, requestRender, showBanner, state, viewMeta } from "./state.ts";
 import { clearRecentPicks, noteRecentPick } from "./recents.ts";
 
 /** R0: the parse running in the annotation worker, if any; opening or closing a file
@@ -314,7 +314,13 @@ export function createAnnotationPanel(): AnnotationPanel {
         invalidateAnnotations();
         requestRender();
       },
-      flyTo,
+      // PLAN_EMBED 3.3: a panel row is a user choice, so it reports like a label click
+      // (the hook lives on the call site, not in flyTo: the host's own `select` message
+      // will fly the view through flyTo without echoing an annotationClicked back).
+      flyTo: (a: Annotation) => {
+        embed.hooks?.annotationClicked(a);
+        flyTo(a);
+      },
     },
   );
   return annPanel;

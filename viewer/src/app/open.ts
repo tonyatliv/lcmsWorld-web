@@ -175,12 +175,15 @@ export function createOpener(deps: OpenDeps) {
     source: ByteSource,
     label: string,
     storedName: string | null = null,
-    opts: OpenOptions & { keepCamera?: boolean } = {},
+    opts: OpenOptions & { keepCamera?: boolean; silent?: boolean } = {},
   ): Promise<void> {
     try {
       const file = await openFile(source, { ...opts, decodeIndex });
       await installFile(file, label, storedName, opts);
     } catch (e) {
+      // PLAN_EMBED: silent (used by the host's `open`) reports the reason to the host
+      // as a reply instead of a banner (3.5); the banner path below is unchanged.
+      if (opts.silent) throw e;
       // F3: errors go to the dismissible banner
       showBanner(e instanceof Error ? e.message : String(e));
     }

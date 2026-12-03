@@ -1,0 +1,32 @@
+<!doctype html>
+<!--
+  PLAN_EMBED E2: a minimal test host page for the parent (iframe) transport.
+  Served ONLY through page.route from e2e/embed-protocol.spec.ts, never from
+  public/. It loads the viewer in an iframe, records every message the viewer
+  posts to it (window.hostLog()), and can post messages to the viewer
+  (window.hostSend). loadViewer(url) starts the viewer once the routes are set.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>embed test host</title>
+  </head>
+  <body>
+    <iframe id="viewer" width="900" height="600" style="border: 1px solid #888"></iframe>
+    <pre id="log"></pre>
+    <script>
+      const log = [];
+      const frame = document.getElementById("viewer");
+      window.addEventListener("message", (e) => {
+        if (e.source !== frame.contentWindow) return;
+        log.push(e.data);
+        document.getElementById("log").textContent += JSON.stringify(e.data) + "\n";
+      });
+      window.hostLog = () => log;
+      window.hostSend = (msg) => frame.contentWindow.postMessage(msg, "*");
+      window.loadViewer = (url) => {
+        frame.src = url;
+      };
+    </script>
+  </body>
+</html>

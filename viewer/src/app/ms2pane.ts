@@ -26,7 +26,7 @@ import { type LcmsFile } from "../format/open.ts";
 import type { Meta } from "../format/meta.ts";
 import { GridLinesRenderer } from "../render/gridlines.ts";
 import { projectData } from "./pick.ts";
-import { requestRender, showBanner, state, viewMeta } from "./state.ts";
+import { embed, requestRender, showBanner, state, viewMeta } from "./state.ts";
 import { clearRecentPicks, noteRecentPick, recentPickLabels } from "./recents.ts";
 
 function infoPanelSuppressed(): boolean {
@@ -502,6 +502,12 @@ async function paintSelection(): Promise<void> {
   if (!m || !pane) return;
   const epoch = ++ms2SelEpoch;
   const sel = state.ms2Sel;
+  // PLAN_EMBED 3.3/3.6 (the one place ms2Sel paints): rows plus their native IDs,
+  // "" where the file's SIDS section named no spectrum for the row
+  embed.hooks?.spectrumSelected(
+    [...sel],
+    sel.map((r) => ms2IdBySpecIdx.get(m.index.spectrumIndex[r]) ?? ""),
+  );
   const paneEl = document.querySelector<HTMLElement>("#ms2pane");
   if ((sel.length > 0) !== (paneEl?.classList.contains("on") ?? false)) applyMs2Pane();
   if (sel.length === 0) {
@@ -746,6 +752,23 @@ export function stepMs2Selection(dir: -1 | 1): void {
   setMergeAnchor(n);
   ms2SelNote = "";
   void paintSelection().then(() => requestRender());
+}
+
+/** PLAN_EMBED 3.5 `selectSpectrum`: is `row` a row of the open file's MS2 index? */
+export function ms2HasRow(row: number): boolean {
+  return ms2Data !== null && Number.isInteger(row) && row >= 0 && row < ms2Data.index.count;
+}
+
+/** PLAN_EMBED 3.5 `selectSpectrum`: the M2IX row of a native ID, null when unknown.
+ * A linear scan of the index (the ID map is keyed the other way); selectSpectrum is
+ * a rare host message, and 600k rows is still sub-millisecond map lookups. */
+export function ms2RowForNativeId(nativeId: string): number | null {
+  const ix = ms2Data?.index;
+  if (!ix) return null;
+  for (let r = 0; r < ix.count; r++) {
+    if (ms2IdBySpecIdx.get(ix.spectrumIndex[r]) === nativeId) return r;
+  }
+  return null;
 }
 
 export async function selectAnnotationSpectrum(row: number): Promise<void> {
