@@ -80,6 +80,7 @@ WebView2.)
 ### The bridge: message relay plus Range serving
 
 ```csharp
+using System;
 using System.IO;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -116,12 +117,14 @@ public sealed class LcmsEmbed
     {
         var uri = e.Request.Uri;
         var rel = uri[(uri.IndexOf(DataHost, StringComparison.Ordinal) + DataHost.Length + 1)..].Split('?')[0];
-        var path = Path.Combine(dataFolder, Uri.UnescapeDataString(rel));
+        var root = Path.GetFullPath(dataFolder) + Path.DirectorySeparatorChar;
+        var path = Path.GetFullPath(Path.Combine(root, Uri.UnescapeDataString(rel)));
+        if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return; // no "../" escapes
         if (!File.Exists(path)) return;                       // let the request 404
         var len = new FileInfo(path).Length;
         long start = 0, end = len - 1;
         var status = 200;
-        var range = e.Request.Headers.TryGetHeader("Range", out var h) is true ? h : null;
+        var range = e.Request.Headers.Contains("Range") ? e.Request.Headers.GetHeader("Range") : null;
         var m = range is null ? null : Regex.Match(range, @"bytes=(\d*)-(\d*)");
         if (m is { Success: true })
         {

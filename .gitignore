@@ -27,4 +27,5 @@ RawFileReader/
 
 # Deployment bundles (scripts/make-client-bundle.sh, make-server-bundle.sh)
 client-bundle/
+/release/
 server-bundle/

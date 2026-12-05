@@ -113,7 +113,8 @@ export default defineConfig({
   // workers are module workers (type: "module"); the build worker uses top-level await
   worker: { format: "es" },
   define: {
-    __BUILD_COMMIT__: JSON.stringify(gitCommit()),
+    // a release build (scripts/make-embed-release.sh) sets LCMS_BUILD_LABEL to "<version> (<commit>)"
+    __BUILD_COMMIT__: JSON.stringify(process.env.LCMS_BUILD_LABEL || gitCommit()),
     __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
   },
 });
