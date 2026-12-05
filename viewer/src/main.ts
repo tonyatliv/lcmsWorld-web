@@ -40,6 +40,7 @@ import { groundQuad, groundCorners, drawGrid, drawWire } from "./render/scene.ts
 import type { FetchReply } from "./workers/tileWorker.ts";
 import { installTestHooks } from "./app/testHooks.ts";
 import { doPick, makeProjector, makeSurfaceTop, pickSurfaceCtx, updateMarker } from "./app/pick.ts";
+import { drawOverlay3d, setOverlay } from "./overlay/overlay.ts";
 import { wireMenus, type MenuActions } from "./app/menus.ts";
 import { createPlugins } from "./app/plugins.ts";
 import { createOpener, MZML_URL_RE } from "./app/open.ts";
@@ -287,7 +288,7 @@ function resetView(): void {
   state.ui.gain = 1;
   state.ui.clampN = 1;
   state.ui.zeroGap = 0.5;
-  state.ui.mode = 1;
+  state.ui.mode = 0;
   state.ui.flatLighting = LIGHTING_CONFIG.uniformByDefault;
   state.detail = 5;
 }
@@ -408,6 +409,13 @@ function installTile(idx: number, reply: FetchReply): void {
   }
 }
 
+/** the host 3D overlay rides every render (user request 2026-12-05): its own 2D
+ *  canvas above #gl, drawn through the same projector the annotations use. Null
+ *  projector (no file) clears it. */
+function drawOverlay(): void {
+  drawOverlay3d(document.querySelector<HTMLCanvasElement>("#overlay3d"), makeProjector());
+}
+
 /** deps for the annotation overlay draw (O2): reads the live state and references
  *  the hoisted projector / flyTo functions; passed to drawAnnotations(). */
 function annotationDeps() {
@@ -459,6 +467,15 @@ function render(): void {
       state.pickDirty = false;
       lastPickSig = ps;
     }
+    // user request 2026-12-05: an embedded copy also reports the hover (gated at
+    // 50 ms in the chunk); the pick is this frame's, so data coords and pixels agree
+    embed.hooks?.pointerMoved({
+      x: state.hover.x,
+      y: state.hover.y,
+      mz: state.pick?.mz ?? null,
+      rt: state.pick?.rt ?? null,
+      intensity: state.pick?.intensity ?? null,
+    });
   }
   const gl = gpu.gl;
   gl.viewport(0, 0, w, hh);
@@ -471,6 +488,7 @@ function render(): void {
   if (!state.file) {
     state.lastGroundCorners = null;
     drawAnnotations(annotationDeps()); // clears the annotation overlay when there is no file (M3)
+    drawOverlay(); // and the host 3D overlay (user request 2026-12-05)
     if (state.probeOn && canvas && state.gpu) {
       const pw = canvas.width;
       const ph = canvas.height;
@@ -715,6 +733,7 @@ function render(): void {
   }
 
   drawAnnotations(annotationDeps()); // M3: labels ride every render that the axes overlay rides
+  drawOverlay(); // the host 3D overlay rides the same renders (user request 2026-12-05)
 
   if (state.probeOn && canvas && state.gpu) {
     const w = canvas.width;
@@ -895,6 +914,7 @@ function wireUi(): void {
     canvas.addEventListener("pointerleave", () => {
       state.hover = null;
       state.pick = null;
+      embed.hooks?.pointerMoved(null); // user request 2026-12-05: the hover highlight clears
       requestRender();
     });
   }
@@ -976,6 +996,11 @@ function embedDeps(): EmbedDeps {
     applyEmbedSettings: (partial: Partial<AppSettings>) => {
       saveSettings({ ...settings(), ...partial });
       annotationPanelRefresh();
+      requestRender();
+    },
+    // user request 2026-12-05 `overlay3d`: the host's 3D chunk, drawn as received
+    applyOverlay: (lines) => {
+      setOverlay(lines);
       requestRender();
     },
     // PLAN_EMBED 3.5 `show`: the same shown-flag path as the panel's Show / Show-only

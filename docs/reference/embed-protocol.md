@@ -36,6 +36,7 @@ same over both.
 | `selectSpectrum` | exactly one of `row` (M2IX row, whole number ≥ 0) or `nativeId` (non-empty string) | select that MS2 spectrum | `row` (the row selected) |
 | `settings` | any of: `background` (`#rrggbb`), `showGridLines`, `showAxisNumbers`, `showAnnotations` (booleans), `annotationLabels` (number), `mergeIdents` (boolean), `renderDistance` (`"auto"\|"full"\|"long"\|"medium"\|"short"`), `resolution` (`"auto"\|"full"\|"standard"\|"low"`) | apply and save under the embed key (`lcmsworld.embed.settings`); an unknown key, a wrong value or no allowed key at all is an error | `applied` (the keys applied) |
 | `getView` | – | ask for the current view | `view` (below), or `null` with no file open |
+| `overlay3d` | `lines: [{points: [[mz, rt, height], …], color?: "#rrggbb", width?: number}]` | replace the host 3D overlay: each message is the whole set (an empty `lines` array clears it). Drawn as received on a 2D canvas above the view, never through the tile/LOD pipeline; bounds 1000 lines / 50000 points | `lines`, `points` (counts drawn) |
 
 Navigation and `reset` answer an error while no file is open.
 
@@ -48,6 +49,7 @@ Navigation and `reset` answer an error while no file is open.
 | `error` | `message` | an error with no request to answer (a tile read fails, WebGL is lost); a banner shows it too |
 | `annotationClicked` | `annId` | a label or an Annotations-panel row was clicked (host items only) |
 | `pointPicked` | `mz`, `rt`, `intensity` | the user clicked the 3D surface (the same pick the info panel shows) |
+| `pointerMoved` | `x`, `y`, `mz`, `rt`, `intensity` | the pointer moved over the 3D view, at most every 50 ms plus once after it stops: `x`/`y` are canvas CSS pixels, `mz`/`rt`/`intensity` the pick under the cursor (`null` where there is no data). Leaving the canvas sends the null form once (`x: null`, …) so a host highlight clears |
 | `spectrumSelected` | `rows: number[]`, `nativeIds: string[]` | the MS2 selection changed; the id is `""` for a row the file gave no SIDS entry for |
 | `viewChanged` | `view` | only if `config.viewEvents`; at most every 250 ms, and once more after movement stops |
 

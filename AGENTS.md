@@ -11,11 +11,13 @@ deployed page lists ES-module plugins whose file extensions join the Open/drop r
 feed the existing scan-stream build path, with a per-plugin notice dialog. No
 vendor-specific code lives in this repository; with no plugin installed the viewer behaves
 exactly as before. Plugins themselves are developed outside this repository.
-**Current work: none in progress.** `PLAN_EMBED` (embeddable viewer driven by a host
-application, E0–E6) finished on 2026-12-03 (`plans/PLAN_EMBED.md`); its optional stages
-E7/E8 were dropped by the user (DECISIONS.md). Before it, `PLAN_FRAGMENTS` (fragment
-labels in the spectrum pane, R0–R7) finished on 2026-12-01 (`plans/PLAN_FRAGMENTS.md`).
-No plan is agreed for next.
+**Current work: none in progress.** On 2026-12-05, at the user's request (no plan): the
+embedded viewer gained `pointerMoved` (hover coordinates to the host) and `overlay3d`
+(host 3D chunks drawn as received); choices in DECISIONS.md, record in PROGRESS.md.
+`PLAN_EMBED` (embeddable viewer driven by a host application, E0–E6) finished on
+2026-12-03 (`plans/PLAN_EMBED.md`); its optional stages E7/E8 were dropped by the user
+(DECISIONS.md). Before it, `PLAN_FRAGMENTS` (fragment labels in the spectrum pane,
+R0–R7) finished on 2026-12-01 (`plans/PLAN_FRAGMENTS.md`). No plan is agreed for next.
 Commit each stage when its checks pass, without waiting for review. The real-data files are
 in `testdata/ms2/` and `D:\mzml` (read-only; gitignored copies in `testdata/`, never commit
 or delete them).
@@ -76,9 +78,12 @@ and the viewer architecture.
 - Viewer: `cd viewer && npm ci && npm run build && npm test`
 - Machine setup: `bash scripts/setup-machine.sh`
 
-## Paths (environment variables; always quote them, the Dropbox path has spaces)
+## Paths (environment variables; always quote them, paths may contain spaces)
 
-- `LCMS_TESTDATA` (default `/mnt/d/mzml`): real mzML test files
+- `LCMS_TESTDATA` (default `/mnt/d/mzml`): real mzML test files. Code, tests and notes name
+  the non-public data files neutrally (`datasetA` … `datasetD`); a machine whose copies have
+  other names links them under the neutral ones in a gitignored folder (e.g. `testdata/mzml/`)
+  and points `LCMS_TESTDATA` there. Public PRIDE files keep their own names.
 - `LCMS_CPP_SRC` (default `/mnt/d/Dropbox/lcmsworld/lcmsWorld/src`)
 - `LCMS_DROPBOX` (default `/mnt/d/Dropbox/lcmsworld`)
 

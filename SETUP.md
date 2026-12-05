@@ -18,13 +18,13 @@ Restart if asked, then open "Ubuntu" from the Start menu and create a user name 
 
 ## 2. Find the Dropbox folder from inside WSL
 
-Windows drives appear under `/mnt`. On the first computer the project's Dropbox folder is:
+Windows drives appear under `/mnt`. The scripts assume this Dropbox folder by default:
 
 ```
 /mnt/d/Dropbox/lcmsworld
 ```
 
-If it is somewhere else on a computer, add these lines to `~/.profile` (adjust the paths) and
+If it is somewhere else (it usually is), add these lines to `~/.profile` (adjust the paths) and
 open a new terminal. Keep the quotes: the path contains spaces.
 
 ```bash

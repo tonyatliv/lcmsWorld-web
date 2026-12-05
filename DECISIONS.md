@@ -1908,3 +1908,31 @@ colliding with peaks; it must not cost the normal viewer anything, else drop it.
   install here and a Windows machine for the byte-identical check) and E8 (build from
   a host stream — needs a design) are dropped, not deferred mid-plan. `PLAN_EMBED.md`
   moved to `plans/`, its PROGRESS sections to `archive/progress-10-embed.md`.
+
+## 2026-12-05 — Embed: hover coordinates and a host 3D overlay (user request, no plan)
+
+The user asked for three things the embedded viewer did not have: window setup and menu
+removal (already covered by `config`, PLAN_EMBED 3.2/E3 — no new choice), mouse hover
+coordinates back to the host, and receiving small chunks of 3D data (e.g. ion mobility)
+that need no LOD conversion. Choices for the two new messages:
+
+- `pointerMoved` (viewer -> host): `{x, y, mz, rt, intensity}`. x/y are canvas CSS
+  pixels; mz/rt/intensity are the hover pick under the cursor (null where there is no
+  data), so a host can sync a crosshair or a chromatogram marker without re-picking.
+  The message fires from the render's pick block (same frame as the pick) and is gated
+  at 50 ms with a trailer — the `viewChanged` pattern at a faster period, because hover
+  is cursor tracking, not a view summary. `pointerleave` sends the null form once so a
+  host highlight clears. Nothing fires during flight mode (no pick is computed there).
+- `overlay3d` (host -> viewer): `{lines: [{points: [[mz, rt, height], ...], color?,
+  width?}]}`. Each message replaces the whole overlay (an empty `lines` array clears
+  it), so a host sends the full set or nothing. Bounds: 1000 lines, 50000 points in
+  total — "a small chunk"; beyond that a named error, never a silent drop. `height`
+  is the surface's world y (0 = the ground plane). Defaults: color "#e8590c", width 2.
+- The overlay is drawn **as received** on a 2D canvas (`#overlay3d`, pointer-events
+  none) above the WebGL canvas, through the same projector the annotation overlay uses
+  (`makeProjector`). It never enters the tile/LOD pipeline — that is the "may
+  optionally not need to be converted into different levels of detail" part: host data
+  is small enough to draw directly, and the tile cache stays untouched. Points behind
+  the camera break the polyline (the projector returns null there); a one-point line
+  draws as a dot. No depth test against the surface: overlay data is annotation-like,
+  not terrain, and drawing it on top is what a host expects from "draw my data".

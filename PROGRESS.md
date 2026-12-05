@@ -347,3 +347,49 @@ awaiting the user's eyes on real levels for tuning.
   distance 0.25 now. Its checks are unchanged.
 - The three specs run alone: 3 / 3 pass.
 
+
+## 2026-12-05 — embed: hover coordinates and a host 3D overlay (user request, no plan)
+
+- `pointerMoved` (viewer -> host): `{x, y, mz, rt, intensity}` — canvas CSS pixels plus
+  the hover pick under the cursor (null where there is no data). Fires from the render's
+  pick block (same frame as the pick), gated at 50 ms with a trailer (the viewChanged
+  pattern); `pointerleave` sends the null form once so a host highlight clears. Nothing
+  fires during flight. New hook `pointerMoved` on the 3.3 seam (embed/hooks.ts).
+- `overlay3d` (host -> viewer): `lines: [{points: [[mz, rt, height], …], color?, width?}]`;
+  each message replaces the whole overlay, empty lines clears. Drawn as received on a new
+  2D canvas (`#overlay3d`, pointer-events none) above `#gl`, through the same projector the
+  annotation overlay uses — never the tile/LOD pipeline (the "no levels of detail" part).
+  Bounds 1000 lines / 50000 points, named errors; defaults color `#e8590c`, width 2.
+  New pure module `viewer/src/overlay/overlay.ts` (parse + draw); `applyOverlay` on
+  EmbedDeps; executor `overlay3d` added to SUPPORTED (capabilities).
+- Window setup and menu removal needed no new code: `config {menus: "view"|"none", …}`
+  has covered them since E3 (e2e embed-page).
+- Tests: vitest 579/579 (new tests/overlay.test.ts, 5 tests); e2e new
+  viewer/e2e/embed-overlay.spec.ts 2/2 (hover matches the info panel and clears on leave;
+  overlay draws/replaces/clears and refuses bad shapes); full embed set 21/21; standalone
+  snapshot byte-identical. Build: embed chunk 17.43 kB (+0.9 kB), eager index 228.22 kB
+  (+2.3 kB, the overlay module), no new eager chunk. One transient vitest failure on the
+  first run of the session, four clean runs after — not reproduced.
+- Docs: docs/reference/embed-protocol.md gained the `overlay3d` and `pointerMoved` rows;
+  docs/embedding.md the conversation steps. DECISIONS.md records the choices.
+- Review fixes (same day): the hook is called every render while hovering, so unchanged
+  repeats (tile loads, zoom easing) are now dropped in `queuePointer`; the e2e reads the
+  newest message rather than re-moving to the same spot. The standalone snapshot spec
+  had been failing on every build since the Help "Version <commit>, built <time>" row
+  arrived (1b643cb) — that row is now normalised to "Version <build>" in the spec and
+  fixture. Re-run: vitest 579/579, lint and tsc clean, embed e2e 21/21, menus /
+  ground-and-sky / stretch-slider 7/7.
+- Separate commits: `resetView` now restores the linear transform (mode 0, the start-up
+  default in app/state.ts) instead of sqrt; vite dev/preview serves `../testdata/out/`
+  at `/out/` with Range support for testing multi-GB files.
+
+## 2026-12-05 — clean-up for a public copy (user request, no plan)
+
+- Personal paths replaced by neutral defaults (`/mnt/d/Dropbox/lcmsworld`); a machine's
+  real paths go in `~/.profile` (SETUP.md step 2). Non-public data files are named
+  neutrally in code, tests and notes (`datasetA` … `datasetD`); PRIDE files
+  (PXD000001, PXD039578) keep their names. Local copies are linked under the neutral
+  names in gitignored folders (`testdata/mzml/`, `testdata/out/`, `viewer/public/`).
+- Notes on the out-of-repository plugin work made generic (no plugin names or words).
+- Checks: vitest 579/579, lint, tsc, cargo fmt clean; e2e root-tiles + ms2-real-data 5/5
+  through the neutral-name links.

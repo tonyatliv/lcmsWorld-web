@@ -19,6 +19,8 @@ import { HOST_TYPES, makeProtocol, OK, errResult, type ExecResult, type HostMsg,
 import { chooseTransport, makeTransport } from "./transport.ts";
 import { annotationForId, bindAnnotation, clearBoundAnnotations, idForAnnotation } from "./hostids.ts";
 import { hostItemToAnnotation, sameAnnotation } from "./hostAnn.ts";
+import { parseOverlayLines, type OverlayLine } from "../overlay/overlay.ts";
+import type { PointerMoved } from "./hooks.ts";
 
 /** settings key of embedded mode: an embedded copy on the same origin must never
  * touch the standalone settings (3.2) */
@@ -55,6 +57,9 @@ export interface EmbedDeps {
   selectSpectrum(sel: { row: number } | { nativeId: string }): Promise<number | null>;
   /** `settings` (3.5): apply an allow-listed partial and save it under the embed key */
   applyEmbedSettings(partial: Partial<AppSettings>): void;
+  /** `overlay3d` (user request 2026-12-05): replace the host 3D overlay (empty
+   * lines clears it); drawn as received on the 2D overlay canvas, never tiled */
+  applyOverlay(lines: OverlayLine[]): void;
 }
 
 /** the message types this build answers (capabilities of `ready`, 3.6) */
@@ -71,6 +76,7 @@ const SUPPORTED: readonly HostType[] = [
   "show",
   "selectSpectrum",
   "settings",
+  "overlay3d",
 ];
 
 let deps: EmbedDeps | null = null;
@@ -99,6 +105,7 @@ export function install(): void {
     },
     pointPicked: (p) => send({ v: 1, type: "pointPicked", mz: p.mz, rt: p.rt, intensity: p.intensity }),
     spectrumSelected: (rows, nativeIds) => send({ v: 1, type: "spectrumSelected", rows, nativeIds }),
+    pointerMoved: (p) => queuePointer(p),
     viewChanged: () => queueViewEvent(),
   };
   useSettingsKey(EMBED_SETTINGS_KEY);
@@ -153,6 +160,61 @@ function queueViewEvent(): void {
     return;
   }
   arm();
+}
+
+// ---------------------------------------------------------------- pointerMoved
+
+const POINTER_MS = 50; // hover is cursor tracking: faster than the view summary's 250 ms
+let lastPointerSent = 0;
+let pointerTrailer: ReturnType<typeof setTimeout> | null = null;
+/** the newest position, so the trailer sends where the pointer actually stopped
+ * (a captured argument would send a stale one) */
+let pendingPointer: PointerMoved | null = null;
+
+function sendPointer(p: PointerMoved | null): void {
+  if (p === null) send({ v: 1, type: "pointerMoved", x: null, y: null, mz: null, rt: null, intensity: null });
+  else send({ v: 1, type: "pointerMoved", x: p.x, y: p.y, mz: p.mz, rt: p.rt, intensity: p.intensity });
+}
+
+function firePointer(): void {
+  pointerTrailer = null;
+  const since = performance.now() - lastPointerSent;
+  if (since >= POINTER_MS) {
+    lastPointerSent = performance.now();
+    sendPointer(pendingPointer);
+  } else {
+    pointerTrailer = setTimeout(firePointer, POINTER_MS - since);
+  }
+}
+
+/** at most every 50 ms, plus once after the pointer stops (the viewChanged pattern).
+ * A leave (null) goes out at once and cancels a pending trailer: the highlight must
+ * clear when the pointer does, whatever the gate. */
+function queuePointer(p: PointerMoved | null): void {
+  if (p === null) {
+    if (pointerTrailer !== null) {
+      clearTimeout(pointerTrailer);
+      pointerTrailer = null;
+    }
+    pendingPointer = null;
+    lastPointerSent = performance.now();
+    sendPointer(null);
+    return;
+  }
+  // render() reports the hover every frame (tile loads, zoom easing); only a change
+  // of position or pick is news to the host
+  const last = pendingPointer;
+  if (last !== null && last.x === p.x && last.y === p.y && last.mz === p.mz && last.rt === p.rt && last.intensity === p.intensity)
+    return;
+  pendingPointer = p;
+  const since = performance.now() - lastPointerSent;
+  if (since >= POINTER_MS) {
+    lastPointerSent = performance.now();
+    sendPointer(p);
+    if (pointerTrailer === null) pointerTrailer = setTimeout(firePointer, POINTER_MS);
+    return;
+  }
+  if (pointerTrailer === null) pointerTrailer = setTimeout(firePointer, POINTER_MS - since);
 }
 
 // ----------------------------------------------------------------- executors
@@ -450,6 +512,16 @@ const SETTINGS_KEYS = [
   "resolution",
 ] as const;
 
+/** `overlay3d` (user request 2026-12-05): the host's small chunk of 3D data, drawn
+ * as received on the 2D overlay canvas. Each message replaces the whole overlay;
+ * an empty lines array clears it. parseOverlayLines names the bad field. */
+function doOverlay3d(m: HostMsg): ExecResult {
+  const parsed = parseOverlayLines(m.lines);
+  if ("error" in parsed) return errResult(parsed.error);
+  deps?.applyOverlay(parsed.lines);
+  return { ok: true, extra: { lines: parsed.lines.length, points: parsed.lines.reduce((s, l) => s + l.points.length, 0) } };
+}
+
 /** `settings` (3.5): values are shape-checked by the protocol; types land through
  * the typed Partial. An empty settings message (unknown keys are refused upstream)
  * applies nothing and is an error, so a typo does not reply ok. */
@@ -504,6 +576,7 @@ export function start(d: EmbedDeps, params: URLSearchParams): void {
     show: doShow,
     selectSpectrum: doSelectSpectrum,
     settings: doSettings,
+    overlay3d: doOverlay3d,
   });
   made.transport.onMessage((data) => proto.handle(data));
   const gl = document.querySelector("#gl");

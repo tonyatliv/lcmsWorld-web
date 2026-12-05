@@ -101,6 +101,9 @@
       #axes { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
       /* annotation labels (PLAN_ANNOTATIONS M3) */
       #annotations { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+      /* host 3D overlay (user request 2026-12-05): a 2D canvas above #gl, drawn
+       * through the same projector; pointer-events none so the view stays draggable */
+      #overlay3d { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
       /* N5: the Annotations panel */
       #ann-panel { position: absolute; right: 8px; top: 8px; width: 340px; max-height: calc(100% - 16px);
@@ -207,6 +210,7 @@
     <div id="main">
       <div id="stage">
         <canvas id="gl"></canvas>
+        <canvas id="overlay3d"></canvas>
         <div id="axes"></div>
         <div id="annotations"></div>
         <div id="banner" hidden><span id="banner-text"></span></div>

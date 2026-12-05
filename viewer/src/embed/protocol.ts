@@ -22,6 +22,7 @@ export const HOST_TYPES = [
   "selectSpectrum",
   "settings",
   "getView",
+  "overlay3d",
 ] as const;
 export type HostType = (typeof HOST_TYPES)[number];
 
@@ -141,6 +142,11 @@ export function checkFields(type: HostType, m: Record<string, unknown>): string 
       }
       return null;
     }
+    case "overlay3d":
+      // the full shape check is parseOverlayLines() in the executor (same reply,
+      // one source of truth for the named errors); only the outer shape is checked here
+      if (!Array.isArray(m.lines)) return "overlay3d.lines must be an array of {points, color?, width?}";
+      return null;
     case "close":
     case "reset":
     case "getView":

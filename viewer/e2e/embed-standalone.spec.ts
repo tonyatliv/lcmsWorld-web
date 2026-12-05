@@ -34,7 +34,10 @@ async function readMenus(page: Page): Promise<MenuSnap[]> {
     await tops.nth(i).click();
     const popup = page.locator(".menu-popup").first();
     await popup.waitFor({ state: "visible" });
-    const items = (await popup.locator(".menu-row .menu-label").allTextContents()).map((s) => s.trim());
+    // the Help "Version <commit>, built <time>" row differs on every build: keep its place, not its text
+    const items = (await popup.locator(".menu-row .menu-label").allTextContents()).map((s) =>
+      s.trim().replace(/^Version .*/, "Version <build>"),
+    );
     out.push({ label, items });
     await page.keyboard.press("Escape");
     await expect(page.locator(".menu-popup")).toHaveCount(0);
