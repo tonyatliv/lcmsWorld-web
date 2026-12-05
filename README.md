@@ -91,3 +91,8 @@ can; if you expect to re-index a file, build it with `--lossless`.
 ## Hosting the viewer (S14)
 
 See [docs/user/hosting.md](docs/user/hosting.md).
+
+## Licence
+
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`), the licence of the original
+lcmsWorld this viewer is ported from. See [LICENSE](LICENSE).
