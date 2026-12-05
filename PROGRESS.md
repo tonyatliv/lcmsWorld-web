@@ -393,3 +393,21 @@ awaiting the user's eyes on real levels for tuning.
 - Notes on the out-of-repository plugin work made generic (no plugin names or words).
 - Checks: vitest 579/579, lint, tsc, cargo fmt clean; e2e root-tiles + ms2-real-data 5/5
   through the neutral-name links.
+
+## 2026-12-05 — embed release 0.1.1 preparation (user request, no plan)
+
+- The 0.1.0 C# bridge could not open a file: its data answers had no CORS headers, and
+  the page (lcmsviewer.local) reads lcmsdata.local cross-origin. Reproduced on Windows
+  (WebView2 158, .NET Framework 4.8): `open` -> "Failed to fetch"; with the headers, pass.
+- The bridge is now a real file, `examples/webview2/LcmsEmbed.cs` (C# 7.3; net462+ / net6+):
+  ServeFile (registered files only), CORS + OPTIONS, exact-range response stream, suffix
+  ranges, HEAD, 416, FileShare.ReadWrite, Ready (re-fires on reload), Request/reply
+  correlation, UserDataFolder. Compile check `examples/webview2/check` (net48 +
+  net8.0-windows, 0 warnings); runtime check `scripts/check-webview2-host.sh` (WinForms
+  window on Windows through WSL interop): config/open/goto/getView all ok.
+- Viewer: a fetch that gets no readable answer now names the likely causes (unreachable,
+  or cross-origin without CORS headers) instead of a bare "Failed to fetch".
+- Release zip gains `tools/windows-x64/lcms.exe` and `tools/linux-x64/lcms` (static musl),
+  built with paths remapped; one-off set-up `scripts/install-release-tools.sh` (MinGW).
+  check-release.mjs converts a tracked mzML with both and opens the result in the viewer.
+- Checks: vitest 580/580, lint, tsc clean; C# compile check 0 warnings / 0 errors.

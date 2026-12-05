@@ -12,9 +12,22 @@ export class HttpRangeSource implements ByteSource {
   }
 
   async read(offset: number, length: number): Promise<ArrayBuffer> {
-    const res = await fetch(this.url, {
-      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
-    });
+    let res: Response;
+    try {
+      res = await fetch(this.url, {
+        headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+      });
+    } catch (e) {
+      // fetch rejects (a bare "Failed to fetch") when the request never got an answer the
+      // page may read: no server, a network error, or a cross-origin answer without
+      // Access-Control-Allow-Origin. Name the likely causes for whoever serves the file.
+      throw new Error(
+        `could not read ${this.url} (${e instanceof Error ? e.message : String(e)}): the server is unreachable, ` +
+          "or it serves another origin without CORS headers (Access-Control-Allow-Origin for this page, " +
+          "and Access-Control-Expose-Headers: Content-Range)",
+        { cause: e },
+      );
+    }
     if (res.status === 200) {
       // a whole-file answer: don't download it
       void res.body?.cancel().catch(() => {});

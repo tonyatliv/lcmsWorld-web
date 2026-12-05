@@ -23,22 +23,19 @@ The embedded page talks JSON messages over whichever carrier its URL picks:
 
 ## What the host must provide
 
-- The viewer's built `dist/` files over https at a stable origin. In WebView2 that is
-  `SetVirtualHostNameToFolderMapping("lcmsviewer.local", distFolder, Allow)` and a page of
-  `https://lcmsviewer.local/index.html?embed=1`.
-- Each `.lcms` file under a URL that answers **Range requests with 206** and `Content-Range`
-  (the reader is a ranged HTTP source; a plain 200-only answer fails with a named error).
+- The viewer's built files (the release zip's `viewer/` folder, or `dist/` without its
+  `demo/`, `fixtures/` and `local/` folders) over http(s) at a stable origin. In WebView2 that
+  is `SetVirtualHostNameToFolderMapping("lcmsviewer.local", viewerFolder, Allow)` and a page
+  of `https://lcmsviewer.local/index.html?embed=1`.
+- Each `.lcms` file under a URL that answers **Range requests with 206**, exactly the bytes
+  asked for, and `Content-Range` (the reader is a ranged HTTP source; a plain 200-only answer
+  fails with a named error). The viewer only sends `GET` with `Range: bytes=<from>-<to>`.
+- **CORS when the data is on another origin** (the usual set-up: page on one host, data on
+  another): every data answer carries `Access-Control-Allow-Origin: <the page's origin>` and
+  `Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges`. Without it
+  the browser withholds the answer and `open` fails with "could not read …". Also send
+  `config` with `allowCrossOrigin: true` before `open`, or the viewer refuses the URL.
 - RT in **seconds** in every message (a host that works in minutes converts at the boundary).
-- The page origin and the data origin differ in the usual setup, so `open` refuses the URL —
-  send `config` with `allowCrossOrigin: true` first.
-
-### The virtual-host mapping and Range requests
-
-Whether `SetVirtualHostNameToFolderMapping` itself answers a `Range` request with 206 is
-**not verified**: the check needs a Windows machine with WebView2, which was not available
-when this was written, so consider it unknown and use the `WebResourceRequested` route below
-— it works either way. (If you do check it and the mapping serves 206, serving `.lcms`
-straight from a second mapping is enough and the handler can go.)
 
 ## A conversation
 
@@ -71,171 +68,121 @@ settings on the same origin; the per-file stored view is switched off entirely.
 
 ## Example host (C#: WPF or WinForms + WebView2)
 
-Not built or tested here — the shape the host code takes. Add the NuGet package
-`Microsoft.Web.WebView2`. The `CoreWebView2` object behind the WPF and WinForms controls
-is the same, so everything lives in one bridge class and each host is twenty lines of
-glue. (This example is a WebView2 host; the notes at the end cover hosts without
-WebView2.)
+[`examples/webview2/LcmsEmbed.cs`](../examples/webview2/LcmsEmbed.cs) is a complete bridge
+class (the release zip carries it as `host-example/LcmsEmbed.cs`). It is written in C# 7.3, so
+it compiles for .NET Framework 4.6.2+ (add the `System.Text.Json` NuGet package) as well as
+.NET 6+; `examples/webview2/check` compile-checks it for .NET Framework 4.8 and .NET 8, and
+`scripts/check-webview2-host.sh` runs it in a real WinForms window on Windows (from WSL).
+Add the NuGet package `Microsoft.Web.WebView2` to your project.
 
-### The bridge: message relay plus Range serving
+What it does:
+
+- `Attach(coreWebView2, viewerFolder)` serves the viewer at `https://lcmsviewer.local/` and
+  starts relaying; `Navigate()` loads `index.html?embed=1`.
+- `ServeFile(path)` registers one local `.lcms` file and returns its URL for `open`
+  (`https://lcmsdata.local/<n>/<name>`). Only registered files are served — never a whole
+  folder — with Range → 206 (also suffix ranges, `HEAD`, 416 for a bad range), the CORS
+  headers above, an `OPTIONS` answer, a response stream that ends exactly at the range, and
+  `FileShare.ReadWrite` so a file still being written can be viewed.
+- `Ready` fires when the page has started — and again after a page reload, when the page is
+  empty again: send `config` and `open` from this event, not once at start-up.
+- `Request(type, fields, onReply)` sends `{v: 1, type, id, …fields}` and calls `onReply` with
+  the matching `reply`; `Send(type, fields)` sends without an id; `MessageReceived(type, msg)`
+  sees every message (events such as `pointPicked`, `annotationClicked`, `error`).
+- `UserDataFolder(appName)` returns `%LOCALAPPDATA%\<appName>\WebView2` for
+  `CoreWebView2Environment.CreateAsync`. Pass one: the default user-data folder sits beside
+  the .exe, which is not writable once the application is installed under Program Files.
+
+### WinForms
 
 ```csharp
 using System;
 using System.IO;
-using System.Text.Json;
-using System.Text.RegularExpressions;
+using System.Windows.Forms;
+using LcmsWorld.Embed;
 using Microsoft.Web.WebView2.Core;
-
-/// Attach to a CoreWebView2; serves the viewer's dist/ and the .lcms files over
-/// https (the data with Range support), and relays the JSON protocol messages.
-public sealed class LcmsEmbed
-{
-    public const string ViewerHost = "lcmsviewer.local";
-    public const string DataHost = "lcmsdata.local";
-    private CoreWebView2 _cvw = null!;
-
-    /// one protocol message from the page, as JSON text ({v:1, type:…})
-    public event Action<string>? MessageReceived;
-
-    public void Attach(CoreWebView2 cvw, string distFolder, string dataFolder)
-    {
-        _cvw = cvw;
-        // the viewer page, served over https from the built dist/
-        cvw.SetVirtualHostNameToFolderMapping(ViewerHost, distFolder, CoreWebView2HostResourceAccessKind.Allow);
-        // the .lcms files, served by hand so Range gets a 206
-        cvw.AddWebResourceRequestedFilter($"https://{DataHost}/**", CoreWebView2WebResourceContext.All);
-        cvw.WebResourceRequested += (_, e) => Serve(dataFolder, e);
-        cvw.WebMessageReceived += (_, e) => MessageReceived?.Invoke(e.WebMessageAsJson);
-    }
-
-    public void Navigate() => _cvw.Navigate($"https://{ViewerHost}/index.html?embed=1");
-
-    /// call on the UI thread (WPF: Dispatcher.Invoke from a worker)
-    public void Send(object msg) => _cvw.PostWebMessageAsJson(JsonSerializer.Serialize(msg));
-
-    private void Serve(string dataFolder, CoreWebView2WebResourceRequestedEventArgs e)
-    {
-        var uri = e.Request.Uri;
-        var rel = uri[(uri.IndexOf(DataHost, StringComparison.Ordinal) + DataHost.Length + 1)..].Split('?')[0];
-        var root = Path.GetFullPath(dataFolder) + Path.DirectorySeparatorChar;
-        var path = Path.GetFullPath(Path.Combine(root, Uri.UnescapeDataString(rel)));
-        if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return; // no "../" escapes
-        if (!File.Exists(path)) return;                       // let the request 404
-        var len = new FileInfo(path).Length;
-        long start = 0, end = len - 1;
-        var status = 200;
-        var range = e.Request.Headers.Contains("Range") ? e.Request.Headers.GetHeader("Range") : null;
-        var m = range is null ? null : Regex.Match(range, @"bytes=(\d*)-(\d*)");
-        if (m is { Success: true })
-        {
-            status = 206;
-            if (m.Groups[1].Value.Length > 0) start = long.Parse(m.Groups[1].Value);
-            if (m.Groups[2].Value.Length > 0) end = Math.Min(long.Parse(m.Groups[2].Value), len - 1);
-        }
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read);
-        stream.Seek(start, SeekOrigin.Begin);
-        var headers =
-            $"Content-Length: {end - start + 1}\r\n" +
-            "Content-Type: application/octet-stream\r\n" +
-            $"Content-Range: bytes {start}-{end}/{len}\r\n" +
-            "Accept-Ranges: bytes\r\n";
-        e.Response = _cvw.Environment.CreateWebResourceResponse(
-            stream, status, status == 206 ? "Partial Content" : "OK", headers);
-    }
-}
-```
-
-### WPF glue
-
-```xml
-<Window x:Class="LcmsDemo.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf">
-  <Grid>
-    <wv2:WebView2 x:Name="web"/>
-  </Grid>
-</Window>
-```
-
-```csharp
-public partial class MainWindow : Window
-{
-    private readonly LcmsEmbed embed = new();
-
-    public MainWindow(string distFolder, string dataFolder)
-    {
-        InitializeComponent();
-        Loaded += async (_, _) =>
-        {
-            // userDataFolder decides where the page's localStorage lives — which is
-            // where the viewer's embedded settings (lcmsworld.embed.settings) persist
-            var env = await CoreWebView2Environment.CreateAsync(
-                userDataFolder: Path.Combine(Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData), "LcmsDemo", "webview2"));
-            await web.EnsureCoreWebView2Async(env);
-            embed.Attach(web.CoreWebView2, distFolder, dataFolder);
-            embed.MessageReceived += OnLcmsMessage;
-            embed.Navigate();
-        };
-    }
-
-    // WebView2 delivers events on the UI thread, so this can touch the window directly.
-    // A worker thread drives the viewer with Dispatcher.Invoke(() => embed.Send(msg)).
-    private void OnLcmsMessage(string json)
-    {
-        // parse with System.Text.Json: {v:1, type:"ready"|"reply"|"error"|…}
-        // (docs/reference/embed-protocol.md). On "ready":
-        //   embed.Send(new { v = 1, type = "config", id = "0", allowCrossOrigin = true });
-        //   embed.Send(new { v = 1, type = "open", id = "1",
-        //                    url = $"https://{LcmsEmbed.DataHost}/run001.lcms", label = "Run 1" });
-        // Events to show in the window: annotationClicked, pointPicked,
-        // spectrumSelected, and viewChanged (after config.viewEvents).
-    }
-}
-```
-
-### WinForms glue
-
-```csharp
 using Microsoft.Web.WebView2.WinForms;
 
-public partial class MainForm : Form
+public class ViewerForm : Form
 {
-    private readonly WebView2 web = new();
-    private readonly LcmsEmbed embed = new();
+    private readonly WebView2 web = new WebView2 { Dock = DockStyle.Fill };
+    private readonly LcmsEmbed embed = new LcmsEmbed();
 
-    public MainForm(string distFolder, string dataFolder)
+    public ViewerForm(string lcmsPath)
     {
         Controls.Add(web);
-        web.Dock = DockStyle.Fill;
-        Load += async (_, _) =>
+        Load += async (s, e) =>
         {
-            await web.EnsureCoreWebView2Async();      // default user-data folder
-            embed.Attach(web.CoreWebView2, distFolder, dataFolder);
-            embed.MessageReceived += OnLcmsMessage;   // same body as the WPF one
+            var env = await CoreWebView2Environment.CreateAsync(null, LcmsEmbed.UserDataFolder("MyApp"));
+            await web.EnsureCoreWebView2Async(env);
+            embed.Attach(web.CoreWebView2, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "viewer"));
+            embed.Ready += () => embed.Request("config", new { allowCrossOrigin = true, menus = "view" }, _ =>
+                embed.Request("open", new { url = embed.ServeFile(lcmsPath), label = Path.GetFileName(lcmsPath) },
+                    reply => { /* reply.GetProperty("ok"); reply.GetProperty("meta") */ }));
+            embed.MessageReceived += (type, msg) =>
+            {
+                if (type == "pointPicked") { /* msg.GetProperty("mz"), "rt" (seconds), "intensity" */ }
+            };
             embed.Navigate();
         };
     }
 
-    private void OnLcmsMessage(string json) { /* as in the WPF glue above */ }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) embed.Dispose();
+        base.Dispose(disposing);
+    }
 }
 ```
+
+### WPF
+
+The same calls, with the WPF control (`Microsoft.Web.WebView2.Wpf.WebView2`, placed in XAML
+as `<wv2:WebView2 x:Name="web"/>`) and the set-up in the window's `Loaded` handler.
+
+### Patterns
+
+- Wait for `open`'s reply before `annotations`, `select` or navigation: it arrives once the
+  first tiles are drawn.
+- To show an item the host knows about: `select {annId}` when it was sent as an annotation;
+  if that answers `ok: false` (no such annotation), fall back to `goto {mz, rt, mzSpan,
+  rtSpan}`.
+- When the user picks something in the host while a reply is pending, keep a flag so the
+  host does not echo the viewer's own `annotationClicked` back as a new `select`.
+
+## Converting files: `lcms` / `lcms.exe`
+
+The release zip carries the command-line builder for Windows (`tools/windows-x64/lcms.exe`)
+and Linux (`tools/linux-x64/lcms`, a static binary):
+
+```
+lcms build run.mzML -o run.lcms          # an mzML file
+lcms build - -o run.lcms --source-name run.raw --source-size <bytes> < scans.bin
+lcms verify run.lcms --source run.mzML   # optional: check the result
+```
+
+The second form reads a **scan stream** on standard input — the binary format a host with its
+own reader (for example a vendor raw-file library) writes. It is specified in
+[`plans/PLAN_SERVER.md`](../plans/PLAN_SERVER.md) §1.4 (version 1, MS1 scans) and
+[`plans/PLAN_MS2_CONVERT.md`](../plans/PLAN_MS2_CONVERT.md) §1.10 (version 2, adds MS2
+records); writers should produce version 2. Build to a temporary name and rename when `lcms` exits 0, so
+the viewer never opens a half-written file. `lcms build --help` lists the options.
 
 ## Host notes
 
 - **WebView2 Runtime**: preinstalled on current Windows 11; ship the Evergreen bootstrapper
   (or pin the fixed-version runtime) for Windows 10 machines.
-- **Threading**: `WebMessageReceived` and `WebResourceRequested` arrive on the UI thread.
-  `Send` must too — from a worker use the `Dispatcher` (WPF) or the control's `Invoke`.
-  Keep `open` awaited through its `reply`, not guessed at: the reply arrives when the
-  first tiles are drawn.
-- **Persistence**: the page's localStorage lives in the user-data folder of the
-  environment, so pass a deliberate `userDataFolder` if the viewer's embedded settings
-  should survive between runs or installs.
+- **Threading**: `WebMessageReceived` and `WebResourceRequested` arrive on the UI thread, and
+  `Send`/`Request` must be called there too — from a worker use the `Dispatcher` (WPF) or the
+  control's `BeginInvoke` (WinForms).
+- **Installers**: ship the `viewer/` folder, `Microsoft.Web.WebView2.Core.dll`,
+  `Microsoft.Web.WebView2.WinForms.dll` (or `.Wpf.dll`), the native `WebView2Loader.dll`, and
+  on .NET Framework `System.Text.Json.dll` with its dependencies — and `lcms.exe` if you
+  convert files.
 - **Hosts without WebView2**: any embedded browser can carry this protocol — it is JSON
   either over `chrome.webview`-style messaging (wire your webview's script-message
   handler to the same `send`/`onmessage` pair) or, simplest, over the **iframe
   transport** (`?embed=1&transport=parent&parentOrigin=<your origin>`): load the page in
   an iframe and exchange `postMessage` objects with it. What every host must still
-  provide is unchanged: the `dist/` files at a stable origin and the `.lcms` files over
-  HTTP with Range → 206.
+  provide is unchanged: the viewer files at a stable origin and the `.lcms` files over
+  HTTP with Range → 206 (plus CORS when they are on another origin).

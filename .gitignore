@@ -3,6 +3,10 @@ target/
 viewer/src/wasm-pkg/
 tools/raw2scans/bin/
 tools/raw2scans/obj/
+examples/webview2/check/bin/
+examples/webview2/check/obj/
+examples/webview2/smoke/bin/
+examples/webview2/smoke/obj/
 
 # Node, Vite and Playwright output
 node_modules/

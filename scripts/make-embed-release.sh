@@ -6,13 +6,19 @@
 # Output: release/lcmsworld-viewer-embed-<version>.zip (release/ is gitignored), holding
 #   viewer/                     the built viewer: index.html, assets/, favicon.svg only
 #                               (no demo, fixture, local test or plugin files)
-#   host-example/LcmsEmbed.cs   the WebView2 bridge, taken from docs/embedding.md
+#   host-example/LcmsEmbed.cs   the WebView2 bridge (examples/webview2/LcmsEmbed.cs),
+#                               compile-checked for .NET Framework 4.8 and .NET 8 first
+#   tools/windows-x64/lcms.exe  the command-line builder (mzML / scan stream -> .lcms)
+#   tools/linux-x64/lcms        the same, a static Linux binary
 #   README.md                   docs/release/embed-README.md with the version filled in
 #   LICENSE, VERSION
-# The wasm module is rebuilt with local paths remapped (no home folder in the panic
-# locations). The build reports "<version> (<commit>)" in `ready` and Help > About. Run it from a clean
-# checkout of the commit the release is tagged at: the script refuses uncommitted changes
-# to tracked files. Then check the zip with: node viewer/scripts/check-release.mjs <zip>
+# One-off set-up: bash scripts/install-release-tools.sh (MinGW for lcms.exe, Rust targets).
+# The wasm module and lcms binaries are built with local paths remapped (no home folder in
+# panic locations). The build reports "<version> (<commit>)" in `ready` and Help > About.
+# Run it from a clean checkout of the commit the release is tagged at: the script refuses
+# uncommitted changes to tracked files. Then check the zip:
+#   node viewer/scripts/check-release.mjs release/<name>.zip
+#   bash scripts/check-webview2-host.sh release/<name>/viewer     (WSL + Windows only)
 set -euo pipefail
 
 VERSION="${1:-}"
@@ -33,23 +39,39 @@ esac
 NAME="lcmsworld-viewer-embed-$VERSION"
 OUT="$REPO/release/$NAME"
 
+REMAP="--remap-path-prefix=$HOME=/build"
+command -v dotnet >/dev/null || { echo "the .NET SDK is missing (scripts/install-release-tools.sh)"; exit 1; }
+echo "compile-checking examples/webview2/LcmsEmbed.cs (net48, net8.0-windows)"
+dotnet build examples/webview2/check -v q -nologo -warnaserror >/dev/null \
+  || { echo "C# check failed: run 'dotnet build examples/webview2/check' to see why"; exit 1; }
+
+echo "building lcms for Windows and Linux"
+for t in x86_64-pc-windows-gnu x86_64-unknown-linux-musl; do
+  RUSTFLAGS="$REMAP -C strip=symbols" cargo build --release -q -p lcms-cli --target "$t" \
+    || { echo "lcms build for $t failed (bash scripts/install-release-tools.sh sets up the targets)"; exit 1; }
+done
+WIN_EXE="target/x86_64-pc-windows-gnu/release/lcms.exe"
+LINUX_BIN="target/x86_64-unknown-linux-musl/release/lcms"
+for b in "$WIN_EXE" "$LINUX_BIN"; do
+  if grep -aq "$HOME" "$b"; then echo "$b still names $HOME"; exit 1; fi
+done
+
 echo "building the wasm module (paths under \$HOME written as /build)"
-(cd viewer && RUSTFLAGS="--remap-path-prefix=$HOME=/build" npm run wasm >/dev/null 2>&1) \
+(cd viewer && RUSTFLAGS="$REMAP" npm run wasm >/dev/null 2>&1) \
   || { echo "wasm build failed: run 'cd viewer && npm run wasm' to see why"; exit 1; }
 if grep -aq "$HOME" viewer/src/wasm-pkg/*.wasm; then echo "the wasm module still names $HOME"; exit 1; fi
 echo "building the viewer ($VERSION, $COMMIT)"
 (cd viewer && LCMS_BUILD_LABEL="$VERSION ($COMMIT)" npm run build >/dev/null)
 
 rm -rf "$OUT" "$OUT.zip"
-mkdir -p "$OUT/viewer" "$OUT/host-example"
+mkdir -p "$OUT/viewer" "$OUT/host-example" "$OUT/tools/windows-x64" "$OUT/tools/linux-x64"
 # only the viewer itself: everything vite copied from public/ (demo, fixtures, local) stays out
 cp -a viewer/dist/index.html viewer/dist/favicon.svg viewer/dist/assets "$OUT/viewer/"
 
-# the bridge class: the first csharp block after the "### The bridge" heading
-awk '/^### The bridge/ {f=1} f && /^```csharp/ {c=1; next} c && /^```/ {exit} c' docs/embedding.md \
-  > "$OUT/host-example/LcmsEmbed.cs"
-grep -q "public sealed class LcmsEmbed" "$OUT/host-example/LcmsEmbed.cs" \
-  || { echo "could not extract LcmsEmbed from docs/embedding.md"; exit 1; }
+cp examples/webview2/LcmsEmbed.cs "$OUT/host-example/LcmsEmbed.cs"
+cp "$WIN_EXE" "$OUT/tools/windows-x64/lcms.exe"
+cp "$LINUX_BIN" "$OUT/tools/linux-x64/lcms"
+chmod 755 "$OUT/tools/linux-x64/lcms"
 
 sed -e "s|{{VERSION}}|$VERSION|g" -e "s|{{COMMIT}}|$COMMIT|g" -e "s|{{REPO}}|$REPO_URL|g" \
   docs/release/embed-README.md > "$OUT/README.md"

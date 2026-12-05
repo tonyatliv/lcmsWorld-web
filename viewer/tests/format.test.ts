@@ -224,6 +224,15 @@ describe("HttpRangeSource", () => {
     vi.unstubAllGlobals();
   });
 
+  it("a fetch that gets no readable answer (e.g. CORS) names the likely causes", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const src = new HttpRangeSource("https://data.example/run.lcms");
+    await expect(src.read(0, 64)).rejects.toThrow(
+      /could not read https:\/\/data\.example\/run\.lcms \(Failed to fetch\): .*Access-Control-Allow-Origin/,
+    );
+    vi.unstubAllGlobals();
+  });
+
   it("a 404 is reported as not found", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 404, ok: false, headers: new Headers() }));
     const src = new HttpRangeSource("/missing.lcms");

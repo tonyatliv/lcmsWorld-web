@@ -2,7 +2,10 @@
 //   node scripts/check-release.mjs ../release/lcmsworld-viewer-embed-<version>.zip
 // Unzips it to a temporary folder, serves viewer/ and a test .lcms (with Range -> 206)
 // from a small local server, and in headless Chromium checks:
-//   1. the zip holds only viewer/{index.html,favicon.svg,assets}, host-example/, README.md,
+//   0. tools/linux-x64/lcms converts a tracked mzML fixture and `lcms verify --source`
+//      passes; under WSL, tools/windows-x64/lcms.exe converts it too (via interop) and both
+//      outputs verify; the converted file is what the viewer opens below;
+//   1. the zip holds only viewer/{index.html,favicon.svg,assets}, host-example/, tools/, README.md,
 //      LICENSE, VERSION;
 //   2. WebView2 transport (chrome.webview stand-in): ready carries "<version> (...)" and the
 //      capabilities, config and open answer ok, open's reply has the file's meta;
@@ -26,7 +29,7 @@ if (!zip || !existsSync(zip)) {
   process.exit(1);
 }
 const here = path.dirname(fileURLToPath(import.meta.url));
-const dataFile = path.resolve(here, "../public/fixtures/small_ms2.lcms");
+const mzml = path.resolve(here, "../public/fixtures/frag_demo.mzML");
 const tmp = mkdtempSync(path.join(os.tmpdir(), "lcms-release-"));
 const failures = [];
 const check = (ok, what) => {
@@ -34,14 +37,53 @@ const check = (ok, what) => {
   if (!ok) failures.push(what);
 };
 
-execFileSync("python3", ["-c", "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])", zip, tmp]);
+// extract with the stored permissions (zipfile.extractall drops them): a user's unzip keeps
+// the executable bit of tools/linux-x64/lcms, so this check relies on the zip carrying it
+execFileSync("python3", ["-c", [
+  "import os,sys,zipfile",
+  "z=zipfile.ZipFile(sys.argv[1])",
+  "for i in z.infolist():",
+  "    p=z.extract(i, sys.argv[2])",
+  "    m=(i.external_attr>>16)&0o777",
+  "    if m: os.chmod(p, m)",
+].join("\n"), zip, tmp]);
 const [top] = readdirSync(tmp);
 const root = path.join(tmp, top);
 const version = readFileSync(path.join(root, "VERSION"), "utf8").split("\n")[0];
 
 // 1. contents
 const topEntries = readdirSync(root).sort().join(",");
-check(topEntries === "LICENSE,README.md,VERSION,host-example,viewer", `zip top level: ${topEntries}`);
+check(topEntries === "LICENSE,README.md,VERSION,host-example,tools,viewer", `zip top level: ${topEntries}`);
+const toolEntries = ["linux-x64", "windows-x64"].map((d) => `${d}/${readdirSync(path.join(root, "tools", d)).join("+")}`).join(",");
+check(toolEntries === "linux-x64/lcms,windows-x64/lcms.exe", `tools/: ${toolEntries}`);
+
+// 0. the converters
+const lcmsLinux = path.join(root, "tools", "linux-x64", "lcms");
+const dataFile = path.join(tmp, "converted.lcms");
+const run = (cmd, args) => {
+  try {
+    return { ok: true, out: execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) };
+  } catch (e) {
+    return { ok: false, out: `${e.stdout ?? ""}${e.stderr ?? ""}` || String(e.message) };
+  }
+};
+const b1 = run(lcmsLinux, ["build", mzml, "-o", dataFile]);
+check(b1.ok, `linux lcms build of frag_demo.mzML${b1.ok ? "" : ": " + b1.out.trim()}`);
+const v1 = run(lcmsLinux, ["verify", dataFile, "--source", mzml]);
+check(v1.ok && /structure: OK/.test(v1.out), `linux lcms verify --source: ${v1.out.trim().split("\n").join(" | ")}`);
+if (existsSync("/proc/sys/fs/binfmt_misc/WSLInterop")) {
+  const exe = path.join(root, "tools", "windows-x64", "lcms.exe");
+  const winOut = path.join(tmp, "converted-win.lcms");
+  const wp = (p) => execFileSync("wslpath", ["-w", p], { encoding: "utf8" }).trim();
+  const b2 = run(exe, ["build", wp(mzml), "-o", wp(winOut)]);
+  check(b2.ok, `lcms.exe build (Windows, via WSL interop)${b2.ok ? "" : ": " + b2.out.trim()}`);
+  const v2 = run(lcmsLinux, ["verify", winOut, "--source", mzml]);
+  check(v2.ok && /structure: OK/.test(v2.out), "lcms.exe output verifies against the mzML");
+  const v3 = run(exe, ["verify", wp(dataFile)]);
+  check(v3.ok && /structure: OK/.test(v3.out), "lcms.exe verify reads the Linux build");
+} else {
+  console.log("not run  lcms.exe (needs WSL interop)");
+}
 const viewerEntries = readdirSync(path.join(root, "viewer")).sort().join(",");
 check(viewerEntries === "assets,favicon.svg,index.html", `viewer/: ${viewerEntries}`);
 check(readdirSync(path.join(root, "host-example")).join(",") === "LcmsEmbed.cs", "host-example/LcmsEmbed.cs only");
