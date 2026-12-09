@@ -4,7 +4,7 @@
  * decides which spectrum gets labelled (3.9: single and merged, never overlay).
  */
 import { ionsForAnnotation, matchIons } from "../annotations/fragments.ts";
-import type { FragIonStore, FragTolerance, Ion, IonMatch } from "../annotations/fragments.ts";
+import type { FragIonStore, FragTolerance, Ion, IonMatch, IonSource } from "../annotations/fragments.ts";
 import { MassMatcher, peptideKey } from "../annotations/matchSpectra.ts";
 import type { Annotation } from "../annotations/parse.ts";
 import type { Ms2Index } from "../format/ms2.ts";
@@ -103,16 +103,25 @@ export function buildFragmentLabels(a: Annotation, spec: PaneSpectrum, tol: Frag
     ionMz: m.ion.mz,
     ppm: ((spec.mz[m.peak] - m.ion.mz) / m.ion.mz) * 1e6,
     ...(m.ion.name === undefined ? {} : { name: m.ion.name }),
+    ...(m.ion.color === undefined ? {} : { color: m.ion.color }),
+    ...(m.ion.labelColor === undefined ? {} : { labelColor: m.ion.labelColor }),
   }));
   const parts = [name];
   if (a.charge !== undefined) parts.push(`${a.charge}+`);
   parts.push(`${labels.length} of ${withA.ions.length} ions`);
-  parts.push(withA.fromFile ? "ions from the file" : "ions calculated"); // 3.8 (R7)
+  parts.push(SOURCE_TEXT[withA.source]); // 3.8 (R7)
   parts.push(HOW_TEXT[how]);
   if (a.mzCalculated) parts.push("m/z calculated from the sequence"); // 3.5
   if (apex !== null) parts.push(apex); // 3.11
   return { labels, text: parts.join("  ·  ") };
 }
+
+/** the pane line's ion-source part (3.8, R7; "host" = the embed `ions` message) */
+const SOURCE_TEXT: Record<IonSource, string> = {
+  host: "ions from the host",
+  file: "ions from the file",
+  calculated: "ions calculated",
+};
 
 /** 3.6c, when the answer is "more than one peptide fits" */
 export const AMBIGUOUS_TEXT = "several identifications fit this spectrum";
@@ -214,7 +223,7 @@ export function borrowedFragments(a: Annotation, includeA: boolean, how: FragHow
   const parts = [name];
   if (a.charge !== undefined) parts.push(`${a.charge}+`);
   parts.push(`${withA.ions.length} ions`);
-  parts.push(withA.fromFile ? "ions from the file" : "ions calculated"); // 3.8 (R7)
+  parts.push(SOURCE_TEXT[withA.source]); // 3.8 (R7)
   parts.push(how === "selection" ? "identification of the merged selection" : HOW_TEXT[how]);
   if (a.mzCalculated) parts.push("m/z calculated from the sequence");
   return { ions: withA.ions, text: parts.join("  ·  "), warning };

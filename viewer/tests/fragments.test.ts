@@ -197,29 +197,35 @@ describe("stored ions from the file (R7, 3.8)", () => {
     expect(ionsFromStore(store, 3, 2, true)).toHaveLength(2); // offset works
   });
 
+  it("host ions win over stored and calculated ones, with no a-ion filter or mass check", () => {
+    const hostIons = [{ type: "other" as const, pos: 0, charge: 1, mz: 300.1, name: "y2-H2O", color: "#123456" }];
+    const a: Annotation = { ...base, mz: 500.25, seq: "PEPTIDEK", charge: 2, modDeltas: [], ionStart: 0, ionCount: 5, hostIons };
+    expect(ionsForAnnotation(a, false, store)).toEqual({ ions: hostIons, source: "host" });
+  });
+
   it("a row with stored ions uses them, and 3.5 still decides", () => {
     const good: Annotation = { ...base, mz: precursorMz("PEPTIDEK", [], 2), seq: "PEPTIDEK", charge: 2, modDeltas: [], ionStart: 0, ionCount: 5 };
     const got = ionsForAnnotation(good, true, store);
-    expect("ions" in got && got.fromFile).toBe(true);
+    expect("ions" in got && got.source).toBe("file");
     if (!("ions" in got)) return;
     expect(got.ions).toHaveLength(5); // stored, not the calculated set
     // a stated precursor the sequence cannot explain loses the stored ions exactly as it would lose calculated ones
     expect(ionsForAnnotation({ ...good, mz: 500.25 }, true, store)).toEqual({ why: "bad-mass" });
     // no offsets, or no store: the calculated source, as through R6
-    expect(ionsForAnnotation({ ...good, ionStart: undefined, ionCount: undefined }, true, store)).toHaveProperty("fromFile", false);
-    expect(ionsForAnnotation(good, true, null)).toHaveProperty("fromFile", false);
+    expect(ionsForAnnotation({ ...good, ionStart: undefined, ionCount: undefined }, true, store)).toHaveProperty("source", "calculated");
+    expect(ionsForAnnotation(good, true, null)).toHaveProperty("source", "calculated");
   });
 
   it("a stored row without a sequence cannot be mass-checked and is drawn as stored", () => {
     const noSeq: Annotation = { ...base, ionStart: 0, ionCount: 5 };
     const got = ionsForAnnotation(noSeq, true, store);
-    expect(got).toHaveProperty("fromFile", true);
+    expect(got).toHaveProperty("source", "file");
   });
 
   it("the parsed MZID_IONS rows really read back through the store", () => {
     const r = parseAnnotations("a.mzid", u8(MZID_IONS), RUN);
     const got = ionsForAnnotation(r.annotations[0], true, r.fragIons);
-    expect(got).toHaveProperty("fromFile", true);
+    expect(got).toHaveProperty("source", "file");
     if (!("ions" in got)) return;
     expect(got.ions.map((i) => i.type)).toEqual(["b", "b", "a", "y", "other"]);
     expect(got.ions[4].name).toBe("precursor ion");
@@ -228,6 +234,6 @@ describe("stored ions from the file (R7, 3.8)", () => {
     expect(noA.ions).toHaveLength(4); // a ions off
     expect(ionsForAnnotation(r.annotations[1], true, r.fragIons)).toEqual({ why: "no-data" }); // no offsets and no ion fields
     // R4's LOWK row: no ion fields (O is not a standard residue) but stored ions -> drawn as stored
-    expect(ionsForAnnotation(r.annotations[2], true, r.fragIons)).toHaveProperty("fromFile", true);
+    expect(ionsForAnnotation(r.annotations[2], true, r.fragIons)).toHaveProperty("source", "file");
   });
 });

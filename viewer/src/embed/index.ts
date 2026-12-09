@@ -18,7 +18,7 @@ import type { Annotation } from "../annotations/parse.ts";
 import { HOST_TYPES, makeProtocol, OK, errResult, type ExecResult, type HostMsg, type HostType } from "./protocol.ts";
 import { chooseTransport, makeTransport } from "./transport.ts";
 import { annotationForId, bindAnnotation, clearBoundAnnotations, idForAnnotation } from "./hostids.ts";
-import { hostItemToAnnotation, sameAnnotation } from "./hostAnn.ts";
+import { hostItemToAnnotation, parseHostIons, sameAnnotation } from "./hostAnn.ts";
 import { parseOverlayLines, type OverlayLine } from "../overlay/overlay.ts";
 import type { PointerMoved } from "./hooks.ts";
 
@@ -60,6 +60,9 @@ export interface EmbedDeps {
   /** `overlay3d` (user request 2026-12-05): replace the host 3D overlay (empty
    * lines clears it); drawn as received on the 2D overlay canvas, never tiled */
   applyOverlay(lines: OverlayLine[]): void;
+  /** `ions` (user request 2026-12-09): repaint the MS2 pane after an identification's
+   * host ions changed */
+  refreshMs2Pane(): void;
 }
 
 /** the message types this build answers (capabilities of `ready`, 3.6) */
@@ -77,6 +80,7 @@ const SUPPORTED: readonly HostType[] = [
   "selectSpectrum",
   "settings",
   "overlay3d",
+  "ions",
 ];
 
 let deps: EmbedDeps | null = null;
@@ -522,6 +526,21 @@ function doOverlay3d(m: HostMsg): ExecResult {
   return { ok: true, extra: { lines: parsed.lines.length, points: parsed.lines.reduce((s, l) => s + l.points.length, 0) } };
 }
 
+/** `ions` (user request 2026-12-09): the host's fragment ions for one identification,
+ * drawn instead of the stored or calculated ones wherever that identification labels
+ * a spectrum; an empty list goes back to the viewer's own ions. They live on the
+ * Annotation, so a new `annotations` list (or a new file) drops them. */
+function doIons(m: HostMsg): ExecResult {
+  const a = annotationForId(String(m.annId));
+  if (a === null) return errResult(`no host annotation with annId "${String(m.annId)}"`);
+  const parsed = parseHostIons(m.ions);
+  if ("error" in parsed) return errResult(parsed.error);
+  if (parsed.ions.length === 0) delete a.hostIons;
+  else a.hostIons = parsed.ions;
+  deps?.refreshMs2Pane();
+  return { ok: true, extra: { ions: parsed.ions.length } };
+}
+
 /** `settings` (3.5): values are shape-checked by the protocol; types land through
  * the typed Partial. An empty settings message (unknown keys are refused upstream)
  * applies nothing and is an error, so a typo does not reply ok. */
@@ -577,6 +596,7 @@ export function start(d: EmbedDeps, params: URLSearchParams): void {
     selectSpectrum: doSelectSpectrum,
     settings: doSettings,
     overlay3d: doOverlay3d,
+    ions: doIons,
   });
   made.transport.onMessage((data) => proto.handle(data));
   const gl = document.querySelector("#gl");

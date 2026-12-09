@@ -1936,3 +1936,31 @@ that need no LOD conversion. Choices for the two new messages:
   the camera break the polyline (the projector returns null there); a one-point line
   draws as a dot. No depth test against the surface: overlay data is annotation-like,
   not terrain, and drawing it on top is what a host expects from "draw my data".
+
+## 2026-12-09 — Embed: host colours and host fragment ions; ion-coloured peaks (user request, no plan)
+
+the host application's developer asked for MS2 peaks coloured by fragment annotation (b/y). The
+user chose three changes:
+
+- **Matched peaks take their ion's colour** (all builds, not only embedded): a peak an
+  ion explains is drawn in that ion's label colour (`b` blue, `y` red, `a` green, other
+  grey); unmatched peaks stay faint in the spectrum colour. Profile spectra are one
+  polyline and are not recoloured (as before: they are not dimmed either).
+- **`ions {annId, ions: [{mz, name, color?, labelColor?}]}`**: the host's own fragment
+  ions for one identification (the host application calculates them per selected PSM with its own
+  fragment model, so it sends them on selection rather than with the bulk `annotations`
+  list). They become `Annotation.hostIons` and take precedence in `ionsForAnnotation`
+  over stored and calculated ions; no a-ion filter and no 3.5 mass check (the host made
+  them). Each is an ion of type "other" with charge 1, so its `name` is shown exactly as
+  sent. The viewer still matches them to the shown peaks by m/z within the fragment
+  tolerance rather than taking peak indices: the pane can show a merged spectrum or a
+  different spectrum of the same precursor, and the host's peak list need not be the
+  `.lcms` one. Label text: `labelColor`, else `color`, else grey. Empty list = back to
+  the viewer's ions. At most 5000 ions per message (my bound). The pane line says
+  "ions from the host".
+- **Per-annotation `color` and `labelColor`** (`#rrggbb`): `color` is the 3D label's dot,
+  stem and border plus a 3 px stripe on the panel row; `labelColor` the 3D label text.
+  They do not touch the MS2 pane (peak colours come from the ions). Bad values skip the
+  item with a named reason.
+- `ionsForAnnotation` now returns `source: "host" | "file" | "calculated"` in place of
+  the `fromFile` flag.

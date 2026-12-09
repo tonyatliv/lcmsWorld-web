@@ -36,6 +36,7 @@ same over both.
 | `selectSpectrum` | exactly one of `row` (M2IX row, whole number ≥ 0) or `nativeId` (non-empty string) | select that MS2 spectrum | `row` (the row selected) |
 | `settings` | any of: `background` (`#rrggbb`), `showGridLines`, `showAxisNumbers`, `showAnnotations` (booleans), `annotationLabels` (number), `mergeIdents` (boolean), `renderDistance` (`"auto"\|"full"\|"long"\|"medium"\|"short"`), `resolution` (`"auto"\|"full"\|"standard"\|"low"`) | apply and save under the embed key (`lcmsworld.embed.settings`); an unknown key, a wrong value or no allowed key at all is an error | `applied` (the keys applied) |
 | `getView` | – | ask for the current view | `view` (below), or `null` with no file open |
+| `ions` | `annId`, `ions: [{mz, name, color?: "#rrggbb", labelColor?: "#rrggbb"}]` | the host's fragment ions for that identification, used in the MS2 pane instead of the viewer's calculated or stored ones: matched to the shown peaks by m/z within the fragment tolerance (`annotations.tolerance`), each matched peak drawn in `color` and labelled with `name` in `labelColor` (else `color`, else grey). An empty list goes back to the viewer's own ions; a new `annotations` list drops them. At most 5000 ions | `ions` (count kept) |
 | `overlay3d` | `lines: [{points: [[mz, rt, height], …], color?: "#rrggbb", width?: number}]` | replace the host 3D overlay: each message is the whole set (an empty `lines` array clears it). Drawn as received on a 2D canvas above the view, never through the tile/LOD pipeline; bounds 1000 lines / 50000 points | `lines`, `points` (counts drawn) |
 
 Navigation and `reset` answer an error while no file is open.
@@ -72,6 +73,9 @@ interface HostAnnotation {
   mods?: string;
   spectrumId?: string;    // native ID, used by the viewer's own placement
   rtStart?: number; rtStop?: number;
+  color?: string;         // "#rrggbb": its 3D label's dot, stem and border, and a stripe on its
+                          // Annotations-panel row. Absent = the viewer's red.
+  labelColor?: string;    // "#rrggbb": its 3D label's text. Absent = the viewer's text colour.
 }
 ```
 

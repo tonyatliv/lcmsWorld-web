@@ -50,8 +50,8 @@ switches between drawing them on top of each other and one merged spectrum.
 
 With identifications loaded (see [annotations](annotations.md)), a single spectrum or a
 merged spectrum is drawn with its peptide's fragment ions: peaks an ion explains are
-labelled (`b` blue, `y` red, `a` green — at most 30, most intense first, never
-overlapping) and peaks none explains are drawn faint; an overlay of several spectra has
+drawn and labelled in the ion's colour (`b` blue, `y` red, `a` green — at most 30 labels,
+most intense first, never overlapping) and peaks none explains are drawn faint; an overlay of several spectra has
 no labels. The line under the title names the peptide with modification masses in
 brackets, the charge, how many ions matched ("18 of 46 ions"), where the ions came from,
 and how the identification was picked for that spectrum (its spectrum ID,

@@ -18,21 +18,16 @@ embedded viewer gained `pointerMoved` (hover coordinates to the host) and `overl
 2026-12-03 (`plans/PLAN_EMBED.md`); its optional stages E7/E8 were dropped by the user
 (DECISIONS.md). Before it, `PLAN_FRAGMENTS` (fragment labels in the spectrum pane,
 R0–R7) finished on 2026-12-01 (`plans/PLAN_FRAGMENTS.md`). No plan is agreed for next.
-Commit each stage when its checks pass, without waiting for review. The real-data files are
-in `testdata/ms2/` and `D:\mzml` (read-only; gitignored copies in `testdata/`, never commit
-or delete them).
-For the older plan,
-`plans/PLAN_FINISH.md`: Read its Part 1, then only the stage you are working on and the findings and
-decisions that stage names. `PLAN.md` remains the reference for the file format, the builder
-and the viewer architecture.
+The real-data files are in `testdata/ms2/` and `D:\mzml` (read-only; gitignored copies in
+`testdata/`, never commit or delete them). `PLAN.md` remains the reference for the file
+format, the builder and the viewer architecture.
 
 ## Before doing anything
 
-1. Read `PLAN.md` Part A5 (standing rules) and Part D (supervisor protocol).
-2. Read `PROGRESS.md` (if it exists) to find the current stage. If it does not exist, the
-   current stage is S0.
-3. Read only the current stage in Part C, plus the sections of Part B that the stage names.
-   Do not load the whole plan unless your context window is at least 64k tokens.
+1. Read `PROGRESS.md` to find the plan in progress, if any, and its current stage.
+2. If a plan is in progress, read its standing rules, then only the current stage and the
+   sections (of that plan or of `PLAN.md` Part B) that the stage names.
+3. With no plan in progress, work on what the user asks, following the rules below.
 
 ## Rules that are never broken
 
@@ -48,9 +43,10 @@ and the viewer architecture.
 - Never build or edit under `/mnt/`. The working copy is `~/dev/lcmsworld-web`.
 - No silent fallbacks, no stubbed functions, no skipped or deleted tests to make a stage pass.
   A check that cannot be run is reported as "not run", with the reason.
-- Do not commit or push unless the user asks. (Exception: `plans/PLAN_FINISH.md` Part 1,
-  "Autonomous run", authorises one commit per finished stage. Never push.)
-- No network access except package installs and `localhost`.
+- Commit each stage of a plan when its checks pass, without waiting for review. Outside a
+  plan, commit only when the user asks. Never push. No AI attribution lines in commits.
+- Network: package installs, `localhost`, and read-only access (e.g. `curl`) to the user's
+  own deployments and to PRIDE downloads. Nothing else without asking.
 
 ## Keeping the code and docs tidy (PLAN_ORGANIZE D7)
 
@@ -86,6 +82,10 @@ and the viewer architecture.
   and points `LCMS_TESTDATA` there. Public PRIDE files keep their own names.
 - `LCMS_CPP_SRC` (default `/mnt/d/Dropbox/lcmsworld/lcmsWorld/src`)
 - `LCMS_DROPBOX` (default `/mnt/d/Dropbox/lcmsworld`)
+
+The defaults are neutral placeholders (this repository is published) and do not exist on the
+user's machine. Always use the environment variables, which point to the real folders; if one
+is unset, stop and ask rather than falling back to the default.
 
 ## Reporting
 

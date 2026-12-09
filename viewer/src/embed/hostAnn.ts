@@ -6,6 +6,7 @@
 
 import { cutLabel, type Annotation } from "../annotations/parse.ts";
 import { RESIDUE_MASS } from "../annotations/masses.ts";
+import type { Ion } from "../annotations/fragments.ts";
 
 /** one item's outcome: the Annotation with its host key, or the reason it was skipped */
 export type HostItemResult = { ann: Annotation; annId: string } | { reason: string };
@@ -14,6 +15,10 @@ const bad = (reason: string): HostItemResult => ({ reason });
 
 function isStr(x: unknown): x is string {
   return typeof x === "string";
+}
+
+function isHex(x: unknown): x is string {
+  return isStr(x) && /^#[0-9a-fA-F]{6}$/.test(x);
 }
 
 /** charge, seq and modDeltas arrive together or not at all (parse.ts 3.1 note, 3.7);
@@ -34,6 +39,9 @@ function hostItemToAnnotation(item: Record<string, unknown>, seen: Set<string>):
   }
   for (const k of ["accession", "mods", "spectrumId"] as const) {
     if (item[k] !== undefined && !isStr(item[k])) return bad(`${k} must be a string`);
+  }
+  for (const k of ["color", "labelColor"] as const) {
+    if (item[k] !== undefined && !isHex(item[k])) return bad(`${k} must be "#rrggbb"`);
   }
   const rtStart = item.rtStart;
   const rtStop = item.rtStop;
@@ -57,6 +65,8 @@ function hostItemToAnnotation(item: Record<string, unknown>, seen: Set<string>):
   };
   const spectrumId = isStr(item.spectrumId) ? item.spectrumId.trim() : "";
   if (spectrumId !== "") ann.spectrumId = spectrumId; // a native ID, placed as today (3.6 of PLAN_FRAGMENTS)
+  if (isStr(item.color)) ann.color = item.color;
+  if (isStr(item.labelColor)) ann.labelColor = item.labelColor;
   if (typeof rtStart === "number") ann.rtStart = rtStart;
   if (typeof rtStop === "number") ann.rtStop = rtStop;
   if (hasCharge) {
@@ -100,12 +110,44 @@ export function sameAnnotation(a: Annotation, x: Annotation): boolean {
     a.accession === x.accession &&
     a.mods === x.mods &&
     a.score === x.score &&
+    a.color === x.color &&
+    a.labelColor === x.labelColor &&
     a.charge === x.charge &&
     a.seq === x.seq &&
     a.modDeltas === x.modDeltas &&
     a.rtStart === x.rtStart &&
     a.rtStop === x.rtStop
   );
+}
+
+/** the most ions one `ions` message may carry (a spectrum's worth, with room for
+ * every charge state and neutral loss a host might list) */
+export const MAX_HOST_IONS = 5000;
+
+/**
+ * The `ions` message's list (user request 2026-12-09): the host's own fragment ions
+ * for one identification, e.g. what its own spectrum view matched. Each becomes an
+ * Ion of type "other" whose name is shown as given (charge 1, so ionLabelText adds
+ * nothing); the viewer still matches them to the shown peaks by m/z.
+ */
+export function parseHostIons(list: unknown): { ions: Ion[] } | { error: string } {
+  if (!Array.isArray(list)) return { error: "ions.ions must be an array of {mz, name, color?, labelColor?}" };
+  if (list.length > MAX_HOST_IONS) return { error: `ions.ions has ${list.length} entries (max ${MAX_HOST_IONS})` };
+  const ions: Ion[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i] as Record<string, unknown>;
+    if (typeof x !== "object" || x === null || Array.isArray(x)) return { error: `ions.ions[${i}] must be an object` };
+    if (typeof x.mz !== "number" || !Number.isFinite(x.mz) || x.mz <= 0) return { error: `ions.ions[${i}].mz must be a finite number > 0` };
+    if (!isStr(x.name) || x.name.trim() === "") return { error: `ions.ions[${i}].name must be a non-empty string` };
+    for (const k of ["color", "labelColor"] as const) {
+      if (x[k] !== undefined && !isHex(x[k])) return { error: `ions.ions[${i}].${k} must be "#rrggbb"` };
+    }
+    const ion: Ion = { type: "other", pos: 0, charge: 1, mz: x.mz, name: x.name.trim() };
+    if (isStr(x.color)) ion.color = x.color;
+    if (isStr(x.labelColor)) ion.labelColor = x.labelColor;
+    ions.push(ion);
+  }
+  return { ions };
 }
 
 export { hostItemToAnnotation };

@@ -46,7 +46,14 @@ The embedded page talks JSON messages over whichever carrier its URL picks:
 3. Send `open {url, label}`; its `reply` arrives once the first tiles are drawn and carries
    the file `meta` (m/z and RT extents, scan count, MS2 summary).
 4. Send `annotations {items}` with your identifications; `select {annId}` flies to one,
-   `show {annIds, only}` chooses which are drawn.
+   `show {annIds, only}` chooses which are drawn. Each item may carry `color` (its 3D
+   marker) and `labelColor` (its 3D label text).
+   With `config {ms2Pane: true}` the viewer's MS2 pane shows the selected spectrum and
+   labels the peaks its identification explains. To show your own fragment ions there
+   (names, ion types and colours exactly as your application shows them), send
+   `ions {annId, ions: [{mz, name, color?, labelColor?}]}` for that identification,
+   typically when the user selects it; the viewer matches them to the shown peaks by m/z
+   within `annotations.tolerance`. An empty list goes back to the viewer's own a/b/y ions.
 5. Listen: `annotationClicked`, `pointPicked`, `spectrumSelected` for what the user did,
    `pointerMoved` for where the pointer is (canvas pixels plus the pick under the cursor,
    at most every 50 ms; a null form once when the pointer leaves), and `viewChanged`

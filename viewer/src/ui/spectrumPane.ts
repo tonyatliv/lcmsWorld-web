@@ -33,6 +33,9 @@ export interface PaneIonLabel {
   ionMz: number;
   ppm: number;
   name?: string;
+  /** host colours (embed `ions`): the peak and its label; absent = ION_COLORS */
+  color?: string;
+  labelColor?: string;
 }
 
 /** the fields ionLabelText needs, shared by peak labels and strip ticks (R7) */
@@ -41,6 +44,8 @@ export interface PaneIonShort {
   pos: number;
   charge: number;
   name?: string;
+  color?: string;
+  labelColor?: string;
 }
 
 /** label colour per ion type (3.7) */
@@ -50,6 +55,16 @@ export const ION_COLORS: Record<PaneIonLabel["type"], string> = {
   a: "#2b8a3e",
   other: "#868e96",
 };
+
+/** the colour of an ion's peak (or strip tick): the host's, else its type's */
+export function ionPeakColor(l: PaneIonShort): string {
+  return l.color ?? ION_COLORS[l.type];
+}
+
+/** the colour of an ion's label text: the host's label colour, else the peak colour */
+export function ionTextColor(l: PaneIonShort): string {
+  return l.labelColor ?? ionPeakColor(l);
+}
 
 /** `b5` at charge 1, `y3 2+` above: the short name drawn on the peak.
  * (R7) an "other" ion shows the file's ion-type name instead of a letter+number. */
@@ -69,6 +84,8 @@ export interface PaneStripIon {
   pos: number;
   charge: number;
   name?: string;
+  color?: string;
+  labelColor?: string;
 }
 
 /** one peptide of the DIA list under the title (3.11): label, charge, matched ion
@@ -417,8 +434,7 @@ export function attachSpectrumPane(
         const s = strip[i];
         const px = pxs[i];
         if (px < mL - 1 || px > mL + pw + 1) continue;
-        const color = ION_COLORS[s.type];
-        g.strokeStyle = color;
+        g.strokeStyle = ionPeakColor(s);
         g.globalAlpha = 0.85;
         g.beginPath();
         g.moveTo(px, mT - 2 * dpr);
@@ -427,6 +443,7 @@ export function attachSpectrumPane(
         g.globalAlpha = 1;
         if (chosen.has(i)) {
           const text = ionLabelText(s);
+          const color = ionTextColor(s);
           g.fillStyle = color;
           g.fillText(text, px, mT - 10 * dpr);
           drawnIonLabels.push({ text, x: px / dpr, color, peak: -1 });
@@ -439,7 +456,13 @@ export function attachSpectrumPane(
     const dimUnmatched = labelled ? ionLabelByPeak : null;
     for (let s = 0; s < spectra.length; s++) {
       const sp = spectra[s];
-      g.strokeStyle = sp.color ?? SERIES_COLORS[s % SERIES_COLORS.length];
+      const seriesColor = sp.color ?? SERIES_COLORS[s % SERIES_COLORS.length];
+      // a matched peak takes its ion's colour (the host's, else the type's), as its label
+      const peakColor = (i: number): string => {
+        const ion = dimUnmatched?.get(i);
+        return ion === undefined ? seriesColor : ionPeakColor(ion);
+      };
+      g.strokeStyle = seriesColor;
       g.lineWidth = 1.4 * dpr;
       g.beginPath();
       if (sp.centroid && sp.fraction) {
@@ -450,6 +473,7 @@ export function attachSpectrumPane(
           const px = X(sp.mz[i]);
           if (px < mL - 1 || px > mL + pw + 1) continue;
           g.globalAlpha = (0.45 + 0.55 * sp.fraction[i]) * (dimUnmatched && !dimUnmatched.has(i) ? 0.4 : 1);
+          g.strokeStyle = peakColor(i);
           g.beginPath();
           g.moveTo(px, Y(0));
           g.lineTo(px, H(sp.intensity[i] / yMax));
@@ -464,6 +488,7 @@ export function attachSpectrumPane(
             const px = X(sp.mz[i]);
             if (px < mL - 1 || px > mL + pw + 1) continue;
             g.globalAlpha = dimUnmatched.has(i) ? 1 : 0.4;
+            g.strokeStyle = peakColor(i);
             g.beginPath();
             g.moveTo(px, Y(0));
             g.lineTo(px, H(sp.intensity[i] / yMax));
@@ -512,7 +537,7 @@ export function attachSpectrumPane(
           const peak = peaks[pick];
           const ion = dimUnmatched.get(peak)!;
           const text = ionLabelText(ion);
-          const color = ION_COLORS[ion.type];
+          const color = ionTextColor(ion);
           const baseY = Math.max(mT - 4 * dpr, H(sp.intensity[peak] / yMax) - 4 * dpr);
           g.fillStyle = color;
           g.fillText(text, xs[peak], baseY);

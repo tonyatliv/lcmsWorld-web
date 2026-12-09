@@ -117,6 +117,7 @@ export function attachAnnotationPanel(root: HTMLElement, ctx: AnnotationPanelCtx
       const text = document.createElement("span");
       text.className = "ann-text";
       text.textContent = lead.label;
+      if (lead.color !== undefined) row.style.borderLeft = `3px solid ${lead.color}`; // host colour (embed)
       let meta = `m/z ${lead.mz.toFixed(3)} \u00b7 ${(lead.rt / 60).toFixed(2)} min`;
       const members = entryMembers(set, e, m);
       if (m && members.length > 1) meta += ` \u00b7 \u00d7${members.length}`;

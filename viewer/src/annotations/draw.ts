@@ -162,6 +162,12 @@ export function drawAnnotations(d: AnnDeps): void {
         const g = a.set.groups[a.set.groupOf[idx[p.index]]];
         if (g.length > 1) title += `\n${g.length} identifications of this peptide`;
       }
+      // a host colour (embed) replaces the stylesheet's red; "" restores it
+      const c = annotation.color ?? "";
+      entry.dot.style.background = c;
+      entry.stem.style.background = c;
+      entry.lab.style.borderColor = c;
+      entry.lab.style.color = annotation.labelColor ?? "";
       entry.lab.textContent = annotation.label;
       entry.lab.title = title;
       entry.ann = annotation;

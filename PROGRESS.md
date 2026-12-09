@@ -411,3 +411,22 @@ awaiting the user's eyes on real levels for tuning.
   built with paths remapped; one-off set-up `scripts/install-release-tools.sh` (MinGW).
   check-release.mjs converts a tracked mzML with both and opens the result in the viewer.
 - Checks: vitest 580/580, lint, tsc clean; C# compile check 0 warnings / 0 errors.
+
+## 2026-12-09 — embed: host colours and host fragment ions; ion-coloured peaks (user request, no plan)
+
+- Matched MS2 peaks are drawn in their ion's colour (ui/spectrumPane.ts: `ionPeakColor`,
+  `ionTextColor`); host colours on an ion override the type colours.
+- New message `ions {annId, ions}` (embed/protocol.ts, embed/index.ts `doIons`,
+  embed/hostAnn.ts `parseHostIons`); `Annotation.hostIons` used first by
+  `ionsForAnnotation` (annotations/fragments.ts, `source` replaces `fromFile`); new embed
+  dep `refreshMs2Pane`; `ions` added to capabilities.
+- Host items gain `color` (3D marker, panel stripe) and `labelColor` (3D label text):
+  annotations/parse.ts, embed/hostAnn.ts, annotations/draw.ts, ui/annotationPanel.ts.
+- The MS2 pane in embedded mode is switched on with `config {ms2Pane: true}` (unchanged;
+  the the host application demo sends false) or View > MS2 spectrum pane.
+- Docs: docs/reference/embed-protocol.md, docs/embedding.md, docs/user/ms2-pane.md.
+  Choices in DECISIONS.md.
+- Checks: vitest 584/584 (+3 tests: host ions first, parseHostIons, labelColor); tsc and
+  lint clean; visual check in the embedded page (frag_demo fixture): ion-type peak
+  colours, host ion names and colours, 3D label colours, pane shown via config.
+  e2e: embed-*.spec.ts and fragment-labels(-dia).spec.ts 26/26.

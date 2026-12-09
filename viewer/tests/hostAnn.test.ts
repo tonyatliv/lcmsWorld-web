@@ -1,7 +1,7 @@
 // PLAN_EMBED E5: the per-item rules of the `annotations` message (3.7) — pure, no page.
 import { describe, expect, it } from "vitest";
 import type { Annotation } from "../src/annotations/parse.ts";
-import { hostItemToAnnotation, sameAnnotation } from "../src/embed/hostAnn.ts";
+import { hostItemToAnnotation, MAX_HOST_IONS, parseHostIons, sameAnnotation } from "../src/embed/hostAnn.ts";
 
 const ok = (item: Record<string, unknown>) => {
   const r = hostItemToAnnotation(item, new Set());
@@ -38,6 +38,16 @@ describe("hostItemToAnnotation", () => {
     });
     expect(ann).toMatchObject({ label: "x", score: 42.5, accession: "P", mods: "Ox", rtStart: 10, rtStop: 20 });
     expect(ann.spectrumId).toBeUndefined();
+  });
+
+  it("keeps #rrggbb color and labelColor and rejects any other form", () => {
+    const { ann } = ok({ annId: "a", label: "x", mz: 150, rt: 1, color: "#1A2b3c", labelColor: "#ffffff" });
+    expect(ann.color).toBe("#1A2b3c");
+    expect(ann.labelColor).toBe("#ffffff");
+    for (const bad of ["red", "#123", "1a2b3c", 7]) {
+      expect(reject({ annId: "a", label: "x", mz: 150, rt: 1, color: bad })).toBe('color must be "#rrggbb"');
+      expect(reject({ annId: "a", label: "x", mz: 150, rt: 1, labelColor: bad })).toBe('labelColor must be "#rrggbb"');
+    }
   });
 
   it("cuts the label like a file row (60, ellipsis inside)", () => {
@@ -110,5 +120,28 @@ describe("sameAnnotation", () => {
     expect(sameAnnotation(base, { ...base, label: "OTHER" })).toBe(false);
     expect(sameAnnotation(base, { ...base, score: 6 })).toBe(false);
     expect(sameAnnotation(base, { ...base, spectrumId: "scan=1" })).toBe(false);
+  });
+});
+
+describe("parseHostIons", () => {
+  it("turns each entry into a named 'other' ion with its colours", () => {
+    const r = parseHostIons([
+      { mz: 300.1, name: " y2-H2O ", color: "#c92a2a", labelColor: "#8a1c1c" },
+      { mz: 98.06, name: "b1" },
+    ]);
+    expect(r).toEqual({
+      ions: [
+        { type: "other", pos: 0, charge: 1, mz: 300.1, name: "y2-H2O", color: "#c92a2a", labelColor: "#8a1c1c" },
+        { type: "other", pos: 0, charge: 1, mz: 98.06, name: "b1" },
+      ],
+    });
+  });
+
+  it("names the first bad entry", () => {
+    expect(parseHostIons("x")).toHaveProperty("error");
+    expect(parseHostIons([{ mz: 0, name: "b1" }])).toEqual({ error: "ions.ions[0].mz must be a finite number > 0" });
+    expect(parseHostIons([{ mz: 1, name: "b1" }, { mz: 2, name: " " }])).toEqual({ error: "ions.ions[1].name must be a non-empty string" });
+    expect(parseHostIons([{ mz: 1, name: "b1", color: "blue" }])).toEqual({ error: 'ions.ions[0].color must be "#rrggbb"' });
+    expect(parseHostIons(new Array(MAX_HOST_IONS + 1).fill({ mz: 1, name: "b1" }))).toHaveProperty("error");
   });
 });

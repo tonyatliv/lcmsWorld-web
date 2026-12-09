@@ -999,6 +999,7 @@ function embedDeps(): EmbedDeps {
       requestRender();
     },
     // user request 2026-12-05 `overlay3d`: the host's 3D chunk, drawn as received
+    refreshMs2Pane: () => refreshMs2Pane(),
     applyOverlay: (lines) => {
       setOverlay(lines);
       requestRender();

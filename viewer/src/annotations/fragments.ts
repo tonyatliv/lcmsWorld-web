@@ -28,6 +28,10 @@ export interface Ion {
   /** (R7) display name of an "other" ion type, the file's IonType name without its
    * "frag: " prefix; absent for a/b/y */
   name?: string;
+  /** "#rrggbb" set by an embedding host (its `ions` message): the matched peak, and
+   * the label text unless labelColor is set. Absent = ION_COLORS of the type. */
+  color?: string;
+  labelColor?: string;
 }
 
 /** m/z tolerance (3.4): ppm of the ion m/z, or a flat Da window */
@@ -201,22 +205,27 @@ export function matchedIntensityShare(matches: IonMatch[], spec: PaneSpectrum): 
 
 /**
  * The ions to draw for one annotation (3.1, 3.3, 3.5, and 3.8's one source per
- * spectrum). `fromFile` tells which source was used: the identification's stored
- * ions when it has any, else the calculated ones. `{ why }` = no ions:
+ * spectrum). `source` tells which was used: the host's ions (embed `ions` message)
+ * when it sent any, else the identification's stored ions when it has any, else the
+ * calculated ones. Host ions are drawn as sent: no a-ion filter and no 3.5 mass check
+ * (the host made them). `{ why }` = no ions:
  * "no-data" (3.1 incomplete row), "bad-mass" (3.5: sequence and modifications do not
  * explain the stated precursor) or "short" (fewer than two residues).
  * Rows with `mzCalculated` skip the 3.5 check (the m/z came from the sequence itself);
  * a row with stored ions but no sequence cannot be checked, and is drawn as stored.
  */
-export function ionsForAnnotation(a: Annotation, includeA: boolean, store?: FragIonStore | null): { ions: Ion[]; fromFile: boolean } | { why: "no-data" | "bad-mass" | "short" } {
+export type IonSource = "host" | "file" | "calculated";
+
+export function ionsForAnnotation(a: Annotation, includeA: boolean, store?: FragIonStore | null): { ions: Ion[]; source: IonSource } | { why: "no-data" | "bad-mass" | "short" } {
+  if (a.hostIons !== undefined) return { ions: a.hostIons, source: "host" };
   if (store !== null && store !== undefined && a.ionStart !== undefined && a.ionCount !== undefined && a.ionCount > 0) {
     if (a.seq !== undefined && a.charge !== undefined && a.modDeltas !== undefined && !a.mzCalculated && !massExplainsPrecursor(a.seq, a.modDeltas, a.charge, a.mz)) {
       return { why: "bad-mass" }; // 3.5 applies to a stored source too
     }
-    return { ions: ionsFromStore(store, a.ionStart, a.ionCount, includeA), fromFile: true };
+    return { ions: ionsFromStore(store, a.ionStart, a.ionCount, includeA), source: "file" };
   }
   if (a.seq === undefined || a.charge === undefined || a.modDeltas === undefined) return { why: "no-data" };
   if (!a.mzCalculated && !massExplainsPrecursor(a.seq, a.modDeltas, a.charge, a.mz)) return { why: "bad-mass" };
   if (a.seq.length < 2) return { why: "short" };
-  return { ions: fragmentIons(a.seq, a.modDeltas, a.charge, includeA), fromFile: false };
+  return { ions: fragmentIons(a.seq, a.modDeltas, a.charge, includeA), source: "calculated" };
 }

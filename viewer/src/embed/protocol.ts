@@ -23,6 +23,7 @@ export const HOST_TYPES = [
   "settings",
   "getView",
   "overlay3d",
+  "ions",
 ] as const;
 export type HostType = (typeof HOST_TYPES)[number];
 
@@ -146,6 +147,11 @@ export function checkFields(type: HostType, m: Record<string, unknown>): string 
       // the full shape check is parseOverlayLines() in the executor (same reply,
       // one source of truth for the named errors); only the outer shape is checked here
       if (!Array.isArray(m.lines)) return "overlay3d.lines must be an array of {points, color?, width?}";
+      return null;
+    case "ions":
+      // the per-ion checks are parseHostIons() in the executor, as for overlay3d
+      if (!isStr(m.annId) || m.annId === "") return "ions.annId must be a non-empty string";
+      if (!Array.isArray(m.ions)) return "ions.ions must be an array of {mz, name, color?, labelColor?}";
       return null;
     case "close":
     case "reset":

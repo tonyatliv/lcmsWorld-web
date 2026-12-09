@@ -13,7 +13,7 @@
 import { gunzipSync, strFromU8 } from "fflate";
 import { RESIDUE_MASS, unimodMass } from "./masses.ts";
 import { isDiannHeader, parseDiannText } from "./diann.ts";
-import type { FragIonStore, FragTolerance } from "./fragments.ts";
+import type { FragIonStore, FragTolerance, Ion } from "./fragments.ts";
 import { AnnotationError } from "./annotationError.ts";
 
 export { AnnotationError };
@@ -49,6 +49,14 @@ export interface Annotation {
   /** (position, mass delta in Da); 0 = N-terminus, 1..n = residue, n+1 = C-terminus,
    * as in mzid; sorted by position; several entries may share a position */
   modDeltas?: [number, number][];
+  /** "#rrggbb" set by an embedding host: the 3D label's dot, stem and border, and a
+   * stripe on its panel row. Absent = the viewer's own colours. */
+  color?: string;
+  /** "#rrggbb" set by an embedding host: the 3D label's text. Absent = the ink colour. */
+  labelColor?: string;
+  /** fragment ions sent by an embedding host (`ions` message): used instead of the
+   * stored or calculated ones. File parsers never set it. */
+  hostIons?: Ion[];
   /** elution limits, seconds (DIA-NN reports only, R2) */
   rtStart?: number;
   rtStop?: number;
