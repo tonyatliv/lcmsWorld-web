@@ -1,4 +1,5 @@
 import { mzToWorld, rtToWorld, type WorldTransform } from "../coords.ts";
+import { NO_WARP, WARP_FN } from "./shaders.ts";
 
 /**
  * F4: ground grid lines (C++ Landscape.cpp:1117 / Render.cpp:878-963 base mesh).
@@ -14,7 +15,11 @@ export class GridLinesRenderer {
   private readonly vbo: WebGLBuffer;
   private readonly uVP: WebGLUniformLocation;
   private readonly uColor: WebGLUniformLocation;
+  private readonly uWarp: WebGLUniformLocation;
   private capacity = 4096;
+  /** magnify lens for the lines (shaders.ts WARP_FN); set each frame by the main view.
+   * Lines along time are single segments, so warping their two ends warps the line. */
+  warp: [number, number, number, number] = NO_WARP;
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
@@ -22,7 +27,8 @@ export class GridLinesRenderer {
 precision highp float;
 in vec3 aPos;
 uniform mat4 uVP;
-void main() { gl_Position = uVP * vec4(aPos, 1.0); }`;
+${WARP_FN}
+void main() { gl_Position = uVP * vec4(aPos.x, aPos.y, warpZ(aPos.z), 1.0); }`;
     const fs = `#version 300 es
 precision highp float;
 uniform vec4 uColor;
@@ -56,6 +62,7 @@ void main() { outColor = uColor; }`;
     gl.bindVertexArray(null);
     this.uVP = gl.getUniformLocation(p, "uVP")!;
     this.uColor = gl.getUniformLocation(p, "uColor")!;
+    this.uWarp = gl.getUniformLocation(p, "uWarp")!;
   }
 
   /**
@@ -109,6 +116,7 @@ void main() { outColor = uColor; }`;
     gl.uniformMatrix4fv(this.uVP, false, vp);
     // rgb is 0..255 (parseHex); the shader wants 0..1 (every line drew white before)
     gl.uniform4f(this.uColor, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, alpha);
+    gl.uniform4f(this.uWarp, this.warp[0], this.warp[1], this.warp[2], this.warp[3]);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);

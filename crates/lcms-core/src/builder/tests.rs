@@ -1064,6 +1064,7 @@ fn mzml_scans() -> Vec<Scan> {
             type_key: String::new(),
             scan_window: None,
             ms2: None,
+            mobility: None,
         })
         .collect()
 }
@@ -1422,4 +1423,226 @@ fn checkpointed_small_dda_matches_and_provisional_blocks_are_closed() {
     assert_same_except_generation(&plain_sink.bytes, &ck_sink.bytes);
     assert_eq!(ck_summary.ms2_spectra, 1500);
     assert_eq!(ck_summary.scan_count, 300);
+}
+
+#[test]
+fn mobility_synthetic_build_and_verify() {
+    let source = crate::synth_mobility::SynthMobilitySource::new();
+    let opts = BuilderOptions {
+        source_name: "synthetic_mobility".into(),
+        ..Default::default()
+    };
+    let (_summary, sink) = build(source, VecSink::default(), &opts, &mut |_b, _s| {}).unwrap();
+    let mut f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink.bytes)).unwrap();
+    assert_eq!(
+        crate::verify::verify_structure(&mut f),
+        Vec::<String>::new()
+    );
+
+    let (meta_mob, records, k0) = f.mobility().unwrap().expect("mobility sections");
+    assert_eq!(meta_mob.frame_count, 60);
+    assert_eq!(meta_mob.scan_count, 100);
+    assert_eq!(k0.len(), 100);
+    assert_eq!(records.len(), 60);
+    let ids: Vec<u32> = records.iter().map(|r| r.scan_id).collect();
+    assert_eq!(ids, (0..60u32).collect::<Vec<_>>());
+    let mut total_points = 0u64;
+    for rec in &records {
+        let frame = f.read_mobility_frame(rec).unwrap();
+        assert_eq!(frame.offsets.len(), 101);
+        assert_eq!(frame.tof.len() as u32, rec.n_points);
+        total_points += u64::from(rec.n_points);
+        let sum: f64 = frame.intensity.iter().map(|&v| f64::from(v)).sum();
+        let tic = f64::from(f.scans[rec.scan_id as usize].tic);
+        assert!(
+            (sum - tic).abs() <= 1e-5 * sum.max(tic) + 1e-12,
+            "scan {}: sum {sum} vs tic {tic}",
+            rec.scan_id
+        );
+    }
+    assert_eq!(meta_mob.point_count, total_points);
+}
+
+#[test]
+fn mobility_off_omits_sections_and_keeps_tiles_and_scan_identical() {
+    let opts_on = BuilderOptions {
+        source_name: "synthetic_mobility".into(),
+        mobility: true,
+        ..Default::default()
+    };
+    let opts_off = BuilderOptions {
+        mobility: false,
+        ..opts_on.clone()
+    };
+    let (_, sink_on) = build(
+        crate::synth_mobility::SynthMobilitySource::new(),
+        VecSink::default(),
+        &opts_on,
+        &mut |_b, _s| {},
+    )
+    .unwrap();
+    let (_, sink_off) = build(
+        crate::synth_mobility::SynthMobilitySource::new(),
+        VecSink::default(),
+        &opts_off,
+        &mut |_b, _s| {},
+    )
+    .unwrap();
+
+    let f_on = crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink_on.bytes.clone()))
+        .unwrap();
+    let f_off =
+        crate::reader::LcmsFile::open(crate::reader::MemSource::new(sink_off.bytes.clone()))
+            .unwrap();
+
+    assert!(f_off.meta.mobility.is_none());
+    assert!(f_off.mobx.is_none());
+    assert!(f_off.moim.is_none());
+    assert!(f_off.mobility().unwrap().is_none());
+    let off_tags: Vec<[u8; 4]> = f_off.dir.iter().map(|e| e.tag).collect();
+    assert!(!off_tags.contains(&format::TAG_MOBX));
+    assert!(!off_tags.contains(&format::TAG_MOIM));
+
+    // SCAN section bytes (stored and decoded) are byte-identical
+    let scan_entry_on = f_on.dir.iter().find(|e| e.tag == format::TAG_SCAN).unwrap();
+    let scan_entry_off = f_off
+        .dir
+        .iter()
+        .find(|e| e.tag == format::TAG_SCAN)
+        .unwrap();
+    assert_eq!(
+        &sink_on.bytes
+            [scan_entry_on.offset as usize..(scan_entry_on.offset + scan_entry_on.length) as usize],
+        &sink_off.bytes[scan_entry_off.offset as usize
+            ..(scan_entry_off.offset + scan_entry_off.length) as usize]
+    );
+    assert_eq!(f_on.scans, f_off.scans);
+
+    // Every tile payload and every non-offset TileRecord field is byte-identical
+    assert_eq!(f_on.tiles.len(), f_off.tiles.len());
+    for (t_on, t_off) in f_on.tiles.iter().zip(&f_off.tiles) {
+        let mut norm_on = *t_on;
+        let mut norm_off = *t_off;
+        norm_on.offset = 0;
+        norm_off.offset = 0;
+        assert_eq!(norm_on, norm_off);
+        assert_eq!(
+            &sink_on.bytes[t_on.offset as usize..t_on.offset as usize + t_on.length as usize],
+            &sink_off.bytes[t_off.offset as usize..t_off.offset as usize + t_off.length as usize]
+        );
+    }
+}
+
+#[test]
+fn mzml_small_preset_has_no_mobility_sections() {
+    let (bytes, _) = build_from_synth(
+        &synth::presets::small(),
+        &synth::WriteOptions::default(),
+        BuilderOptions::default(),
+    );
+    let mut f = crate::reader::LcmsFile::open(crate::reader::MemSource::new(bytes)).unwrap();
+    assert_eq!(
+        crate::verify::verify_structure(&mut f),
+        Vec::<String>::new()
+    );
+    assert!(f.meta.mobility.is_none());
+    assert!(f.mobx.is_none());
+    assert!(f.moim.is_none());
+    assert!(f.mobility().unwrap().is_none());
+    let tags: Vec<[u8; 4]> = f.dir.iter().map(|e| e.tag).collect();
+    assert!(!tags.contains(&format::TAG_MOBX));
+    assert!(!tags.contains(&format::TAG_MOIM));
+}
+
+#[test]
+fn mobility_checkpoint_provisional_tail_lists_only_written_strip_blocks() {
+    let opts = BuilderOptions {
+        source_name: "synthetic_mobility".into(),
+        strip_max_scans: 15,
+        ..Default::default()
+    };
+    let (_, plain_sink) = build(
+        crate::synth_mobility::SynthMobilitySource::new(),
+        VecSink::default(),
+        &opts,
+        &mut |_b, _s| {},
+    )
+    .unwrap();
+
+    let mut session = BuildSession::new(
+        crate::synth_mobility::SynthMobilitySource::new(),
+        VecSink::default(),
+        opts,
+    );
+    let mut ck_counts = Vec::new();
+    loop {
+        let st = session.step(usize::MAX).unwrap();
+        if st == StepStatus::InputEnded {
+            break;
+        }
+        let ck = session.checkpoint().unwrap();
+        let bytes = &session.b.sink.bytes[..ck.file_length as usize];
+        let mut f =
+            crate::reader::LcmsFile::open_with(crate::reader::MemSource::new(bytes.to_vec()), true)
+                .unwrap();
+        assert_eq!(
+            crate::verify::verify_structure(&mut f),
+            Vec::<String>::new()
+        );
+        let (meta_mob, records, _k0) = f.mobility().unwrap().expect("provisional mobility");
+        assert_eq!(records.len(), f.scans.len());
+        assert_eq!(meta_mob.frame_count as usize, records.len());
+        for rec in &records {
+            assert!((rec.scan_id as usize) < f.scans.len());
+            assert!(rec.offset + u64::from(rec.length) <= ck.tail_offset);
+        }
+        ck_counts.push(records.len());
+    }
+    assert_eq!(ck_counts, vec![15, 30, 45]);
+    let (_, ck_sink) = session.finish_with_sink().unwrap();
+    assert_same_except_generation(&plain_sink.bytes, &ck_sink.bytes);
+}
+
+#[test]
+fn mobility_blocks_without_mobility_info_fail_cleanly() {
+    struct NoInfoSource(Option<Scan>);
+    impl ScanSource for NoInfoSource {
+        fn next_scan(&mut self) -> Result<Option<Scan>, SourceError> {
+            Ok(self.0.take())
+        }
+        fn bytes_consumed(&self) -> u64 {
+            0
+        }
+    }
+    let raw = format::encode_frame(&format::MobilityFrame {
+        offsets: vec![0, 1],
+        tof: vec![100],
+        intensity: vec![50],
+    })
+    .unwrap();
+    let sc = Scan {
+        spectrum_index: 0,
+        rt_seconds: 10.0,
+        mode: SpectrumMode::Profile,
+        mz: vec![100.0],
+        intensity: vec![50.0],
+        ms_level: 1,
+        native_id: String::new(),
+        type_key: String::new(),
+        scan_window: None,
+        ms2: None,
+        mobility: Some(raw),
+    };
+    let err = build(
+        NoInfoSource(Some(sc)),
+        VecSink::default(),
+        &BuilderOptions::default(),
+        &mut |_b, _s| {},
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("mobility blocks without mobility_info"),
+        "{err}"
+    );
 }

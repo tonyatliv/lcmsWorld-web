@@ -6,6 +6,7 @@
 # Installs what the release needs beyond the normal set-up (scripts/setup-machine.sh):
 #   - the MinGW-w64 toolchain (linker and dlltool) to cross-compile lcms.exe for Windows
 #     (apt package gcc-mingw-w64-x86-64; asks for your sudo password)
+#   - musl-tools (musl-gcc), for the C code in the static Linux lcms (converter release)
 #   - the Rust targets x86_64-pc-windows-gnu (lcms.exe) and x86_64-unknown-linux-musl
 #     (a static Linux lcms that runs on any distribution)
 #   - the .NET SDK check: the release compile-checks the C# host example with dotnet
@@ -18,6 +19,14 @@ if ! command -v x86_64-w64-mingw32-gcc >/dev/null || ! command -v x86_64-w64-min
   sudo apt-get install -y gcc-mingw-w64-x86-64
 else
   echo "MinGW-w64: present"
+fi
+
+# musl-gcc: the static Linux lcms builds C code (timsrust's SQLite, zstd and ring) for musl
+if ! command -v musl-gcc >/dev/null; then
+  echo "installing musl-tools (sudo will ask for your password)"
+  sudo apt-get install -y musl-tools
+else
+  echo "musl-gcc: present"
 fi
 
 rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-musl

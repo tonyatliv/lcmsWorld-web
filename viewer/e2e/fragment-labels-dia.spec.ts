@@ -17,7 +17,7 @@ const companionPath = fileURLToPath(new URL("../public/local/20220603_QE1_TB_A3R
 
 test.skip(!existsSync(lcmsPath) || !existsSync(companionPath), "the DIA1 .lcms or its report companion link is missing");
 
-const COLORS: Record<string, string> = { b: "#1864ab", y: "#c92a2a", a: "#2b8a3e" };
+const COLORS: Record<string, string> = { b: "#1d4ed8", y: "#e03131", a: "#1c7ed6" }; // a: its label text colour
 
 test("label click, list entry, and a 3D click (DIA1 + report)", { tag: "@slow" }, async ({ page }) => {
   test.setTimeout(900_000);

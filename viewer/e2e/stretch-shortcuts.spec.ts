@@ -105,13 +105,13 @@ test.describe("F6 stretch shortcuts (D3)", () => {
     expect(scrolled).toEqual([0, 0, 0]);
   });
 
-  test("the View controls sliders follow the keyboard changes", async ({ page }) => {
+  test("the Main view sliders follow the keyboard changes", async ({ page }) => {
     await page.goto("/?url=/fixtures/small.lcms");
     await waitStreamed(page);
     await page.keyboard.press("Control+ArrowUp"); // intensity stretch up
     await page.click('.menu-top:has-text("View")');
-    await page.click('.menu-row:has-text("View controls")');
-    // the intensity stretch slider, found by its label (the View menu has another slider above these)
+    await page.click('.menu-row:has-text("Main view")');
+    // the intensity stretch slider, found by its label (View > Main view also has the Small-value decimals slider)
     const val = Number(await page.locator('.menu-slider:has-text("Intensity stretch") input[type=range]').inputValue());
     expect(val).toBeGreaterThan(0);
   });

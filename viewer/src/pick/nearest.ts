@@ -28,7 +28,7 @@ export interface NearestCtx {
   cache: TileCache;
   transform: WorldTransform;
   target: { mz: number; rt: number };
-  ui: { gain: number; clampN: number; mode: number; sy: number };
+  ui: { gain: number; clampN: number; mode: number; sy: number; floor?: number };
   vp: ArrayLike<number>;
   viewW: number;
   viewH: number;

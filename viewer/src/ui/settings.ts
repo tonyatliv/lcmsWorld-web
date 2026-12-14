@@ -7,6 +7,15 @@
 
 import { MAX_SHOWN } from "../annotations/selection.ts";
 import type { FragTolerance } from "../annotations/fragments.ts";
+import { MOBILITY_CONFIG } from "../mobility/config.ts";
+
+export type MobilitySide = "right" | "left" | "top" | "bottom";
+export const MOBILITY_SIDES: readonly MobilitySide[] = ["right", "left", "top", "bottom"];
+export type MobilityFramesChoice = (typeof MOBILITY_CONFIG.frameChoices)[number];
+export type MobilityGroupChoice = (typeof MOBILITY_CONFIG.groupChoices)[number];
+export type MobilityMzBinChoice = (typeof MOBILITY_CONFIG.mzBinChoices)[number];
+/** MS1 frames the magnify lens covers (app/magnify.ts MAGNIFY_CONFIG.frameChoices) */
+export const MAGNIFY_FRAME_CHOICES = [1, 3, 5, 7] as const;
 
 /** PLAN_FRAGMENTS 3.4: the MS2-menu tolerance options; "file" means "not chosen". */
 export type FragTolChoice = "file" | "ppm10" | "ppm20" | "ppm50" | "da002" | "da05";
@@ -30,6 +39,15 @@ export interface AppSettings {
   showInfoPanel: boolean;
   showOrientation: boolean;
   wireframe: boolean;
+  /** "Smooth surface" for the main view: no wireframe, and lighting normals averaged
+   * between neighbouring faces (render/shaders.ts litColour). */
+  smoothMain: boolean;
+  /** "Smooth surface" for the mobility view (same as smoothMain, that window only). */
+  smoothMobility: boolean;
+  /** Noise floor, main view: heights are drawn as max(0, intensity - floor); 0 = off. */
+  floorMain: number;
+  /** Noise floor, mobility view (raw point intensities); 0 = off. */
+  floorMobility: number;
   showSmallValues: boolean;
   /** Wireframe cutoff while "Show small values" is off: lines are left off data
    * below 10^-d of the height scale (d = this, the displayed "decimals"). */
@@ -59,6 +77,31 @@ export interface AppSettings {
   renderDistance: RenderDistance;
   /** Drawing resolution against the screen's (see resolutionOf). "auto": by device. */
   resolution: Resolution;
+  /** PLAN_MOBILITY 3.3: show the ion-mobility split view when the file has mobility data. */
+  mobilityView: boolean;
+  /** Which side of the main view the mobility split view sits on. */
+  mobilitySide: MobilitySide;
+  /** Width/height fraction of `#views` occupied by `#mobview` (clamped fracMin..fracMax). */
+  mobilityFrac: number;
+  /** Number of neighbouring MS1 frames summed in the mobility view. */
+  mobilityFrames: MobilityFramesChoice;
+  /** Number of mobility scans summed per rendered slab. */
+  mobilityGroup: MobilityGroupChoice;
+  /** TOF bins summed into one drawn point in the mobility view (1 = none). */
+  mobilityMzBin: MobilityMzBinChoice;
+  /** Stretches of the mobility view's axes, in the same units as the main view's
+   * ui.sx / ui.sz / ui.sy (0 = x1): m/z, 1/K0 (in place of time) and intensity. */
+  mobilityStretchMz: number;
+  mobilityStretchIm: number;
+  mobilityStretchInt: number;
+  /** "Magnify" lens in the main view (app/magnify.ts): on/off, time stretch inside the
+   * lens, MS1 frames it covers, and the slab height gain */
+  magnify: boolean;
+  magnifyFactor: number;
+  magnifyFrames: (typeof MAGNIFY_FRAME_CHOICES)[number];
+  magnifyGain: number;
+  /** Whether to prefetch +-1 frame around the shown window. */
+  mobilityPrefetch: boolean;
 }
 
 export type Resolution = "auto" | "full" | "standard" | "low";
@@ -121,6 +164,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showInfoPanel: true,
   showOrientation: true,
   wireframe: true,
+  smoothMain: false,
+  smoothMobility: false,
+  floorMain: 0,
+  floorMobility: 0,
   showSmallValues: false,
   smallValueDecimals: 3.5, // 10^-3.5 ~ 0.00032, the old WIREFRAME_CONFIG.smallCutoff (0.00033)
   background: "#e6e7e9",
@@ -138,6 +185,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ms2FragBorrowed: false,
   renderDistance: "auto",
   resolution: "auto",
+  mobilityView: true,
+  mobilitySide: "right",
+  mobilityFrac: 0.5,
+  mobilityFrames: 1,
+  mobilityGroup: 4,
+  mobilityMzBin: 1,
+  mobilityStretchMz: 0,
+  mobilityStretchIm: 0,
+  mobilityStretchInt: 0,
+  magnify: false,
+  magnifyFactor: 20,
+  magnifyFrames: 5,
+  magnifyGain: 1,
+  mobilityPrefetch: true,
 };
 
 export const BACKGROUND_PRESETS: { label: string; value: string }[] = [
@@ -166,6 +227,9 @@ function sanitize(raw: unknown): AppSettings {
     "showInfoPanel",
     "showOrientation",
     "wireframe",
+    "smoothMain",
+    "smoothMobility",
+    "magnify",
     "showSmallValues",
     "showAnnotations",
     "mergeIdents",
@@ -176,8 +240,58 @@ function sanitize(raw: unknown): AppSettings {
     "ms2FragLabels",
     "ms2FragA",
     "ms2FragBorrowed",
+    "mobilityView",
+    "mobilityPrefetch",
   ] as const) {
     if (typeof src[key] === "boolean") out[key] = src[key] as boolean;
+  }
+  if (
+    typeof src.mobilitySide === "string" &&
+    (MOBILITY_SIDES as readonly string[]).includes(src.mobilitySide)
+  ) {
+    out.mobilitySide = src.mobilitySide as MobilitySide;
+  }
+  if (typeof src.mobilityFrac === "number" && Number.isFinite(src.mobilityFrac)) {
+    out.mobilityFrac = Math.min(
+      MOBILITY_CONFIG.fracMax,
+      Math.max(MOBILITY_CONFIG.fracMin, src.mobilityFrac),
+    );
+  }
+  if (
+    typeof src.mobilityFrames === "number" &&
+    (MOBILITY_CONFIG.frameChoices as readonly number[]).includes(src.mobilityFrames)
+  ) {
+    out.mobilityFrames = src.mobilityFrames as MobilityFramesChoice;
+  }
+  if (
+    typeof src.mobilityGroup === "number" &&
+    (MOBILITY_CONFIG.groupChoices as readonly number[]).includes(src.mobilityGroup)
+  ) {
+    out.mobilityGroup = src.mobilityGroup as MobilityGroupChoice;
+  }
+  if (
+    typeof src.mobilityMzBin === "number" &&
+    (MOBILITY_CONFIG.mzBinChoices as readonly number[]).includes(src.mobilityMzBin)
+  ) {
+    out.mobilityMzBin = src.mobilityMzBin as MobilityMzBinChoice;
+  }
+  for (const key of ["floorMain", "floorMobility", "mobilityStretchMz", "mobilityStretchIm", "mobilityStretchInt"] as const) {
+    const v = src[key];
+    if (typeof v === "number" && Number.isFinite(v)) out[key] = v;
+  }
+  out.floorMain = Math.max(0, out.floorMain);
+  out.floorMobility = Math.max(0, out.floorMobility);
+  for (const key of ["mobilityStretchMz", "mobilityStretchIm", "mobilityStretchInt"] as const) {
+    out[key] = Math.min(10, Math.max(-10, out[key]));
+  }
+  if (typeof src.magnifyFactor === "number" && Number.isFinite(src.magnifyFactor)) {
+    out.magnifyFactor = Math.min(1000, Math.max(1, src.magnifyFactor));
+  }
+  if (typeof src.magnifyGain === "number" && Number.isFinite(src.magnifyGain) && src.magnifyGain > 0) {
+    out.magnifyGain = Math.min(1000, Math.max(0.01, src.magnifyGain));
+  }
+  if (typeof src.magnifyFrames === "number" && (MAGNIFY_FRAME_CHOICES as readonly number[]).includes(src.magnifyFrames)) {
+    out.magnifyFrames = src.magnifyFrames as (typeof MAGNIFY_FRAME_CHOICES)[number];
   }
   if (typeof src.ms2FragTol === "string" && FRAG_TOL_CHOICES.some((c) => c.value === src.ms2FragTol)) {
     out.ms2FragTol = src.ms2FragTol as FragTolChoice;
@@ -256,6 +370,9 @@ export function setting(
     | "showInfoPanel"
     | "showOrientation"
     | "wireframe"
+    | "smoothMain"
+    | "smoothMobility"
+    | "magnify"
     | "showSmallValues"
     | "showAnnotations"
     | "mergeIdents"
@@ -263,7 +380,9 @@ export function setting(
     | "ms2Dots"
     | "ms2FragLabels"
     | "ms2FragA"
-    | "ms2FragBorrowed",
+    | "ms2FragBorrowed"
+    | "mobilityView"
+    | "mobilityPrefetch",
 ) {
   return (v: boolean): void => {
     saveSettings({ ...settings(), [key]: v });

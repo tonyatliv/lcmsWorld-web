@@ -22,6 +22,7 @@ struct ThreadedSource {
     rx: std::sync::mpsc::Receiver<Result<Scan, lcms_core::builder::SourceError>>,
     consumed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     meta: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    mobility: Option<format::MobilityInfo>,
 }
 
 impl ThreadedSource {
@@ -32,6 +33,7 @@ impl ThreadedSource {
         use std::sync::atomic::Ordering;
         // MS2 plan 1.7: ask for MS2 peak arrays before the reader thread starts
         src.set_ms2_peaks(ms2_peaks);
+        let mobility = src.mobility_info();
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         let consumed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let meta = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -58,7 +60,12 @@ impl ThreadedSource {
                 drop(tx);
             });
         }
-        Self { rx, consumed, meta }
+        Self {
+            rx,
+            consumed,
+            meta,
+            mobility,
+        }
     }
 }
 
@@ -83,6 +90,9 @@ impl ScanSource for ThreadedSource {
         // before the builder ever writes the tail
         let guard = self.meta.lock().unwrap();
         lcms_core::scanstream::meta_acquisition(guard.as_deref().unwrap_or(""))
+    }
+    fn mobility_info(&self) -> Option<format::MobilityInfo> {
+        self.mobility.clone()
     }
 }
 
@@ -111,9 +121,15 @@ enum FormatOpt {
     Stream,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Build a .lcms file from an mzML file or a scan stream ("-" = standard input)
+    /// Build a .lcms file from an mzML file, a Bruker timsTOF .d folder, or a scan stream ("-" = standard input)
     Build {
         input: PathBuf,
         /// Output path (default: input with .lcms extension; required for "-")
@@ -158,6 +174,9 @@ enum Command {
         /// instead of the default log-scaled 0.1 % storage
         #[arg(long)]
         lossless: bool,
+        /// PLAN_MOBILITY 2.3: store ion-mobility blocks when the source provides them
+        #[arg(long, value_enum, default_value = "on")]
+        mobility: OnOff,
     },
     /// Print META, tile counts and compression ratio
     Info {
@@ -190,6 +209,11 @@ enum Command {
     GenMzml {
         #[command(flatten)]
         args: GenMzmlArgs,
+    },
+    /// Generate a synthetic ion-mobility .lcms file (PLAN_MOBILITY I2)
+    SynthMobility {
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Dump a tile's record and first values
     DumpTile { file: PathBuf, index: usize },
@@ -232,6 +256,7 @@ fn real_main(cli: Cli) -> Result<()> {
             threads,
             ms2,
             lossless,
+            mobility,
         } => cmd_build(
             input,
             out,
@@ -246,6 +271,7 @@ fn real_main(cli: Cli) -> Result<()> {
             threads,
             ms2,
             lossless,
+            mobility,
         ),
         Command::Ids { file } => cmd_ids(file),
         Command::Ms2Peaks { file, index } => cmd_ms2_peaks(file, index),
@@ -260,6 +286,7 @@ fn real_main(cli: Cli) -> Result<()> {
             allow_incomplete,
         } => cmd_verify(file, source, allow_incomplete),
         Command::GenMzml { args } => cmd_gen_mzml(args),
+        Command::SynthMobility { out } => cmd_synth_mobility(out),
         Command::DumpTile { file, index } => cmd_dump_tile(file, index),
         Command::ExportStream {
             input,
@@ -324,6 +351,7 @@ fn cmd_build(
     threads: Option<usize>,
     ms2: lcms_core::builder::Ms2Mode,
     lossless: bool,
+    mobility: OnOff,
 ) -> Result<()> {
     let stdin_in = input == Path::new("-");
     let out = match out {
@@ -332,27 +360,53 @@ fn cmd_build(
         None => input.with_extension("lcms"),
     };
     let part = part_path(&out);
+    let mob_on = matches!(mobility, OnOff::On);
+    let ms2_on = ms2 != lcms_core::builder::Ms2Mode::Off;
+    let is_tdf = !stdin_in && lcms_tims::is_tdf_folder(&input);
 
-    // K2: input may be standard input ("-"); auto peeks the stream magic without consuming it
-    let boxed: Box<dyn Read + Send> = if stdin_in {
-        Box::new(std::io::stdin())
+    let input_bytes;
+    let expected_scans;
+    let tims_counts: Option<(u64, u64)>;
+    // K3 step 2: the reader runs on its own thread (CLI only)
+    let source: Box<dyn ScanSource + Send> = if is_tdf {
+        let tims = lcms_tims::open(&input, mob_on).with_context(|| input.display().to_string())?;
+        input_bytes = tims.bytes_total();
+        expected_scans = tims.ms1_frame_count();
+        tims_counts = Some((tims.ms1_frame_count(), tims.ms2_frame_count()));
+        Box::new(ThreadedSource::spawn(tims, ms2_on))
     } else {
-        Box::new(std::fs::File::open(&input).with_context(|| input.display().to_string())?)
-    };
-    let input_bytes = if stdin_in {
-        0
-    } else {
-        std::fs::metadata(&input)
-            .with_context(|| format!("open {}", input.display()))?
-            .len()
-    };
-    let mut br = BufReader::new(boxed);
-    let is_stream = match format {
-        FormatOpt::Mzml => false,
-        FormatOpt::Stream => true,
-        FormatOpt::Auto => {
-            let peeked = br.fill_buf().context("read first bytes of input")?;
-            peeked.starts_with(&SCAN_MAGIC)
+        tims_counts = None;
+        // K2: input may be standard input ("-"); auto peeks the stream magic without consuming it
+        let boxed: Box<dyn Read + Send> = if stdin_in {
+            Box::new(std::io::stdin())
+        } else {
+            Box::new(std::fs::File::open(&input).with_context(|| input.display().to_string())?)
+        };
+        input_bytes = if stdin_in {
+            0
+        } else {
+            std::fs::metadata(&input)
+                .with_context(|| format!("open {}", input.display()))?
+                .len()
+        };
+        let mut br = BufReader::new(boxed);
+        let is_stream = match format {
+            FormatOpt::Mzml => false,
+            FormatOpt::Stream => true,
+            FormatOpt::Auto => {
+                let peeked = br.fill_buf().context("read first bytes of input")?;
+                peeked.starts_with(&SCAN_MAGIC)
+            }
+        };
+        if is_stream {
+            let r = ScanStreamReader::new(br).context("read scan stream header")?;
+            expected_scans = r.expected_scans();
+            Box::new(ThreadedSource::spawn(r, ms2_on))
+        } else {
+            expected_scans = 0;
+            // K2b: HeadCapture wrapper records the mzML header for the SRCM section
+            let m = lcms_core::mzml::MzmlSource::new(br).context("parse mzML header")?;
+            Box::new(ThreadedSource::spawn(m, ms2_on))
         }
     };
 
@@ -377,25 +431,12 @@ fn cmd_build(
                 rel_error: lcms_core::pack::SCHEME1_REL_ERROR,
             }
         },
+        mobility: mob_on,
         ..Default::default()
     };
     if let Some(n) = strip_max_scans {
         options.strip_max_scans = n;
     }
-
-    let expected_scans;
-    // K3 step 2: the reader runs on its own thread (CLI only)
-    let ms2_on = options.ms2 != lcms_core::builder::Ms2Mode::Off;
-    let source: Box<dyn ScanSource + Send> = if is_stream {
-        let r = ScanStreamReader::new(br).context("read scan stream header")?;
-        expected_scans = r.expected_scans();
-        Box::new(ThreadedSource::spawn(r, ms2_on))
-    } else {
-        expected_scans = 0;
-        // K2b: HeadCapture wrapper records the mzML header for the SRCM section
-        let m = lcms_core::mzml::MzmlSource::new(br).context("parse mzML header")?;
-        Box::new(ThreadedSource::spawn(m, ms2_on))
-    };
     let started = Instant::now();
     let run = || -> Result<builder::BuildSummary> {
         if let Some(p) = &progress_file {
@@ -524,6 +565,11 @@ fn cmd_build(
     }
     if summary.srcm_invalid {
         eprintln!("warning: source metadata was not a JSON object; the SRCM section was skipped");
+    }
+    if let Some((ms1_n, ms2_m)) = tims_counts {
+        eprintln!(
+            "timsTOF: {ms1_n} MS1 frames converted, {ms2_m} MS2 frames skipped (not converted)"
+        );
     }
     println!("wrote {}", out.display());
     println!(
@@ -716,6 +762,7 @@ fn cmd_export_stream_from_lcms(
                     collision_energy: f64::from(rec.collision_energy),
                     precursor_intensity: f64::from(rec.precursor_intensity),
                 }),
+                mobility: None,
             };
             sw.write_ms2(&sc).context("write scan stream MS2 record")?;
             ms2out += 1;
@@ -1039,6 +1086,21 @@ fn cmd_info(file: PathBuf, source_metadata: bool) -> Result<()> {
             windows
         );
     }
+    if let Some(m) = &f.meta.mobility {
+        let mob_bytes: u64 = f
+            .mobx
+            .as_ref()
+            .map_or(0, |v| v.iter().map(|r| u64::from(r.length)).sum());
+        println!(
+            "mobility: {} frames × {} scans, 1/K0 {:.4}–{:.4}, {} points, {} bytes in blocks",
+            m.frame_count,
+            m.scan_count,
+            m.one_over_k0_min,
+            m.one_over_k0_max,
+            m.point_count,
+            mob_bytes
+        );
+    }
     println!("tiles:    {} (roots {})", f.tiles.len(), f.root_count);
     let mut by_kind = [0u64; 2];
     let mut max_level = 0u16;
@@ -1183,6 +1245,34 @@ fn cmd_gen_mzml(args: GenMzmlArgs) -> Result<()> {
         "wrote {} ({} scans, {} MB)",
         out.display(),
         scans.len(),
+        len as f64 / 1e6
+    );
+    Ok(())
+}
+
+fn cmd_synth_mobility(out: PathBuf) -> Result<()> {
+    let part = part_path(&out);
+    let source = lcms_core::synth_mobility::SynthMobilitySource::new();
+    let sink = FileSink::create(&part).with_context(|| part.display().to_string())?;
+    let options = BuilderOptions {
+        source_name: "synthetic_mobility".to_string(),
+        ..Default::default()
+    };
+    let res = builder::build(source, sink, &options, &mut |_b, _s| {});
+    let (summary, _sink) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
+        }
+    };
+    std::fs::rename(&part, &out)
+        .with_context(|| format!("rename {} to {}", part.display(), out.display()))?;
+    let len = std::fs::metadata(&out)?.len();
+    println!(
+        "wrote {} ({} scans, {:.2} MB)",
+        out.display(),
+        summary.scan_count,
         len as f64 / 1e6
     );
     Ok(())

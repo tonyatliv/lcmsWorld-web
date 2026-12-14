@@ -24,7 +24,7 @@ import { parseServerConfig, serverReadUrl } from "./server/link.ts";
 import { ExactRenderer, type TileBuffers } from "./render/ExactRenderer.ts";
 import { GridRenderer, tOf } from "./render/GridRenderer.ts";
 import { rampBase } from "./render/rampData.ts";
-import { FRAG_COMMON, lighting, LIGHT_HEIGHT, LIGHTING_CONFIG } from "./render/shaders.ts";
+import { FRAG_COMMON, LIGHTING_CONFIG, LIGHT_HEIGHT, WARP_FN, lighting } from "./render/shaders.ts";
 import { GridLinesRenderer } from "./render/gridlines.ts";
 import { DepthPicker } from "./render/depthPick.ts";
 import { PICK_WINDOW } from "./pick/depth.ts";
@@ -54,6 +54,8 @@ import {
   flyTo,
 } from "./app/annotations.ts";
 import { applyMs2Pane, applyPanelVisibility, attachMs2Pane, changeMerge, installMs2TestHooks, ms2HasRow, ms2Overlays, ms2PanelInfo, ms2RowForNativeId, pickSpectrumAt, refreshMs2Pane, selectAnnotationSpectrum, selectBoxOnGround, stepMs2Selection } from "./app/ms2pane.ts";
+import { adjustMagnify, drawMagnify, installMagnifyTestHooks, lensGround, magnifyActive, magnifyStretch, toggleMagnify, updateMagnify } from "./app/magnify.ts";
+import { attachMobilityView, installMobilityTestHooks, mobilityMainOverlay, renderMobility, resetMobilityView, toggleMobilityView } from "./app/mobility.ts";
 import { attachRecentPicks, clearRecentPicks, recentPicks, recentVersion } from "./app/recents.ts";
 import { app, bannerEl, canvas, embed, requestRender, renderDistance, setRenderFn, showBanner, state, touchScreen, viewMeta, type GpuResources } from "./app/state.ts";
 import type { Annotation } from "./annotations/parse.ts";
@@ -67,10 +69,12 @@ const annInput = document.querySelector<HTMLInputElement>("#annotation-input");
 setRenderFn(render);
 
 
+// the ground and its outline follow the magnify lens (WARP_FN; corners only: the plane is flat)
 const VS = `#version 300 es
    layout(location = 0) in vec3 aPos;
 uniform mat4 uVP;
-void main() { gl_Position = uVP * vec4(aPos, 1.0); }
+${WARP_FN}
+void main() { gl_Position = uVP * vec4(aPos.x, aPos.y, warpZ(aPos.z), 1.0); }
 `;
 const FS = `#version 300 es
 precision mediump float;
@@ -81,8 +85,9 @@ void main() { outColor = uColor; }
 const GROUND_LIT_VS = `#version 300 es
    layout(location = 0) in vec3 aPos;
    uniform mat4 uVP;
+   ${WARP_FN}
    out vec3 vWorld;
-   void main() { vWorld = aPos; gl_Position = uVP * vec4(aPos, 1.0); }
+   void main() { vWorld = vec3(aPos.x, aPos.y, warpZ(aPos.z)); gl_Position = uVP * vec4(vWorld, 1.0); }
    `;
 const GROUND_LIT_FS = `#version 300 es
    precision highp float;
@@ -291,6 +296,7 @@ function resetView(): void {
   state.ui.mode = 0;
   state.ui.flatLighting = LIGHTING_CONFIG.uniformByDefault;
   state.detail = 5;
+  resetMobilityView();
 }
 
 
@@ -333,6 +339,7 @@ function initGpu(): GpuResources | null {
     uEyePos: gl.getUniformLocation(litProgram, "uEyePos"),
     uLightGain: gl.getUniformLocation(litProgram, "uLightGain"),
     uFlatLighting: gl.getUniformLocation(litProgram, "uFlatLighting"),
+    uWarp: gl.getUniformLocation(litProgram, "uWarp"),
   };
   const vao = gl.createVertexArray()!;
   const vbo = gl.createBuffer()!;
@@ -351,6 +358,7 @@ function initGpu(): GpuResources | null {
     vbo,
     uVP: gl.getUniformLocation(program, "uVP")!,
     uColor: gl.getUniformLocation(program, "uColor")!,
+    uWarp: gl.getUniformLocation(program, "uWarp")!,
     picker: new DepthPicker(gl, PICK_WINDOW),
   };
 }
@@ -513,6 +521,7 @@ function render(): void {
   const m = state.file.meta;
   const vm = viewMeta();
   const t = makeTransform(vm, state.ui.sx, state.ui.sz);
+  updateMagnify(t, flight !== null); // the magnify lens (app/magnify.ts) sets state.warp for this frame
   // One point light above the plane, placed and sized by LIGHTING_CONFIG (render/shaders.ts).
   // With followStretch it is raised with the horizontal stretch so the fall-off stays
   // even, and the gain keeps the brightness under the light constant.
@@ -534,13 +543,14 @@ function render(): void {
   gl.useProgram(gpu.program);
   gl.enable(gl.DEPTH_TEST);
   gl.uniformMatrix4fv(gpu.uVP, false, vp);
+  gl.uniform4f(gpu.uWarp, state.warp[0], state.warp[1], state.warp[2], state.warp[3]);
   gl.bindVertexArray(gpu.vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbo);
   // E4 / H4: the plane is the ramp's base colour, shaded by the same code as the tiles
   const base = rampBase();
   const gfill = [base[0] * 255, base[1] * 255, base[2] * 255]; // unlit; used only for the not-yet-built part
   // Draws the 4 vertices currently in the buffer as a lit quad, then restores the flat program.
-  const litFill = (): void => {
+  const litFill = (ramp?: WebGLTexture): void => {
     if (!state.grid) {
       gl.uniform4f(gpu.uColor, gfill[0] / 255, gfill[1] / 255, gfill[2] / 255, 1);
       gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
@@ -552,8 +562,9 @@ function render(): void {
     gl.uniform3f(gpu.litU.uEyePos, lighting.eyePos[0], lighting.eyePos[1], lighting.eyePos[2]);
     gl.uniform1f(gpu.litU.uLightGain, lighting.gain);
     gl.uniform1f(gpu.litU.uFlatLighting, state.ui.flatLighting ? 1 : 0);
+    gl.uniform4f(gpu.litU.uWarp, state.warp[0], state.warp[1], state.warp[2], state.warp[3]);
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, state.grid.rampTexture);
+    gl.bindTexture(gl.TEXTURE_2D, ramp ?? state.grid.rampTexture);
     gl.uniform1i(gpu.litU.uRamp, 2);
     gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
     gl.useProgram(gpu.program);
@@ -590,6 +601,18 @@ function render(): void {
     litFill();
     gl.uniform4f(gpu.uColor, gotl[0] / 255, gotl[1] / 255, gotl[2] / 255, 1);
     gl.drawArrays(gl.LINE_LOOP, 0, 4);
+  }
+  // the magnify lens's own ground: one strip per MS1 frame in alternating colours, painted
+  // over the plane without the depth test (both lie at height 0, so a depth test would
+  // flicker); the plane's depth stays for the tiles drawn next
+  const strips = lensGround(vm, t);
+  if (strips.length > 0) {
+    gl.disable(gl.DEPTH_TEST);
+    for (const strip of strips) {
+      gl.bufferData(gl.ARRAY_BUFFER, strip.quad, gl.DYNAMIC_DRAW);
+      litFill(strip.ramp);
+    }
+    gl.enable(gl.DEPTH_TEST);
   }
   gl.bindVertexArray(null);
 
@@ -697,12 +720,15 @@ function render(): void {
     state.drawItems = sel.draw;
     state.lastDraw = [...new Set(sel.draw.map((d) => d.idx))]; // unique tile indices, used by picking
     drawGrid(state, canvas, viewMeta, vp, t);
+    if (canvas) drawMagnify(vp, t, canvas); // the mobility slabs inside the magnify lens
     state.lineDraws = drawWire(state, canvas, viewMeta, vp, t);
   } else state.lineDraws = 0;
 
-  if (ms2Overlay.length > 0) {
+  const mobOverlay = mobilityMainOverlay(vm, t, vp, canvas, flight !== null);
+  if (ms2Overlay.length > 0 || mobOverlay !== null) {
     if (!state.gridLines) state.gridLines = new GridLinesRenderer(gl);
     for (const o of ms2Overlay) state.gridLines.draw(vp, o.verts, o.rgb, o.alpha, false);
+    if (mobOverlay !== null) state.gridLines.draw(vp, mobOverlay.verts, mobOverlay.rgb, mobOverlay.alpha, false);
     gl.enable(gl.DEPTH_TEST);
   }
   flight?.draw(vp);
@@ -726,13 +752,19 @@ function render(): void {
 
   const axesEl = document.querySelector<HTMLDivElement>("#axes");
   if (axesEl && !flight) {
-    const shown: AxesLayout = settings().showAxisNumbers
+    const shownBase: AxesLayout = settings().showAxisNumbers
       ? layout
       : { mzLines: layout.mzLines, rtLines: layout.rtLines, labels: [], titles: [] };
+    // the time numbers are not placed through the magnify lens yet: hidden while it is open
+    const shown: AxesLayout = magnifyActive()
+      ? { ...shownBase, labels: shownBase.labels.filter((l) => l.axis !== "rt") }
+      : shownBase;
     renderAxesDom(axesEl, shown);
   }
 
-  drawAnnotations(annotationDeps()); // M3: labels ride every render that the axes overlay rides
+  // M3: labels ride every render that the axes overlay rides; not placed through the
+  // magnify lens yet, so hidden while it is open
+  drawAnnotations(magnifyActive() ? { ...annotationDeps(), annotations: null } : annotationDeps());
   drawOverlay(); // the host 3D overlay rides the same renders (user request 2026-12-05)
 
   if (state.probeOn && canvas && state.gpu) {
@@ -763,6 +795,7 @@ function render(): void {
     state.pixelProbe = null;
   }
   state.lastRenderMs = performance.now() - renderT0;
+  renderMobility();
   // keep frames coming while anything is still loading
   if (state.loader && (state.loader.inFlight > 0 || state.loader.pending > 0)) requestRender();
 }
@@ -839,6 +872,8 @@ function cameraHooks() {
       else state.ui.sz = v;
       scheduleSave();
     },
+    adjustMagnify: (dir: number) => adjustMagnify(dir),
+    timeStretch: () => magnifyStretch(),
   };
 }
 
@@ -895,6 +930,10 @@ function wireUi(): void {
       stepMs2Selection(-1);
     } else if (e.key === "]") {
       stepMs2Selection(1);
+    } else if (!embedded && !flight && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "i") {
+      toggleMobilityView();
+    } else if (!embedded && !flight && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "m") {
+      toggleMagnify();
     }
   });
   // F2: the canvas fills its stage; a ResizeObserver drives re-renders
@@ -1034,6 +1073,7 @@ async function boot(): Promise<void> {
   loadSettings();
   applyTheme();
   attachMs2Pane();
+  attachMobilityView();
   // the re-pick drop-down for IDs picked in the fragment pane (the picks themselves
   // draw as annotations, fed to drawAnnotations() through recentPicks/recentVersion)
   attachRecentPicks({ onPick: (a) => flyTo(a, "recent") });
@@ -1138,3 +1178,5 @@ installTestHooks({
   axesLayout: () => lastAxesLayout,
 });
 installMs2TestHooks();
+installMobilityTestHooks();
+installMagnifyTestHooks();

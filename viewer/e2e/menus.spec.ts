@@ -61,11 +61,12 @@ test("each top-level menu opens and closes by click and by Esc", async ({ page }
   await expect(page.locator(".menu-popup")).toHaveCount(0);
 });
 
-test("View > Uniform lighting toggles lcmsUi.flatLighting", async ({ page }) => {
+test("View > Both views > Uniform lighting toggles lcmsUi.flatLighting", async ({ page }) => {
   await page.goto("/?url=/fixtures/small.lcms");
   await waitStreamed(page);
   const before = await page.evaluate(() => window.lcmsUi.flatLighting);
   await page.click('.menu-top:has-text("View")');
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("Both views")').hover();
   await page.click('.menu-row[role="menuitemcheckbox"]:has-text("Uniform lighting")');
   const after = await page.evaluate(() => window.lcmsUi.flatLighting);
   expect(after).toBe(!before);
@@ -79,6 +80,7 @@ test("background presets paint the empty canvas and persist across reload", asyn
   for (const hex of ["#ffffff", "#788390", "#14161a"]) {
     const label = { "#ffffff": "White", "#788390": "Slate", "#14161a": "Dark" }[hex]!;
     await page.click('.menu-top:has-text("View")');
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Both views")').hover();
     await page.click('.menu-row:has-text("Background colour")');
     await page.locator(".menu-popup").last().locator(`.menu-row:has-text("${label}")`).click();
     // close the menu first: the popup overlaps the sampled canvas centre, and its

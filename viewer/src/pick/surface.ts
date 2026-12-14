@@ -21,14 +21,19 @@ export interface SurfaceCtx {
   cache: TileCache;
   transform: WorldTransform;
   target: { mz: number; rt: number };
-  ui: { gain: number; clampN: number; mode: number; sy: number };
+  ui: { gain: number; clampN: number; mode: number; sy: number; floor?: number };
   stickHalfMz: number; // must match the GPU uniform (one pixel at target distance)
   zeroGap: number;
   drawList: number[];
 }
 
-export function surfaceY(raw: number, ui: { gain: number; clampN: number; mode: number; sy: number }, intensityMax: number): number {
-  return tOf(Math.min(raw * ui.gain / intensityMax, ui.clampN), ui.mode, intensityMax) * SURFACE_HEIGHT * stretchScale(ui.sy);
+export function surfaceY(
+  raw: number,
+  ui: { gain: number; clampN: number; mode: number; sy: number; floor?: number },
+  intensityMax: number,
+): number {
+  const above = Math.max(raw - (ui.floor ?? 0), 0); // noise floor, as uFloor in the shader
+  return tOf(Math.min(above * ui.gain / intensityMax, ui.clampN), ui.mode, intensityMax) * SURFACE_HEIGHT * stretchScale(ui.sy);
 }
 
 export interface SurfaceHit {

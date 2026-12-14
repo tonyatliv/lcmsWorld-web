@@ -1,0 +1,10 @@
+[package]
+name = "lcms-tims"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lcms-core = { path = "../lcms-core" }
+thiserror = "2"
+timsrust = "=0.6.8"

@@ -184,9 +184,14 @@ lcmsworld-web/
 
 ### B2. Allowed dependencies
 
-Rust (latest stable versions): `quick-xml`, `flate2` (default pure-Rust backend), `base64`,
+Rust (latest stable versions): `quick-xml`, `flate2` (default pure-Rust backend),
+`miniz_oxide` (pinned directly in `lcms-core` so Cargo workspace feature unification with
+`timsrust` → `parquet` → `flate2/zlib-rs` cannot change deflate bytes between native and
+WASM; approved by the user on 2026-12-12), `base64`,
 `serde`, `serde_json`, `thiserror`, `anyhow` (cli only), `clap` (cli only), `wasm-bindgen`,
 `js-sys`, `console_error_panic_hook` (wasm only). Dev: `tempfile`.
+`timsrust` (`=0.6.8`, in the native-only crate `lcms-tims` and nothing else; approved by the
+user on 2026-12-11 for `PLAN_MOBILITY`).
 
 TypeScript: `vite`, `typescript`, `vitest`, `eslint` + `typescript-eslint`, `gl-matrix`,
 `fflate`, `@playwright/test`.

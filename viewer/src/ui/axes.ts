@@ -6,8 +6,11 @@ import { mzToWorld, rtToWorld, worldToMz, worldToRt } from "../coords.ts";
 /**
  * F4: axis layout + renderers (C++ Landscape.cpp:542-760 addMarkers,
  * :1117/:1795 grid lines, Render.cpp:878-963 drawBaseMesh).
- * layoutAxes is pure (unit-testable); renderAxesDom paints the labels/titles;
- * the ground grid lines are GL and live in render/gridlines.ts.
+ * layoutAxes is pure (unit-testable) apart from the per-view AxesState it
+ * remembers between frames; renderAxesDom paints the labels/titles; the ground
+ * grid lines are GL and live in render/gridlines.ts.
+ * Both the main view (m/z x time) and the ion-mobility view (m/z x 1/K0) use
+ * this module; which is which is the `units` of an AxesInput.
  */
 
 /** chain grouping key: a stage border, or which data/floor end the line runs to */
@@ -27,6 +30,22 @@ export interface TitleSpec {
   text: string;
 }
 
+/**
+ * What the two ground axes are called and what units their numbers are in.
+ * The main view draws m/z against time; the ion-mobility view draws m/z against
+ * 1/K0, which travels through the same `rt` slot everywhere (coords.ts,
+ * mobility.ts mobViewMeta). `rtScale` turns an `rt` data value into the number
+ * printed on the axis: seconds -> minutes for time, 1 for 1/K0.
+ */
+export interface AxisUnits {
+  mzTitle: string;
+  rtTitle: string;
+  rtScale: number;
+}
+
+export const TIME_AXES: AxisUnits = { mzTitle: "m/z", rtTitle: "time (min)", rtScale: 1 / 60 };
+export const MOBILITY_AXES: AxisUnits = { mzTitle: "m/z", rtTitle: "1/K0", rtScale: 1 };
+
 export interface AxesInput {
   meta: Meta;
   camera: OrbitCamera;
@@ -35,11 +54,15 @@ export interface AxesInput {
   vp: ArrayLike<number>;
   viewW: number;
   viewH: number;
+  /** axis names and number units; time axes when left out */
+  units?: AxisUnits;
+  /** the cross-frame cache of this view; the main view's own when left out */
+  state?: AxesState;
 }
 
 export interface AxesLayout {
   mzLines: number[]; // m/z values (data units)
-  rtLines: number[]; // time values (seconds)
+  rtLines: number[]; // second-axis values in data units (seconds, or 1/K0)
   labels: LabelSpec[]; // CSS px
   titles: TitleSpec[];
 }
@@ -111,24 +134,36 @@ export function visibleRegion(input: AxesInput): { mz0: number; mz1: number; rt0
   };
 }
 
-/** step re-pick throttle (C++ caches its grid range between frames; ~250 ms) */
-const lastStep: { mz?: { step: number | null; time?: number }; rt?: { step: number | null; time?: number } } = {};
-const lastEdge: { mz?: ScreenEdge; rt?: ScreenEdge } = {};
-let lastMzBottom: boolean | undefined;
-/** the raised label row (CSS px) an axis was last numbered on, when the bottom border had too few lines */
-const lastRow: { mz?: number; rt?: number } = {};
+/**
+ * What one view remembers between frames, so the grid and its numbers do not
+ * flicker as the camera is nudged. Each view keeps its own (the main and
+ * ion-mobility views lay out in the same frame and must not share it).
+ */
+export interface AxesState {
+  /** step re-pick throttle (C++ caches its grid range between frames; ~250 ms) */
+  lastStep: { mz?: { step: number | null; time?: number }; rt?: { step: number | null; time?: number } };
+  lastEdge: { mz?: ScreenEdge; rt?: ScreenEdge };
+  lastMzBottom?: boolean;
+  /** the raised label row (CSS px) an axis was last numbered on, when the bottom border had too few lines */
+  lastRow: { mz?: number; rt?: number };
+}
+
+export function newAxesState(): AxesState {
+  return { lastStep: {}, lastEdge: {}, lastRow: {} };
+}
+
+/** the main view's cache, used by any layoutAxes call that names no state */
+const mainAxesState = newAxesState();
+
 /** fewest numbers on a chain before the bottom axis moves to a raised row */
 const MIN_CHAIN = 2;
 
-/** clear the cross-frame caches (tests; also called on mode switches) */
+/** clear the main view's cross-frame caches (tests; also called on mode switches) */
 export function resetAxesState(): void {
-  delete lastStep.mz;
-  delete lastStep.rt;
-  delete lastEdge.mz;
-  delete lastEdge.rt;
-  lastMzBottom = undefined;
-  delete lastRow.mz;
-  delete lastRow.rt;
+  mainAxesState.lastStep = {};
+  mainAxesState.lastEdge = {};
+  mainAxesState.lastMzBottom = undefined;
+  mainAxesState.lastRow = {};
 }
 
 /** axis title text size, for keeping titles inside the stage (12 px monospace, index.html) */
@@ -140,6 +175,10 @@ const LABEL_H_PX = 13;
 
 export function layoutAxes(input: AxesInput): AxesLayout {
   const { meta, camera, transform: t, target, vp, viewW, viewH } = input;
+  const units = input.units ?? TIME_AXES;
+  const st = input.state ?? mainAxesState;
+  /** data units -> the units an axis is numbered in */
+  const unitScale = (axis: "mz" | "rt"): number => (axis === "rt" ? units.rtScale : 1);
   const eye = camera.eye();
   const region = visibleRegion(input);
   if (region.mz1 <= region.mz0 || region.rt1 <= region.rt0) {
@@ -239,30 +278,32 @@ export function layoutAxes(input: AxesInput): AxesLayout {
   const MIN_FILE_LINES = 16;
   const MAX_LINES = 1001;
   const pickStep = (lo: number, hi: number, axis: "mz" | "rt"): number | null => {
-    const prev = lastStep[axis];
+    const prev = st.lastStep[axis];
     if (prev !== undefined && performance.now() - (prev.time ?? 0) < 250) return prev.step;
-    const inMin = axis === "rt";
-    const fileSpan = inMin ? (meta.rt_max - meta.rt_min) / 60 : meta.mz_max - meta.mz_min;
+    const sc = unitScale(axis);
+    const fileSpan = (axis === "rt" ? meta.rt_max - meta.rt_min : meta.mz_max - meta.mz_min) * sc;
     const maxStep = fileSpan > 0 ? fileSpan / MIN_FILE_LINES : Infinity;
     let chosen: number | null = null;
     let widest: number | null = null;
     for (const step of stepCandidates()) {
       if (step > (hi - lo) * 4 || step > maxStep) break;
       widest = step;
-      const gap = stepGapAtTarget(axis, inMin ? step * 60 : step);
+      const gap = stepGapAtTarget(axis, step / sc);
       if (gap >= MIN_STEP_PX) {
         chosen = step;
         break;
       }
     }
     if (chosen === null) chosen = widest;
-    lastStep[axis] = { step: chosen, time: performance.now() };
+    st.lastStep[axis] = { step: chosen, time: performance.now() };
     return chosen;
   };
 
   const mzStep = pickStep(mz0, mz1, "mz");
-  // time lines in minutes: candidates are 1/2/5*10^k minutes
-  const rtStepMin = rt0 / 60 <= rt1 / 60 ? pickStep(rt0 / 60, rt1 / 60, "rt") : null;
+  // the second axis is stepped in the unit it is numbered in (minutes, or 1/K0):
+  // candidates are 1/2/5*10^k of that unit
+  const rtScale = units.rtScale;
+  const rtStepLabel = rt0 * rtScale <= rt1 * rtScale ? pickStep(rt0 * rtScale, rt1 * rtScale, "rt") : null;
 
   /**
    * Multiples of `step` in [lo, hi]; past MAX_LINES, the MAX_LINES nearest the
@@ -284,9 +325,12 @@ export function layoutAxes(input: AxesInput): AxesLayout {
     return out;
   };
   const eyeMz = worldToMz(eye[0], target.mz, t);
-  const eyeRtMin = worldToRt(eye[2], target.rt, t) / 60;
+  const eyeRtLabel = worldToRt(eye[2], target.rt, t) * rtScale;
   const mzLines = mzStep !== null ? linesOf(mz0, mz1, mzStep, eyeMz) : [];
-  const rtLines = rtStepMin !== null ? linesOf(rt0 / 60, rt1 / 60, rtStepMin, eyeRtMin).map((m) => m * 60) : [];
+  const rtLines =
+    rtStepLabel !== null
+      ? linesOf(rt0 * rtScale, rt1 * rtScale, rtStepLabel, eyeRtLabel).map((m) => m / rtScale)
+      : [];
 
   // numbers (G-fix3: dominant-edge chains): each axis labels its lines along
   // ONE stage edge - the edge that the most lines cross - instead of putting
@@ -466,7 +510,7 @@ export function layoutAxes(input: AxesInput): AxesLayout {
         return out;
       };
       const yLow = viewH - inset - 2;
-      const prevRow = lastRow[axis];
+      const prevRow = st.lastRow[axis];
       let row: typeof lines | null = null;
       let rowY = NaN;
       if (prevRow !== undefined && prevRow <= yLow && crossings(prevRow).length >= MIN_CHAIN) {
@@ -483,20 +527,20 @@ export function layoutAxes(input: AxesInput): AxesLayout {
         }
       }
       if (row !== null && row.length > (best === undefined ? 0 : (count.get(best) ?? 0))) {
-        lastRow[axis] = rowY;
+        st.lastRow[axis] = rowY;
         lines.length = 0;
         lines.push(...row);
         count.clear();
         count.set("bottom", row.length);
         best = "bottom";
       } else {
-        delete lastRow[axis];
+        delete st.lastRow[axis];
       }
     } else {
-      delete lastRow[axis];
+      delete st.lastRow[axis];
     }
     if (best === undefined) return [];
-    const prev = lastEdge[axis];
+    const prev = st.lastEdge[axis];
     // the previous chain is kept while it is nearly as good, so nudges do not swap it
     if (prev !== undefined && prev !== best && (count.get(prev) ?? 0) > 0) {
       const keep = eligible(best)
@@ -504,7 +548,7 @@ export function layoutAxes(input: AxesInput): AxesLayout {
         : (count.get(prev) ?? 0) >= (count.get(best) ?? 0) - 1;
       if (keep) best = prev;
     }
-    lastEdge[axis] = best;
+    st.lastEdge[axis] = best;
     const out: LabelSpec[] = [];
     let lastX = NaN;
     let lastY = NaN;
@@ -520,11 +564,11 @@ export function layoutAxes(input: AxesInput): AxesLayout {
       if (out.length && Math.hypot(x - lastX, y - lastY) < 40) continue;
       lastX = x;
       lastY = y;
-      const step = axis === "mz" ? (mzStep ?? 1) : (rtStepMin ?? 1);
+      const step = axis === "mz" ? (mzStep ?? 1) : (rtStepLabel ?? 1);
       // left-side numbers on a data edge grow leftwards, away from the data (user, 2026-11-27:
       // they overlapped it); at the window's left border there is no room, so rightwards
       const growLeft = (best === "left" && !ln.clipped) || x > viewW - 60;
-      out.push({ x, y, text: fmt(axis === "rt" ? ln.v / 60 : ln.v, step), axis, edge: best, flipX: growLeft });
+      out.push({ x, y, text: fmt(ln.v * unitScale(axis), step), axis, edge: best, flipX: growLeft });
     }
     return out;
   };
@@ -535,8 +579,10 @@ export function layoutAxes(input: AxesInput): AxesLayout {
   const vm = verticality(mzSegs);
   const vr = verticality(rtSegs);
   let mzBottom = vm >= vr;
-  if (lastMzBottom !== undefined && lastMzBottom !== mzBottom && Math.abs(vm - vr) < 0.15) mzBottom = lastMzBottom;
-  lastMzBottom = mzBottom;
+  if (st.lastMzBottom !== undefined && st.lastMzBottom !== mzBottom && Math.abs(vm - vr) < 0.15) {
+    mzBottom = st.lastMzBottom;
+  }
+  st.lastMzBottom = mzBottom;
   const mzLabels = place("mz", mzSegs, mzBottom ? "bottom" : "side");
   const rtLabels = place("rt", rtSegs, mzBottom ? "side" : "bottom");
   const labels = [...mzLabels, ...rtLabels];
@@ -619,8 +665,8 @@ export function layoutAxes(input: AxesInput): AxesLayout {
     y = Math.min(Math.max(y, 2 + hy), viewH - 2 - hy);
     titles.push({ x, y, angleDeg: deg, text });
   };
-  title(mzLabels, "m/z", mzBottom ? "bottom" : "side");
-  title(rtLabels, "time (min)", mzBottom ? "side" : "bottom");
+  title(mzLabels, units.mzTitle, mzBottom ? "bottom" : "side");
+  title(rtLabels, units.rtTitle, mzBottom ? "side" : "bottom");
 
   return { mzLines, rtLines, labels, titles };
 }

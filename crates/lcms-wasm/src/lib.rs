@@ -262,6 +262,7 @@ fn options_from_json(
                 defaults.intensity
             },
             encoding_override: defaults.encoding_override,
+            mobility: defaults.mobility,
         },
         scanstream,
     ))

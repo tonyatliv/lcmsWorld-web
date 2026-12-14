@@ -10,6 +10,7 @@ import {
 } from "../format/payloads.ts";
 import { PortSource } from "../io/ByteSource.ts";
 import { inflate, inflateKind, type InflateKind } from "./inflate.ts";
+import { readRange, type RangeSource } from "./readRange.ts";
 
 export interface FetchRequest {
   id: number;
@@ -18,7 +19,7 @@ export interface FetchRequest {
   offset: number;
   length: number;
   rawLength: number;
-  source: { url: string } | { blob: Blob } | { port: true };
+  source: RangeSource;
   mzMin: number;
   rtMin: number;
 }
@@ -60,7 +61,7 @@ export interface Ms2BlockRequest {
   length: number;
   rawLength: number;
   peakCount: number;
-  source: { url: string } | { blob: Blob } | { port: true };
+  source: RangeSource;
 }
 
 export interface Ms2BlockOk {
@@ -90,35 +91,10 @@ function scanSlot(id: number): number {
   return id;
 }
 
-async function readRange(
-  offset: number,
-  length: number,
-  source: { url: string } | { blob: Blob } | { port: true },
-  ctrl: AbortController,
-): Promise<Uint8Array<ArrayBuffer>> {
-  if (portSource) {
-    return new Uint8Array(await portSource.read(offset, length));
-  }
-  if ("url" in source) {
-    const resp = await fetch(source.url, {
-      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
-      signal: ctrl.signal,
-      // through its cache, Chromium sends the range requests of one file one at a time
-      cache: "no-store",
-    });
-    if (resp.status !== 206) throw new Error(`HTTP ${resp.status}: server does not support range requests`);
-    return new Uint8Array(await resp.arrayBuffer());
-  }
-  if ("blob" in source) {
-    return new Uint8Array(await source.blob.slice(offset, offset + length).arrayBuffer());
-  }
-  throw new Error("tile worker: no byte source configured");
-}
-
 async function handleMs2Block(req: Ms2BlockRequest): Promise<Ms2BlockOk | Ms2BlockErr> {
   try {
     const ctrl = new AbortController();
-    const raw0 = await readRange(req.offset, req.length, req.source, ctrl);
+    const raw0 = await readRange(req.offset, req.length, req.source, ctrl, portSource);
     const payload = req.encoding === 0 ? raw0 : await inflate(raw0, req.rawLength);
     if (payload.byteLength !== req.rawLength) {
       throw new Error(`ms2block: inflated ${payload.byteLength}, expected ${req.rawLength}`);
@@ -142,7 +118,7 @@ async function handle(req: FetchRequest): Promise<FetchReply> {
     abortedAbort.set(req.id, ctrl);
     let raw: Uint8Array<ArrayBuffer>;
     try {
-      raw = await readRange(req.offset, req.length, req.source, ctrl);
+      raw = await readRange(req.offset, req.length, req.source, ctrl, portSource);
     } finally {
       abortedAbort.delete(req.id);
     }

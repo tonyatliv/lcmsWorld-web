@@ -337,6 +337,129 @@ pub fn verify_structure<S: ByteSource>(file: &mut LcmsFile<S>) -> Vec<String> {
             }
         }
     }
+
+    // PLAN_MOBILITY 1.5: MOBX, MOIM and META.mobility consistency checks
+    let has_any_mob = file.meta.mobility.is_some() || file.mobx.is_some() || file.moim.is_some();
+    if has_any_mob {
+        if file.meta.mobility.is_none() {
+            problems.push("mobility sections present in directory without META.mobility".into());
+        }
+        if file.mobx.is_none() {
+            problems.push("META.mobility/MOIM present without MOBX section".into());
+        }
+        if file.moim.is_none() {
+            problems.push("META.mobility/MOBX present without MOIM section".into());
+        }
+    }
+    if let (Some(meta_mob), Some(mobx), Some(moim)) = (
+        file.meta.mobility.clone(),
+        file.mobx.clone(),
+        file.moim.clone(),
+    ) {
+        if moim.len() != meta_mob.scan_count as usize {
+            problems.push(format!(
+                "MOIM: {} values != META.mobility.scan_count {}",
+                moim.len(),
+                meta_mob.scan_count
+            ));
+        }
+        for (idx, &v) in moim.iter().enumerate() {
+            if !v.is_finite() {
+                problems.push(format!("MOIM scan {idx}: non-finite 1/K0 value {v}"));
+            }
+        }
+        if mobx.len() != meta_mob.frame_count as usize {
+            problems.push(format!(
+                "MOBX: count {} != META.mobility.frame_count {}",
+                mobx.len(),
+                meta_mob.frame_count
+            ));
+        }
+        if meta_mob.source == "bruker-tdf" && mobx.len() != file.scans.len() {
+            problems.push(format!(
+                "MOBX: bruker-tdf build has {} records != SCAN count {}",
+                mobx.len(),
+                file.scans.len()
+            ));
+        }
+        let mob_points: u64 = mobx.iter().map(|r| u64::from(r.n_points)).sum();
+        if mob_points != meta_mob.point_count {
+            problems.push(format!(
+                "MOBX: n_points sum {mob_points} != META.mobility.point_count {}",
+                meta_mob.point_count
+            ));
+        }
+        for (i, rec) in mobx.iter().enumerate() {
+            if i > 0 && rec.scan_id <= mobx[i - 1].scan_id {
+                problems.push(format!(
+                    "MOBX {i} (scan_id {}): scan_id not strictly ascending after MOBX {} (scan_id {})",
+                    rec.scan_id,
+                    i - 1,
+                    mobx[i - 1].scan_id
+                ));
+            }
+            if (rec.scan_id as usize) >= file.scans.len() {
+                problems.push(format!(
+                    "MOBX {i} (scan_id {}): scan_id >= SCAN count {}",
+                    rec.scan_id,
+                    file.scans.len()
+                ));
+            }
+            if rec.offset < consts::HEADER_SIZE as u64
+                || rec.offset + u64::from(rec.length) > file.header.file_length
+            {
+                problems.push(format!(
+                    "MOBX {i} (scan_id {}): payload {}..{} outside the file ({})",
+                    rec.scan_id,
+                    rec.offset,
+                    rec.offset + u64::from(rec.length),
+                    file.header.file_length
+                ));
+                continue;
+            }
+            match file.read_mobility_frame(rec) {
+                Ok(frame) => {
+                    let n_scans = frame.offsets.len().saturating_sub(1);
+                    if n_scans != meta_mob.scan_count as usize {
+                        problems.push(format!(
+                            "MOBX {i} (scan_id {}): block n_scans {n_scans} != META.mobility.scan_count {}",
+                            rec.scan_id, meta_mob.scan_count
+                        ));
+                    }
+                    let n_points = frame.tof.len() as u32;
+                    if n_points != rec.n_points {
+                        problems.push(format!(
+                            "MOBX {i} (scan_id {}): block n_points {n_points} != record n_points {}",
+                            rec.scan_id, rec.n_points
+                        ));
+                    }
+                    let max_int = frame.intensity.iter().copied().max().unwrap_or(0) as f32;
+                    if max_int != rec.max_intensity {
+                        problems.push(format!(
+                            "MOBX {i} (scan_id {}): block max_intensity {max_int} != record max_intensity {}",
+                            rec.scan_id, rec.max_intensity
+                        ));
+                    }
+                    if file.meta.options.min_intensity.is_none()
+                        && (rec.scan_id as usize) < file.scans.len()
+                    {
+                        let sum: f64 = frame.intensity.iter().map(|&v| f64::from(v)).sum();
+                        let tic = f64::from(file.scans[rec.scan_id as usize].tic);
+                        if (sum - tic).abs() > 1e-5 * sum.abs().max(tic.abs()) + 1e-12 {
+                            problems.push(format!(
+                                "MOBX {i} (scan_id {}): intensity sum {sum} != SCAN tic {tic} (outside rel 1e-5)",
+                                rec.scan_id
+                            ));
+                        }
+                    }
+                }
+                Err(e) => problems.push(format!(
+                    "MOBX {i} (scan_id {}): payload unreadable: {e}",
+                    rec.scan_id
+                )),
+            }
+        }
+    }
     problems
 }
 

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/lcms-core",
     "crates/lcms-cli",
+    "crates/lcms-tims",
     "crates/lcms-wasm",
 ]
 

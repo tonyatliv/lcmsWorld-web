@@ -9,13 +9,13 @@ One page, one diagram. It names the parts of the pipeline and the files that hol
 ## Data flow
 
 ```
-   mzML file                          vendor raw files
-        |                                    |
-        |                                    +-- tools/raw2scans (.NET) --+
-        |                                                                |
-        +-- scan stream --+                                              |
-                          v                                              v
-   input plugins (viewer/src/plugins)  ->  produce a scan stream --------+
+   mzML file              Bruker .d folder               vendor raw files
+        |                        |                             |
+        |                        +-- crates/lcms-tims ---------+-- tools/raw2scans (.NET) --+
+        |                                  |                                                |
+        +-- scan stream --+                | (native CLI only)                              |
+                          v                v                                                v
+   input plugins (viewer/src/plugins)  ->  produce a scan stream ---------------------------+
                                                           |
                                                           v
                                            lcms-core builder (crates/lcms-core)
@@ -30,9 +30,10 @@ One page, one diagram. It names the parts of the pipeline and the files that hol
                               |
               reader: viewer/src/io (ByteSource - HTTP Range, OPFS, or api.php)
                               |
-              workers: indexWorker (TIDX/SCAN), tileWorker (grid/exact tiles, MS2 blocks)
+              workers: indexWorker (TIDX/SCAN), tileWorker (grid/exact tiles, MS2 blocks),
+                       mobilityWorker (MOBX frame fetch, slab sum, exact instances)
                               |
-                       tile cache (viewer/src/tiles)
+                       tile cache (viewer/src/tiles) & mobility view (viewer/src/app/mobility.ts)
                               |
                        renderers (viewer/src/render)
 ```
@@ -41,10 +42,14 @@ One page, one diagram. It names the parts of the pipeline and the files that hol
 
 - **`crates/lcms-core`** — the streaming mzML reader, the LOD builder and the `.lcms`
   writer/reader. It builds for both native targets and `wasm32-unknown-unknown`. Modules:
-  `mzml` (reader), `scanstream` (scan-stream reader), `builder`, `format` (file read/write),
-  `reader`/`verify` (open + checks), `pack` (column codecs), `synth` (synthetic test data),
-  `consts` (see `crates/lcms-core/src/lib.rs`).
-- **`crates/lcms-cli`** — the native command-line tool (`lcms build|info|ids|values|verify`;
+  `mzml` (reader), `scanstream` (scan-stream reader), `builder`, `format` (file read/write,
+  including `format/mobility.rs`), `reader`/`verify` (open + checks), `pack` (column codecs),
+  `synth` and `synth_mobility` (synthetic test data), `consts` (see `crates/lcms-core/src/lib.rs`).
+- **`crates/lcms-tims`** — native-only Bruker timsTOF `.d` (`analysis.tdf` / `analysis.tdf_bin`)
+  reader built on `timsrust` (`crates/lcms-tims/src/`). Produces summed profile MS1 scans plus
+  per-frame mobility blocks for the `lcms-core` builder. `lcms-core` and `lcms-wasm` never
+  depend on it.
+- **`crates/lcms-cli`** — the native command-line tool (`lcms build|info|ids|values|verify|synth-mobility`;
   see [`cli.md`](cli.md)).
 - **`crates/lcms-wasm`** — a thin `wasm-bindgen` wrapper around the core builder
   (`crates/lcms-wasm/src/lib.rs`).
@@ -60,7 +65,7 @@ build output and is git-ignored.
 
 ## The viewer workers
 
-Three web workers, in `viewer/src/workers/`:
+Four web workers, in `viewer/src/workers/` (sharing HTTP Range / Blob reads via `readRange.ts`):
 
 - **`buildWorker.ts`** — mzML → `.lcms` in the browser (S13/F12). Reads the dropped file in 8 MB
   slices, drives `WasmBuild` one time-slice at a time, writes the OPFS file through a sync access
@@ -70,6 +75,10 @@ Three web workers, in `viewer/src/workers/`:
   so a file with millions of tiles does not freeze the page.
 - **`tileWorker.ts`** — fetches and decodes grid/exact tile payloads and MS2 peak blocks; never
   throws at message level, errors are posted back with the request id.
+- **`mobilityWorker.ts`** — fetches, inflates and decodes `MOBX` mobility blocks into an LRU
+  frame cache, sums neighbouring frames and mobility-scan slabs (`viewer/src/mobility/`), builds
+  `ExactRenderer` instance arrays for `viewer/src/app/mobility.ts`, and prefetches neighbouring
+  frames.
 
 ## How the server fits
 

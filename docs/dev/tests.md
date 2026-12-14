@@ -8,12 +8,13 @@ pass"). This page explains the test suites.
 ## Rust
 
 ```bash
-cargo test --workspace        # unit and integration tests of lcms-core, lcms-cli, lcms-wasm
+cargo test --workspace        # unit and integration tests of lcms-core, lcms-tims, lcms-cli, lcms-wasm
 ```
 
 Unit tests sit beside the code (`mod tests` in `tests.rs` files, e.g.
-`crates/lcms-core/src/builder/tests.rs`). Real-data test files are found through
-`$LCMS_TESTDATA` (see [SETUP.md](../../SETUP.md)).
+`crates/lcms-core/src/builder/tests.rs`). Real-data mzML test files are found through
+`$LCMS_TESTDATA`, and Bruker timsTOF `.d` runs for `lcms-tims` through `$LCMS_TIMSTOF`
+(see [SETUP.md](../../SETUP.md)).
 
 ## Viewer unit tests (Vitest)
 
@@ -43,15 +44,17 @@ npx playwright test e2e/ms2-pane.spec.ts    # one spec
 - **Do not edit source files during a run.** The dev server reloads changed files into the
   page under test, which breaks unrelated tests.
 - Tests drive and inspect the viewer through `window.lcms*` hooks
-  (`viewer/src/app/testHooks.ts`, and the MS2 hooks in `viewer/src/app/ms2pane.ts`). Their
-  names and return values are part of the test contract.
+  (`viewer/src/app/testHooks.ts`, the MS2 hooks in `viewer/src/app/ms2pane.ts`, and the
+  ion-mobility hooks in `viewer/src/app/mobility.ts`). Their names and return values are part
+  of the test contract.
 
 ### Fixtures
 
 `viewer/public/fixtures/` holds the files the specs open. `small.lcms`, `small_ms2.lcms`,
-`small_ms2_v2.lcms` and `tiny.lcms` are tracked in git. The others are listed in
-`.gitignore` and must be copied in: `small.mzML` and `small_dda.mzML` from
-`testdata/synth/`, `datasetA.lcms` from `testdata/out/`, and `small_c.lcms`.
+`small_ms2_v2.lcms`, `small_mobility.lcms` and `tiny.lcms` are tracked in git. The others are
+listed in `.gitignore` and must be copied in: `small.mzML` and `small_dda.mzML` from
+`testdata/synth/`, `datasetA.lcms` and `timstof_dia.lcms` (built from
+`$LCMS_TIMSTOF/PXD029836/…_1418.d`) from `testdata/out/`, and `small_c.lcms`.
 A spec whose fixture is missing is skipped with a message naming the file. The plugin
 fixture is `viewer/e2e/fixtures/plugin-scanstream/` (see [../plugins.md](../plugins.md)).
 
@@ -101,4 +104,7 @@ file in `plans/` (or `PLAN.md` Part C for the S-stages).
 | `v7.spec.ts` | `ms2-companion-server.spec.ts` | `?file=` with an mzid companion places by ID | V7, PLAN_MS2_VIEW |
 | `v8.spec.ts` | `ms2-real-data.spec.ts` | real-data MS2 checks (PXD000001, datasetB, DIA) | V8, PLAN_MS2_VIEW |
 
-Unchanged: `flight.spec.ts`, `idx.spec.ts`, `merge.spec.ts`, `plugin.spec.ts`.
+Unchanged: `flight.spec.ts`, `idx.spec.ts`, `merge.spec.ts`, `plugin.spec.ts`. Added in later
+plans: `fragment-labels.spec.ts`, `fragment-labels-dia.spec.ts`, `diann-report.spec.ts`
+(`PLAN_FRAGMENTS`), `embed-*.spec.ts` (`PLAN_EMBED`), and `mobility-view.spec.ts`
+(`PLAN_MOBILITY`).

@@ -116,6 +116,8 @@ pub struct Scan {
     /// with no precursor information at all (a "bare" MS2, which the builder
     /// does not index; see DECISIONS C4).
     pub ms2: Option<Ms2Info>,
+    /// PLAN_MOBILITY 2.1: raw encoded mobility block (before zlib) for an MS1 frame.
+    pub mobility: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -804,6 +806,7 @@ impl<R: Read> MzmlReader<R> {
             type_key,
             scan_window,
             ms2,
+            mobility: None,
         }))
     }
 }

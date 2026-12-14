@@ -25,6 +25,7 @@ viewer/public/fixtures/datasetA.lcms
 viewer/public/fixtures/small_c.lcms
 viewer/public/fixtures/small.mzML
 viewer/public/fixtures/small_dda.mzML
+viewer/public/fixtures/timstof_dia.lcms
 
 # Licensed third-party code (Thermo RawFileReader clone; never commit)
 RawFileReader/

@@ -6,15 +6,37 @@ import { headerText } from "../format/header.ts";
 import { metaText } from "../format/meta.ts";
 import { stretchScale } from "../coords.ts";
 import { buildLabel } from "../buildInfo.ts";
-import { filteredEntries, nearestStep, setShown, SHOWN_STEPS } from "../annotations/selection.ts";
+import {
+  filteredEntries,
+  nearestStep,
+  setShown,
+  SHOWN_STEPS,
+} from "../annotations/selection.ts";
 import { invalidateAnnotations } from "../annotations/draw.ts";
 import type { attachAnnotationPanel } from "../ui/annotationPanel.ts";
 import type { attachBuildUi } from "../ui/build.ts";
 import { showDialog, type DialogButton } from "../ui/dialog.ts";
 import { buildMenuBar, type MenuItem } from "../ui/menu.ts";
-import { FRAG_TOL_CHOICES, RENDER_DISTANCES, RESOLUTIONS, saveSettings, setting, settings } from "../ui/settings.ts";
+import { MOBILITY_CONFIG } from "../mobility/config.ts";
+import {
+  FRAG_TOL_CHOICES,
+  MAGNIFY_FRAME_CHOICES,
+  RENDER_DISTANCES,
+  RESOLUTIONS,
+  saveSettings,
+  setting,
+  settings,
+  type MobilitySide,
+} from "../ui/settings.ts";
 import { refreshMs2Pane } from "./ms2pane.ts";
-import { app, bannerEl, requestRender, showBanner, state, touchScreen } from "./state.ts";
+import {
+  app,
+  bannerEl,
+  requestRender,
+  showBanner,
+  state,
+  touchScreen,
+} from "./state.ts";
 
 /** what the menus need from the rest of the app */
 export interface MenuActions {
@@ -58,7 +80,10 @@ function openUrlDialog(actions: MenuActions): void {
 }
 
 function openDemo(): void {
-  window.location.href = new URL("?url=demo/small.lcms", window.location.href).href;
+  window.location.href = new URL(
+    "?url=demo/small.lcms",
+    window.location.href,
+  ).href;
 }
 
 function showProperties(): void {
@@ -83,7 +108,8 @@ function showProperties(): void {
     }
     for (const [k, v] of Object.entries(sm)) {
       if (k === "source_format") continue;
-      if (typeof v === "string" || typeof v === "number") lines.push(`${k}: ${cut(v)}`);
+      if (typeof v === "string" || typeof v === "number")
+        lines.push(`${k}: ${cut(v)}`);
     }
     text += "\n" + lines.join("\n");
   }
@@ -92,7 +118,8 @@ function showProperties(): void {
   if (sm !== null) {
     buttons.push({
       label: "Copy all",
-      run: () => void navigator.clipboard.writeText(JSON.stringify(sm, null, 1)),
+      run: () =>
+        void navigator.clipboard.writeText(JSON.stringify(sm, null, 1)),
     });
   }
   showDialog(`Properties - ${state.label}`, pre, buttons);
@@ -118,8 +145,16 @@ function storedItems(actions: MenuActions): MenuItem[] {
     kind: "submenu" as const,
     label: `${f.name} (${(f.size / 2 ** 20).toFixed(1)} MB)`,
     items: (): MenuItem[] => [
-      { kind: "action", label: "Open", run: () => void actions.openStored(f.name) },
-      { kind: "action", label: "Delete", run: () => actions.buildUi.deleteStored(f.name) },
+      {
+        kind: "action",
+        label: "Open",
+        run: () => void actions.openStored(f.name),
+      },
+      {
+        kind: "action",
+        label: "Delete",
+        run: () => actions.buildUi.deleteStored(f.name),
+      },
     ],
   }));
 }
@@ -133,11 +168,16 @@ function openServerDialog(): void {
   const handle = showDialog("Open from server", body, []);
   void (async () => {
     try {
-      const listUrl = new URL(cfg.api, window.location.href).href + "?action=list";
+      const listUrl =
+        new URL(cfg.api, window.location.href).href + "?action=list";
       const resp = await fetch(listUrl, { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as { files?: { name: string; size: number; mtime: number }[] };
-      const files = (data.files ?? []).slice().sort((a, b) => b.mtime - a.mtime);
+      const data = (await resp.json()) as {
+        files?: { name: string; size: number; mtime: number }[];
+      };
+      const files = (data.files ?? [])
+        .slice()
+        .sort((a, b) => b.mtime - a.mtime);
       body.textContent = "";
       if (files.length === 0) {
         body.textContent = "The server has no files yet.";
@@ -153,7 +193,10 @@ function openServerDialog(): void {
         ).toLocaleString()}`;
         row.addEventListener("click", () => {
           handle.close();
-          window.location.href = new URL(`?file=${encodeURIComponent(f.name)}`, window.location.href).href;
+          window.location.href = new URL(
+            `?file=${encodeURIComponent(f.name)}`,
+            window.location.href,
+          ).href;
         });
         body.appendChild(row);
       }
@@ -165,21 +208,39 @@ function openServerDialog(): void {
 
 function fileItems(actions: MenuActions): MenuItem[] {
   return [
-    { kind: "action", label: "Open\u2026", shortcut: "Ctrl+O", run: () => actions.openFilePicker() },
-    { kind: "action", label: "Open from URL\u2026", run: () => openUrlDialog(actions) },
+    {
+      kind: "action",
+      label: "Open\u2026",
+      shortcut: "Ctrl+O",
+      run: () => actions.openFilePicker(),
+    },
+    {
+      kind: "action",
+      label: "Open from URL\u2026",
+      run: () => openUrlDialog(actions),
+    },
     { kind: "action", label: "Open demo", run: openDemo },
     ...(app.serverCfg
       ? [
-          { kind: "action" as const, label: "Open from server\u2026", run: openServerDialog },
+          {
+            kind: "action" as const,
+            label: "Open from server\u2026",
+            run: openServerDialog,
+          },
           {
             kind: "action" as const,
             label: "Copy link to this view",
-            run: () => void navigator.clipboard?.writeText(window.location.href),
+            run: () =>
+              void navigator.clipboard?.writeText(window.location.href),
             enabled: () => app.openedFromLink,
           },
         ]
       : []),
-    { kind: "submenu", label: "Stored files", items: () => storedItems(actions) },
+    {
+      kind: "submenu",
+      label: "Stored files",
+      items: () => storedItems(actions),
+    },
     {
       kind: "action",
       label: "Save a copy of the .lcms\u2026",
@@ -188,13 +249,27 @@ function fileItems(actions: MenuActions): MenuItem[] {
       },
       enabled: () => state.storedName !== null,
     },
-    { kind: "action", label: "Properties\u2026", run: showProperties, enabled: () => state.file !== null },
-    { kind: "action", label: "Close", run: actions.closeFile, enabled: () => state.file !== null },
+    {
+      kind: "action",
+      label: "Properties\u2026",
+      run: showProperties,
+      enabled: () => state.file !== null,
+    },
+    {
+      kind: "action",
+      label: "Close",
+      run: actions.closeFile,
+      enabled: () => state.file !== null,
+    },
   ];
 }
 
 function transformItems(actions: MenuActions): MenuItem[] {
-  const names: [string, number][] = [["Linear", 0], ["Square root", 1], ["Log", 2]];
+  const names: [string, number][] = [
+    ["Linear", 0],
+    ["Square root", 1],
+    ["Log", 2],
+  ];
   return names.map(([label, mode]) => ({
     kind: "radio" as const,
     label,
@@ -223,7 +298,10 @@ function fragTolItems(): MenuItem[] {
 function renderDistanceItems(): MenuItem[] {
   return RENDER_DISTANCES.map((r) => ({
     kind: "radio" as const,
-    label: r.value === "auto" ? `Automatic (${touchScreen ? "short" : "medium"} here)` : r.label,
+    label:
+      r.value === "auto"
+        ? `Automatic (${touchScreen ? "short" : "medium"} here)`
+        : r.label,
     group: "renderDistance",
     get: () => settings().renderDistance === r.value,
     choose: () => {
@@ -236,7 +314,10 @@ function renderDistanceItems(): MenuItem[] {
 function resolutionItems(): MenuItem[] {
   return RESOLUTIONS.map((r) => ({
     kind: "radio" as const,
-    label: r.value === "auto" ? `Automatic (${touchScreen ? "standard" : "full"} here)` : r.label,
+    label:
+      r.value === "auto"
+        ? `Automatic (${touchScreen ? "standard" : "full"} here)`
+        : r.label,
     group: "resolution",
     get: () => settings().resolution === r.value,
     choose: () => {
@@ -260,29 +341,41 @@ function backgroundItems(): MenuItem[] {
     get: () => settings().background === p.value,
     choose: () => saveSettings({ ...settings(), background: p.value }),
   }));
-  return [...presets, { kind: "action", label: "Custom\u2026", run: pickCustomColour }];
+  return [
+    ...presets,
+    { kind: "action", label: "Custom\u2026", run: pickCustomColour },
+  ];
 }
 
-/** View > View controls: the sliders (C++ SlidersMenu), inside the menu. */
-function controlItems(actions: MenuActions): MenuItem[] {
-  const ui = state.ui;
-  const fmtStretch = (x: number): string => `x${Number(stretchScale(x).toPrecision(3))}`;
-  // Stretch sliders move along a curve: position p in [-1, 1] -> setting
-  // 10 p |p| in [-10, 10] (user: even 0.1 steps on a 150 px track jumped past
-  // the values close to x1). Near x1 a pixel is well under 1 %, at the ends ~0.3.
-  const toPos = (x: number): number => Math.sign(x) * Math.sqrt(Math.abs(x) / 10);
-  const fromPos = (p: number): number => 10 * p * Math.abs(p);
-  const fmtPow = (x: number): string => (10 ** x).toPrecision(3);
-  const slider = (
-    label: string,
-    min: number,
-    max: number,
-    step: number,
-    get: () => number,
-    set: (x: number) => void,
-    format: (x: number) => string,
-    home?: number,
-  ): MenuItem => ({
+// Stretch sliders move along a curve: position p in [-1, 1] -> setting
+// 10 p |p| in [-10, 10] (user: even 0.1 steps on a 150 px track jumped past
+// the values close to x1). Near x1 a pixel is well under 1 %, at the ends ~0.3.
+const stretchToPos = (x: number): number => Math.sign(x) * Math.sqrt(Math.abs(x) / 10);
+const stretchFromPos = (p: number): number => 10 * p * Math.abs(p);
+const fmtStretchPos = (p: number): string => `x${Number(stretchScale(stretchFromPos(p)).toPrecision(3))}`;
+const fmtPow = (x: number): string => (10 ** x).toPrecision(3);
+// Noise floor sliders: position x in 0..FLOOR_POS_MAX maps to floor = 10^x - 1 (x = 0 is
+// off), so the low values a detector threshold sits at (~10) get as much travel as 10^5.
+const FLOOR_POS_MAX = 7;
+const floorFromPos = (x: number): number => (x <= 0 ? 0 : Math.round(10 ** x - 1));
+const floorToPos = (f: number): number => Math.log10(f + 1);
+const fmtFloor = (x: number): string => (x <= 0 ? "off" : String(floorFromPos(x)));
+
+/** A menu slider that repaints after each change. Values kept in state.ui are saved
+ * with the view (scheduleSave); values kept in settings save themselves. */
+function slider(
+  actions: MenuActions,
+  label: string,
+  min: number,
+  max: number,
+  step: number,
+  get: () => number,
+  set: (x: number) => void,
+  format: (x: number) => string,
+  enabled: () => boolean,
+  home?: number,
+): MenuItem {
+  return {
     kind: "slider",
     label,
     min,
@@ -295,23 +388,206 @@ function controlItems(actions: MenuActions): MenuItem[] {
       actions.scheduleSave();
     },
     format,
-    enabled: () => state.file !== null,
+    enabled,
     ...(home !== undefined ? { home } : {}),
-  });
+  };
+}
+
+/** A radio submenu over a list of choices. */
+function radioSubmenu<T>(
+  label: string,
+  group: string,
+  choices: readonly T[],
+  name: (c: T) => string,
+  isChosen: (c: T) => boolean,
+  choose: (c: T) => void,
+  enabled: () => boolean,
+): MenuItem {
+  return {
+    kind: "submenu",
+    label,
+    enabled,
+    items: () =>
+      choices.map((c) => ({
+        kind: "radio" as const,
+        label: name(c),
+        group,
+        get: () => isChosen(c),
+        choose: () => choose(c),
+        enabled,
+      })),
+  };
+}
+
+/** View > Main view: the main 3D view's surface, scale and detail (the C++
+ * SlidersMenu sliders are the scale and detail groups). */
+function mainViewItems(actions: MenuActions): MenuItem[] {
+  const ui = state.ui;
+  const hasFile = (): boolean => state.file !== null;
   return [
-    slider("m/z stretch", -1, 1, 0.001, () => toPos(ui.sx), (p) => (ui.sx = fromPos(p)), (p) => fmtStretch(fromPos(p)), 0),
-    slider("Time stretch", -1, 1, 0.001, () => toPos(ui.sz), (p) => (ui.sz = fromPos(p)), (p) => fmtStretch(fromPos(p)), 0),
-    slider("Intensity stretch", -1, 1, 0.001, () => toPos(ui.sy), (p) => (ui.sy = fromPos(p)), (p) => fmtStretch(fromPos(p)), 0),
+    // surface
+    { kind: "check", label: "Wireframe", get: () => settings().wireframe, set: setting("wireframe") },
+    { kind: "check", label: "Smooth surface", get: () => settings().smoothMain, set: setting("smoothMain") },
+    { kind: "check", label: "Show small values", get: () => settings().showSmallValues, set: setting("showSmallValues") },
+    {
+      kind: "slider",
+      label: "Small-value decimals",
+      min: 1,
+      max: 8,
+      step: 0.5,
+      get: () => settings().smallValueDecimals,
+      set: (x) => {
+        saveSettings({ ...settings(), smallValueDecimals: x });
+        requestRender();
+      },
+      format: (x) => x.toFixed(1),
+      enabled: () => state.file !== null && !settings().showSmallValues,
+    },
     { kind: "separator" },
-    slider("Intensity gain", 0, 4, 0.01, () => Math.log10(ui.gain), (x) => (ui.gain = 10 ** x), fmtPow),
-    slider("Max peak height", -3, 0, 0.01, () => Math.log10(ui.clampN), (x) => (ui.clampN = 10 ** x), fmtPow),
+    // scale
+    slider(actions, "m/z stretch", -1, 1, 0.001, () => stretchToPos(ui.sx), (p) => (ui.sx = stretchFromPos(p)), fmtStretchPos, hasFile, 0),
+    slider(actions, "Time stretch", -1, 1, 0.001, () => stretchToPos(ui.sz), (p) => (ui.sz = stretchFromPos(p)), fmtStretchPos, hasFile, 0),
+    slider(actions, "Intensity stretch", -1, 1, 0.001, () => stretchToPos(ui.sy), (p) => (ui.sy = stretchFromPos(p)), fmtStretchPos, hasFile, 0),
+    slider(actions, "Intensity gain", 0, 4, 0.01, () => Math.log10(ui.gain), (x) => (ui.gain = 10 ** x), fmtPow, hasFile),
+    slider(actions, "Max peak height", -3, 0, 0.01, () => Math.log10(ui.clampN), (x) => (ui.clampN = 10 ** x), fmtPow, hasFile),
+    slider(
+      actions,
+      "Noise floor",
+      0,
+      FLOOR_POS_MAX,
+      0.01,
+      () => floorToPos(settings().floorMain),
+      (x) => saveSettings({ ...settings(), floorMain: floorFromPos(x) }),
+      fmtFloor,
+      hasFile,
+      0,
+    ),
     { kind: "separator" },
-    slider("Zero gap (m/z)", 0, 5, 0.05, () => ui.zeroGap, (x) => (ui.zeroGap = x), (x) => (x === 0 ? "off" : x.toFixed(2))),
-    slider("Amount of detail", 1, 10, 1, () => state.detail, (x) => (state.detail = x), (x) => String(x)),
+    // detail
+    slider(actions, "Zero gap (m/z)", 0, 5, 0.05, () => ui.zeroGap, (x) => (ui.zeroGap = x), (x) => (x === 0 ? "off" : x.toFixed(2)), hasFile),
+    slider(actions, "Amount of detail", 1, 10, 1, () => state.detail, (x) => (state.detail = x), (x) => String(x), hasFile),
+    { kind: "submenu", label: "Render distance", items: renderDistanceItems },
+    { kind: "submenu", label: "Resolution", items: resolutionItems },
   ];
 }
 
-function viewItems(actions: MenuActions): MenuItem[] {
+/** PLAN_MOBILITY 3.4: View > Ion mobility view; items disabled without mobility data or
+ * when embedded. Groups: window, data (what is summed), surface, scale. */
+function ionMobilityItems(actions: MenuActions, embed: boolean): MenuItem[] {
+  const enabled = (): boolean => !embed && state.mobilityAvail;
+  const sides: [string, MobilitySide][] = [
+    ["Right", "right"],
+    ["Left", "left"],
+    ["Top", "top"],
+    ["Bottom", "bottom"],
+  ];
+  const stretch = (label: string, key: "mobilityStretchMz" | "mobilityStretchIm" | "mobilityStretchInt"): MenuItem =>
+    slider(
+      actions,
+      label,
+      -1,
+      1,
+      0.001,
+      () => stretchToPos(settings()[key]),
+      (p) => saveSettings({ ...settings(), [key]: stretchFromPos(p) }),
+      fmtStretchPos,
+      enabled,
+      0,
+    );
+  return [
+    // window
+    {
+      kind: "check",
+      label: "Show mobility view",
+      shortcut: "I",
+      get: () => settings().mobilityView,
+      set: setting("mobilityView"),
+      enabled,
+    },
+    radioSubmenu("Position", "mobilitySide", sides, ([label]) => label, ([, side]) => settings().mobilitySide === side,
+      ([, side]) => saveSettings({ ...settings(), mobilitySide: side }), enabled),
+    radioSubmenu("Size", "mobilityFrac", MOBILITY_CONFIG.sizePresets, (f) => `${Math.round(f * 100)} %`,
+      (f) => Math.abs(settings().mobilityFrac - f) < 1e-3, (f) => saveSettings({ ...settings(), mobilityFrac: f }), enabled),
+    { kind: "separator" },
+    // data: what is summed into the drawn points
+    radioSubmenu("Frames summed", "mobilityFrames", MOBILITY_CONFIG.frameChoices, String,
+      (n) => settings().mobilityFrames === n, (n) => saveSettings({ ...settings(), mobilityFrames: n }), enabled),
+    radioSubmenu("Scans per slab", "mobilityGroup", MOBILITY_CONFIG.groupChoices, String,
+      (g) => settings().mobilityGroup === g, (g) => saveSettings({ ...settings(), mobilityGroup: g }), enabled),
+    radioSubmenu("m/z binning (TOF bins)", "mobilityMzBin", MOBILITY_CONFIG.mzBinChoices, (b) => (b === 1 ? "1 (none)" : String(b)),
+      (b) => settings().mobilityMzBin === b, (b) => saveSettings({ ...settings(), mobilityMzBin: b }), enabled),
+    {
+      kind: "check",
+      label: "Prefetch neighbouring frames",
+      get: () => settings().mobilityPrefetch,
+      set: setting("mobilityPrefetch"),
+      enabled,
+    },
+    { kind: "separator" },
+    // surface
+    {
+      kind: "check",
+      label: "Smooth surface",
+      get: () => settings().smoothMobility,
+      set: setting("smoothMobility"),
+      enabled,
+    },
+    slider(
+      actions,
+      "Noise floor",
+      0,
+      FLOOR_POS_MAX,
+      0.01,
+      () => floorToPos(settings().floorMobility),
+      (x) => saveSettings({ ...settings(), floorMobility: floorFromPos(x) }),
+      fmtFloor,
+      enabled,
+      0,
+    ),
+    { kind: "separator" },
+    // scale (this view only)
+    stretch("m/z stretch", "mobilityStretchMz"),
+    stretch("1/K0 stretch", "mobilityStretchIm"),
+    stretch("Intensity stretch", "mobilityStretchInt"),
+    { kind: "separator" },
+    // the magnify lens: mobility opened up inside the main view (app/magnify.ts)
+    {
+      kind: "check",
+      label: "Magnify in main view",
+      shortcut: "M",
+      get: () => settings().magnify,
+      set: setting("magnify"),
+      enabled,
+    },
+    radioSubmenu("Frames magnified", "magnifyFrames", MAGNIFY_FRAME_CHOICES, String,
+      (n) => settings().magnifyFrames === n, (n) => saveSettings({ ...settings(), magnifyFrames: n }), enabled),
+    slider(
+      actions,
+      "Magnification (Shift+wheel)",
+      0,
+      3,
+      0.01,
+      () => Math.log10(settings().magnifyFactor),
+      (x) => saveSettings({ ...settings(), magnifyFactor: 10 ** x }),
+      (x) => `x${Number((10 ** x).toPrecision(2))}`,
+      enabled,
+    ),
+    slider(
+      actions,
+      "Slab height gain",
+      -1,
+      2,
+      0.01,
+      () => Math.log10(settings().magnifyGain),
+      (x) => saveSettings({ ...settings(), magnifyGain: 10 ** x }),
+      (x) => `x${Number((10 ** x).toPrecision(2))}`,
+      enabled,
+      0,
+    ),
+  ];
+}
+
+function viewItems(actions: MenuActions, embed: boolean): MenuItem[] {
   return [
     {
       kind: "action",
@@ -338,33 +614,33 @@ function viewItems(actions: MenuActions): MenuItem[] {
       enabled: () => app.camLink !== null && app.camLink.locked,
     },
     { kind: "separator" },
-    // features land in later stages: present but disabled (F2 rule)
-    { kind: "check", label: "Show grid lines", get: () => settings().showGridLines, set: setting("showGridLines") },
-    { kind: "check", label: "Show axis numbering", get: () => settings().showAxisNumbers, set: setting("showAxisNumbers") },
-    { kind: "check", label: "Show information panel", get: () => settings().showInfoPanel, set: setting("showInfoPanel") },
-    { kind: "check", label: "Show orientation marker", get: () => settings().showOrientation, set: setting("showOrientation") },
+    { kind: "submenu", label: "Show", items: showItems },
     { kind: "separator" },
-    { kind: "check", label: "Wireframe", get: () => settings().wireframe, set: setting("wireframe") },
-    { kind: "check", label: "Show small values", get: () => settings().showSmallValues, set: setting("showSmallValues") },
-    { kind: "submenu", label: "Render distance", items: renderDistanceItems },
-    { kind: "submenu", label: "Resolution", items: resolutionItems },
-    {
-      kind: "slider",
-      label: "Small-value decimals",
-      min: 1,
-      max: 8,
-      step: 0.5,
-      get: () => settings().smallValueDecimals,
-      set: (x) => {
-        saveSettings({ ...settings(), smallValueDecimals: x });
-        requestRender();
-      },
-      format: (x) => x.toFixed(1),
-      enabled: () => state.file !== null && !settings().showSmallValues,
-    },
+    { kind: "submenu", label: "Main view", items: () => mainViewItems(actions) },
+    { kind: "submenu", label: "Ion mobility view", items: () => ionMobilityItems(actions, embed) },
+    { kind: "submenu", label: "MS2 spectrum pane", items: () => ms2PaneItems(actions) },
+    { kind: "separator" },
+    { kind: "submenu", label: "Both views", items: () => bothViewsItems(actions) },
+  ];
+}
+
+/** View > Show: the overlays drawn on or beside the views. */
+function showItems(): MenuItem[] {
+  return [
+    { kind: "check", label: "Grid lines", get: () => settings().showGridLines, set: setting("showGridLines") },
+    { kind: "check", label: "Axis numbering", get: () => settings().showAxisNumbers, set: setting("showAxisNumbers") },
+    { kind: "check", label: "Information panel", get: () => settings().showInfoPanel, set: setting("showInfoPanel") },
+    { kind: "check", label: "Orientation marker", get: () => settings().showOrientation, set: setting("showOrientation") },
+    { kind: "check", label: "MS2 precursors", get: () => settings().ms2Dots, set: setting("ms2Dots"), enabled: () => state.ms2Avail },
+  ];
+}
+
+/** View > MS2 spectrum pane: the pane and its fragment labels (PLAN_FRAGMENTS 3.7). */
+function ms2PaneItems(actions: MenuActions): MenuItem[] {
+  return [
     {
       kind: "check",
-      label: "MS2 spectrum pane",
+      label: "Show MS2 spectrum pane",
       get: () => settings().ms2Pane,
       set: (v) => {
         saveSettings({ ...settings(), ms2Pane: v });
@@ -372,14 +648,7 @@ function viewItems(actions: MenuActions): MenuItem[] {
       },
       enabled: () => state.ms2Avail,
     },
-    {
-      kind: "check",
-      label: "Show MS2 precursors",
-      get: () => settings().ms2Dots,
-      set: setting("ms2Dots"),
-      enabled: () => state.ms2Avail,
-    },
-    // PLAN_FRAGMENTS 3.7: the fragment labels of the spectrum pane
+    { kind: "separator" },
     {
       kind: "check",
       label: "Fragment labels",
@@ -403,6 +672,13 @@ function viewItems(actions: MenuActions): MenuItem[] {
       set: setting("ms2FragBorrowed"),
       enabled: () => state.ms2Avail && settings().ms2FragLabels,
     },
+  ];
+}
+
+/** View > Both views: settings the main and mobility views share. */
+function bothViewsItems(actions: MenuActions): MenuItem[] {
+  return [
+    { kind: "submenu", label: "Intensity transform", items: () => transformItems(actions) },
     {
       kind: "check",
       label: "Uniform lighting",
@@ -413,11 +689,7 @@ function viewItems(actions: MenuActions): MenuItem[] {
         actions.scheduleSave();
       },
     },
-    { kind: "submenu", label: "Intensity transform", items: () => transformItems(actions) },
-    { kind: "separator" },
     { kind: "submenu", label: "Background colour", items: backgroundItems },
-    { kind: "separator" },
-    { kind: "submenu", label: "View controls", items: () => controlItems(actions) },
   ];
 }
 
@@ -447,12 +719,18 @@ function annotationItems(actions: MenuActions, embed: boolean): MenuItem[] {
         actions.annotationPanelRefresh();
         refreshMs2Pane(); // (3.7) drop the pane's fragment labels with the identifications
         requestRender();
-        if (state.storedName) void actions.removeStoredCompanions(state.storedName);
+        if (state.storedName)
+          void actions.removeStoredCompanions(state.storedName);
       },
       enabled: () => state.annotations !== null,
     },
     { kind: "separator" },
-    { kind: "check", label: "Show annotations", get: () => settings().showAnnotations, set: setting("showAnnotations") },
+    {
+      kind: "check",
+      label: "Show annotations",
+      get: () => settings().showAnnotations,
+      set: setting("showAnnotations"),
+    },
     {
       kind: "slider",
       label: "Show best",
@@ -460,7 +738,8 @@ function annotationItems(actions: MenuActions, embed: boolean): MenuItem[] {
       max: SHOWN_STEPS.length - 1,
       step: 1,
       get: () => nearestStep(settings().annotationLabels),
-      set: (k) => saveSettings({ ...settings(), annotationLabels: SHOWN_STEPS[k] }),
+      set: (k) =>
+        saveSettings({ ...settings(), annotationLabels: SHOWN_STEPS[k] }),
       format: (k) => String(SHOWN_STEPS[k]),
     },
     {
@@ -541,7 +820,8 @@ function helpItems(actions: MenuActions, embed: boolean): MenuItem[] {
           "  Ctrl+Left/Right: m/z stretch down/up\n" +
           "  Ctrl+Up/Down: intensity stretch up/down\n" +
           "  Ctrl+Shift+Up/Down: time stretch up/down\n" +
-          "  Ctrl+wheel: m/z stretch    Ctrl+Shift+wheel: time stretch\n";
+          "  Ctrl+wheel: m/z stretch    Ctrl+Shift+wheel: time stretch\n" +
+          "  m: magnify lens (ion mobility)    Shift+wheel: stretch the lens\n";
         showDialog("Controls and shortcuts", pre);
       },
     },
@@ -559,7 +839,10 @@ function helpItems(actions: MenuActions, embed: boolean): MenuItem[] {
               "Files convert in your browser and stay on your machine.\n") +
           "\n" +
           `Version: ${buildLabel()}` +
-          actions.plugins().map((p) => `\n\n${p.name}: ${p.about}`).join("");
+          actions
+            .plugins()
+            .map((p) => `\n\n${p.name}: ${p.about}`)
+            .join("");
         showDialog("About lcmsWorld", pre);
       },
     },
@@ -568,7 +851,9 @@ function helpItems(actions: MenuActions, embed: boolean): MenuItem[] {
       kind: "action",
       label: `Version ${buildLabel()}`,
       run: () => {
-        void navigator.clipboard?.writeText(buildLabel()).catch(() => undefined);
+        void navigator.clipboard
+          ?.writeText(buildLabel())
+          .catch(() => undefined);
         showBanner(`Version ${buildLabel()} (copied)`);
       },
     },
@@ -584,10 +869,12 @@ export function wireMenus(actions: MenuActions, embed = false): void {
   if (!menuRoot) return;
   buildMenuBar(menuRoot, [
     ...(embed ? [] : [{ label: "File", items: () => fileItems(actions) }]),
-    { label: "View", items: () => viewItems(actions) },
+    { label: "View", items: () => viewItems(actions, embed) },
     { label: "Annotations", items: () => annotationItems(actions, embed) },
     // only when the server lists at least one valid plugin
-    ...(actions.plugins().length ? [{ label: "Plugins", items: actions.pluginItems }] : []),
+    ...(actions.plugins().length
+      ? [{ label: "Plugins", items: actions.pluginItems }]
+      : []),
     { label: "Help", items: () => helpItems(actions, embed) },
   ]);
   // the favicon doubles as the product mark: small and quiet, at the bar's edge
@@ -597,6 +884,8 @@ export function wireMenus(actions: MenuActions, embed = false): void {
   brand.alt = "";
   brand.title = "lcmsWorld";
   menuRoot.prepend(brand);
-  if (bannerEl && bannerEl.parentElement !== menuRoot) menuRoot.appendChild(bannerEl);
-  if (actions.camLinkEl && actions.camLinkEl.parentElement !== menuRoot) menuRoot.appendChild(actions.camLinkEl);
+  if (bannerEl && bannerEl.parentElement !== menuRoot)
+    menuRoot.appendChild(bannerEl);
+  if (actions.camLinkEl && actions.camLinkEl.parentElement !== menuRoot)
+    menuRoot.appendChild(actions.camLinkEl);
 }

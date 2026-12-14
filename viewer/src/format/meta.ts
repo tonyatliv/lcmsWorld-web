@@ -33,6 +33,23 @@ export interface StorageMeta {
   grid: string;
 }
 
+export interface MzModelMeta {
+  kind: string;
+  intercept: number;
+  slope: number;
+}
+
+export interface MetaMobility {
+  source: string;
+  scan_count: number;
+  frame_count: number;
+  point_count: number;
+  mz_model: MzModelMeta;
+  one_over_k0_min: number;
+  one_over_k0_max: number;
+  ms2_frames_skipped: number;
+}
+
 export interface Meta {
   format_version: number;
   builder: string;
@@ -57,6 +74,8 @@ export interface Meta {
   ms1_selection?: Ms1SelectionMeta;
   ms2?: Ms2Meta;
   storage?: StorageMeta;
+  /** PLAN_MOBILITY 1.1: present only when the file carries MOBX/MOIM sections. */
+  mobility?: MetaMobility;
 }
 
 export function decodeMeta(buf: ArrayBuffer): Meta {
@@ -87,6 +106,39 @@ export function decodeMeta(buf: ArrayBuffer): Meta {
     "gap_mz",
   ] as const) {
     if (m[k] === undefined) throw new FormatError(`META: missing field ${k}`);
+  }
+  if (m.mobility !== undefined) {
+    const mob = m.mobility;
+    if (typeof mob !== "object" || mob === null) {
+      throw new FormatError("META: mobility must be an object");
+    }
+    if (typeof mob.source !== "string") {
+      throw new FormatError("META: mobility.source must be a string");
+    }
+    for (const k of [
+      "scan_count",
+      "frame_count",
+      "point_count",
+      "one_over_k0_min",
+      "one_over_k0_max",
+      "ms2_frames_skipped",
+    ] as const) {
+      if (typeof mob[k] !== "number" || !Number.isFinite(mob[k])) {
+        throw new FormatError(`META: mobility.${k} must be a finite number`);
+      }
+    }
+    const mdl = mob.mz_model;
+    if (
+      typeof mdl !== "object" ||
+      mdl === null ||
+      mdl.kind !== "sqrt-linear" ||
+      typeof mdl.intercept !== "number" ||
+      !Number.isFinite(mdl.intercept) ||
+      typeof mdl.slope !== "number" ||
+      !Number.isFinite(mdl.slope)
+    ) {
+      throw new FormatError("META: mobility.mz_model must be a sqrt-linear model");
+    }
   }
   return m;
 }
@@ -130,6 +182,14 @@ export function metaText(m: Meta): string {
     lines.push(
       `MS2: ${s.spectra} spectra (${s.acquisition}), peaks ${peaks}: ` +
         `${s.peaks_stored} of ${s.peaks_source} stored`,
+    );
+  }
+  if (m.mobility) {
+    const mob = m.mobility;
+    lines.push(
+      `mobility: ${mob.frame_count} frames × ${mob.scan_count} scans, ` +
+        `1/K0 ${mob.one_over_k0_min.toFixed(4)}–${mob.one_over_k0_max.toFixed(4)}, ` +
+        `${mob.point_count} points`,
     );
   }
   return lines.join("\n");

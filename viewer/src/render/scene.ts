@@ -42,6 +42,8 @@ export interface SceneState {
   showGrid: boolean;
   showExact: boolean;
   minWidthOff: boolean;
+  /** magnify lens (shaders.ts WARP_FN) */
+  warp: [number, number, number, number];
   exact: ExactRenderer | null;
   grid: GridRenderer | null;
 }
@@ -115,6 +117,9 @@ export function drawGrid(
     flatLighting: s.ui.flatLighting,
     smallCutoff: 10 ** -settings().smallValueDecimals,
     pickDepth: pick !== undefined,
+    smooth: settings().smoothMain,
+    floor: settings().floorMain,
+    warp: s.warp,
   };
   const worldPerMz = t.kx * t.sx;
   const pxScale = canvas && canvas.clientHeight > 0 ? (2 * Math.tan((45 * Math.PI) / 360)) / canvas.clientHeight : 0;
@@ -168,7 +173,7 @@ export function drawGrid(
 
 /** F9 wireframe: one line pass per tile after all fills, alpha-skipped when dense. */
 export function drawWire(s: SceneState, canvas: HTMLCanvasElement | null, viewMeta: () => Meta, vp: Float32Array, t: WorldTransform): number {
-  if (!settings().wireframe || !s.cache || !canvas) return 0;
+  if (!settings().wireframe || settings().smoothMain || !s.cache || !canvas) return 0;
   const m = s.file!.meta;
   const tidx = s.file!.tidx;
   const win = dataWindowClip(s.target, viewMeta, t); // fixes.md F4: same window clip as the fills
@@ -184,6 +189,8 @@ export function drawWire(s: SceneState, canvas: HTMLCanvasElement | null, viewMe
     sy: stretchScale(s.ui.sy),
     flatLighting: s.ui.flatLighting,
     smallCutoff: 10 ** -settings().smallValueDecimals,
+    floor: settings().floorMain,
+    warp: s.warp,
   };
   const showSmall = settings().showSmallValues;
   // fade on the on-screen width (WIREFRAME_CONFIG.gridFadeStartPx -> 0, gridFadeFullPx -> 1)

@@ -8,6 +8,7 @@ here link to it rather than restating it.
 
 - [Menus and controls](user/menus.md)
 - [The MS2 spectrum pane](user/ms2-pane.md)
+- [The ion-mobility view](user/mobility-view.md)
 - [Linked cameras](user/cameras.md)
 - [Annotations](user/annotations.md)
 - [Hosting the viewer](user/hosting.md)

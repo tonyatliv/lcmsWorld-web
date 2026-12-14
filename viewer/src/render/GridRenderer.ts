@@ -10,7 +10,7 @@ export const GRID_H = 64;
 import { HEIGHT } from "../coords.ts"; // F1/R13: one definition (coords.ts)
 export { HEIGHT };
 
-import { FRAG_COMMON, HEIGHT_FN, lighting, WIREFRAME_CONFIG } from "./shaders.ts";
+import { FRAG_COMMON, HEIGHT_FN, lighting, NO_WARP, WARP_FN, WIREFRAME_CONFIG } from "./shaders.ts";
 import { RAMP_SIZE, rampRgba } from "./rampData.ts";
 
 const VERT_SRC = `#version 300 es
@@ -30,16 +30,36 @@ uniform float uExtent;       // tile time extent in world units (rt_max - rt_min
 uniform float uShowSmall;    // F9: draw lines whose top is below the small-value cutoff
 uniform float uSmallCutoff;  // lines are left off below this fraction of the height scale
 uniform float uFade;         // F9: wireframe line fade for this tile (0..1)
+uniform float uSmooth;       // 1 = "Smooth surface": output vNormal for the fragment shader
 // globals
 uniform sampler2DArray uGrid;
 uniform sampler2D uRowRt;
 ${HEIGHT_FN}
+${WARP_FN}
 out vec3 vWorld;
 out float vColorCoord;
 out float vFade;
+out vec3 vNormal;            // smooth normal (zero when uSmooth is off)
+out float vZPre;             // world z before the magnify lens (WARP_FN)
+
+// "Smooth surface": the grid is one connected height map, so a vertex normal comes from
+// central differences to the neighbouring cells (one-sided at the tile's edges).
+float cellY(int c, int r) { return heightT(texelFetch(uGrid, ivec3(c, r, uLayer), 0).r) * uHEIGHT * uSy; }
+float rowZ(int r) { return texelFetch(uRowRt, ivec2(r, uLayer), 0).r * uWorldPerSec; }
+vec3 gridNormal(int col, int row) {
+  int c0 = max(col - 1, 0);
+  int c1 = min(col + 1, uSize.x - 1);
+  int r0 = max(row - 1, 0);
+  int r1 = min(row + 1, uSize.y - 1);
+  vec3 alongMz = vec3(float(c1 - c0) * uCellX, cellY(c1, row) - cellY(c0, row), 0.0);
+  vec3 alongRt = vec3(0.0, cellY(col, r1) - cellY(col, r0), rowZ(r1) - rowZ(r0));
+  return cross(alongRt, alongMz); // points up; zero length if the tile is one cell wide
+}
 
 void main() {
   vFade = uFade;
+  vNormal = vec3(0.0);
+  vZPre = 0.0;
   int col = min(int(aMesh.x), uSize.x - 1);
   int row = min(int(aMesh.y), uSize.y - 1);
   float x;
@@ -58,14 +78,19 @@ void main() {
     // both-small segments are invisible and half-small ones drop to the floor.
     vFade = 0.0;
     vec3 ground = uOrigin + vec3(x, 0.0, z);
+    vZPre = ground.z;
+    ground.z = warpZ(ground.z);
     gl_Position = uVP * vec4(ground, 1.0);
     vWorld = ground;
     vColorCoord = 0.0;
     return;
   }
   float y = aMesh.z > 0.0 ? 0.0 : t * uHEIGHT * uSy;
+  if (uSmooth > 0.5) vNormal = gridNormal(col, row);
   vColorCoord = t / uTClampN;
   vec3 world = uOrigin + vec3(x, y, z);
+  vZPre = world.z;
+  world.z = warpZ(world.z);
   vWorld = world;
   gl_Position = uVP * vec4(world, 1.0);
   if (uLine > 0.5) gl_Position.z -= ${WIREFRAME_CONFIG.depthBias.toExponential(3)} * gl_Position.w; // see ExactRenderer
@@ -78,19 +103,27 @@ precision highp float;
 in vec3 vWorld;
 in float vColorCoord;
 in float vFade;
+in vec3 vNormal;
+in float vZPre;
 out vec4 outColor;
 ${FRAG_COMMON}
 uniform float uMixBlack; // unused (kept so the uniform list is unchanged)
 uniform float uUseFade;  // 1 for the wireframe pass
+uniform float uSmooth;   // 1 = "Smooth surface"
+uniform vec4 uWarp;      // magnify lens (WARP_FN): mode 1 leaves the window to the slabs
 uniform vec4 uClip;      // world x0, x1, z0, z1
 uniform float uUseClip;  // 1 = discard outside uClip
 void main() {
-  if (uUseClip > 0.5 && (vWorld.x < uClip.x || vWorld.x > uClip.y || vWorld.z < uClip.z || vWorld.z > uClip.w)) discard;
+  if (uUseClip > 0.5 && (vWorld.x < uClip.x || vWorld.x > uClip.y || vZPre < uClip.z || vZPre > uClip.w)) discard;
+  if (uWarp.z > 1.0 && uWarp.w > 0.5 && abs(vZPre - uWarp.x) < uWarp.y) discard;
   // wireframe pass: as in the C++ original the lines are not lit; they are a dark
   // version of the surface colour (see WIREFRAME_CONFIG in shaders.ts)
   if (uPickDepth > 0.5) { outColor = packDepth24(gl_FragCoord.z); return; }
   if (uUseFade > 0.5) { outColor = wireColour(vColorCoord, vFade); return; }
-  outColor = shaded(vWorld, vColorCoord);
+  vec3 nFlat = flatNormal(vWorld);
+  // the skirts round a tile's edge are vertical walls: kept flat
+  if (uSmooth > 0.5 && abs(nFlat.y) > 0.01) outColor = litColour(vWorld, vColorCoord, smoothOr(vNormal, vWorld));
+  else outColor = litColour(vWorld, vColorCoord, nFlat);
 }
 `;
 
@@ -116,7 +149,7 @@ export class GridRenderer {
     const UNIS = [
       "uVP", "uOrigin", "uCellX", "uWorldPerSec", "uSize", "uLayer", "uExtent",
       "uGrid", "uRowRt", "uGain", "uClampN", "uTClampN", "uMode",
-      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uPickDepth",
+      "uIntensityMax", "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uPickDepth", "uSmooth", "uFloor", "uWarp",
       "uLine", "uShowSmall", "uSmallCutoff", "uFade", "uMixBlack", "uUseFade",
       "uClip", "uUseClip",
     ];
@@ -410,6 +443,10 @@ export class GridRenderer {
     gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
     gl.uniform1f(u.uPickDepth, ui.pickDepth ? 1 : 0);
     gl.uniform1f(u.uSmallCutoff, ui.smallCutoff);
+    gl.uniform1f(u.uSmooth, ui.smooth ? 1 : 0);
+    gl.uniform1f(u.uFloor, ui.floor ?? 0);
+    const w = ui.warp ?? NO_WARP;
+    gl.uniform4f(u.uWarp, w[0], w[1], w[2], w[3]);
   }
 
   /** Shared GPU state for other programs that reuse the ramp texture. */
@@ -427,6 +464,9 @@ export interface GridUniforms {
   flatLighting: boolean;
   smallCutoff: number; // wireframe: lines off below this fraction of the height scale
   pickDepth?: boolean; // depth-pick pass: write packed depth instead of colour (pick/depth.ts)
+  smooth?: boolean; // "Smooth surface": normals averaged between neighbouring cells
+  floor?: number; // noise floor in intensity units (0 = off)
+  warp?: [number, number, number, number]; // magnify lens (shaders.ts WARP_FN)
 }
 
 export interface GridDrawInfo {

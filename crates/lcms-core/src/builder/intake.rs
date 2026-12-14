@@ -64,6 +64,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             ms3plus_seen: 0,
             ms2_bare_seen: 0,
             generation: 0,
+            mobx: Vec::new(),
         }
     }
 
@@ -185,6 +186,29 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
         self.collect_gap_samples(scan);
 
+        let mobx_index = if self.options.mobility {
+            if let Some(raw) = &scan.mobility {
+                let (n_points, max_int) = format::frame_summary(raw)?;
+                let (offset, length, raw_length) = self.put_payload(raw)?;
+                let scan_id = (self.scans_seen - 1) as u32;
+                let idx = self.mobx.len();
+                self.mobx.push(MobilityRecord {
+                    scan_id,
+                    n_points,
+                    offset,
+                    length,
+                    raw_length,
+                    max_intensity: max_int as f32,
+                    encoding: 1,
+                });
+                Some(idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let n = self.filter_and_count(scan);
         let would_exceed = !self.strip.is_empty()
             && (self.strip_points + n > self.options.strip_max_points
@@ -192,7 +216,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         if would_exceed {
             // finish the current strip; `scan` supplies its last rt_end
             self.build_strip(Some(scan.rt_seconds))?;
-            let ss = self.take_strip_scan(scan);
+            let ss = self.take_strip_scan(scan, mobx_index);
             if !ss.mz.is_empty() {
                 self.strip_mz_min = self.strip_mz_min.min(ss.mz[0]);
                 self.strip_mz_max = self.strip_mz_max.max(ss.mz[ss.mz.len() - 1]);
@@ -201,7 +225,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             self.strip.push(ss);
             return Ok(true);
         }
-        let ss = self.take_strip_scan(scan);
+        let ss = self.take_strip_scan(scan, mobx_index);
         if !ss.mz.is_empty() {
             let lo = ss.mz[0];
             let hi = ss.mz[ss.mz.len() - 1];

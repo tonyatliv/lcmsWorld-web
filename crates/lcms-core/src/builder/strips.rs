@@ -16,7 +16,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
     }
 
-    pub(super) fn take_strip_scan(&mut self, scan: &Scan) -> StripScan {
+    pub(super) fn take_strip_scan(&mut self, scan: &Scan, mobx_index: Option<usize>) -> StripScan {
         let (mz, intensity) = match self.options.min_intensity {
             None => (scan.mz.clone(), scan.intensity.clone()),
             Some(t) => {
@@ -44,6 +44,7 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             rt_end: scan.rt_seconds, // replaced at strip build
             mz,
             intensity,
+            mobx_index,
         }
     }
 
@@ -99,6 +100,10 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         // SCAN table (B4): one record per MS1 scan, in file order.
         self.written_point_count += strip.iter().map(|s| s.mz.len() as u64).sum::<u64>();
         for s in strip.iter() {
+            let scan_idx = self.scans.len() as u32;
+            if let Some(mi) = s.mobx_index {
+                debug_assert_eq!(self.mobx[mi].scan_id, scan_idx);
+            }
             let tic: f64 = s.intensity.iter().map(|&i| i as f64).sum();
             // K2b part B: record the per-scan mode; bit 0 says the flags are valid.
             let flags = 1u32
@@ -545,8 +550,51 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
             None
         };
 
+        let mobx_len = self
+            .mobx
+            .partition_point(|r| (r.scan_id as usize) < self.scans.len());
+        let has_mob = mobx_len > 0;
+        let (mobility_meta, moim_raw, mobx_raw) = if has_mob {
+            let info = self.source.mobility_info().ok_or_else(|| {
+                BuildError::Source("mobility blocks without mobility_info".into())
+            })?;
+            let mobx_slice = &self.mobx[..mobx_len];
+            let one_over_k0_min = info
+                .one_over_k0
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let one_over_k0_max = info
+                .one_over_k0
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let meta_mob = MetaMobility {
+                source: info.source,
+                scan_count: info.scan_count,
+                frame_count: mobx_slice.len() as u32,
+                point_count: mobx_slice.iter().map(|r| u64::from(r.n_points)).sum(),
+                mz_model: format::MzModel {
+                    kind: "sqrt-linear".to_string(),
+                    intercept: info.mz_intercept,
+                    slope: info.mz_slope,
+                },
+                one_over_k0_min,
+                one_over_k0_max,
+                ms2_frames_skipped: info.ms2_frames_skipped,
+            };
+            (
+                Some(meta_mob),
+                format::encode_moim(&info.one_over_k0),
+                format::encode_mobx(mobx_slice),
+            )
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+
         let meta = Meta {
             storage,
+            mobility: mobility_meta,
 
             format_version: consts::FORMAT_VERSION,
             builder: format!("lcms-core {}", env!("CARGO_PKG_VERSION")),
@@ -606,6 +654,16 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         let m2ix_z = format::compress(&m2ix_raw);
         let m2wn_z = format::compress(&m2wn_raw);
         let m2bk_z = format::compress(&m2bk_raw);
+        let moim_z = if has_mob {
+            format::compress(&moim_raw)
+        } else {
+            Vec::new()
+        };
+        let mobx_z = if has_mob {
+            format::compress(&mobx_raw)
+        } else {
+            Vec::new()
+        };
         self.t_compress_s += tc.elapsed();
 
         let tail_offset = self.payload_pos;
@@ -655,6 +713,10 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
         }
         if !self.m2bk.is_empty() {
             extra.push((TAG_M2BK, &m2bk_z, &m2bk_raw));
+        }
+        if has_mob {
+            extra.push((TAG_MOIM, &moim_z, &moim_raw));
+            extra.push((TAG_MOBX, &mobx_z, &mobx_raw));
         }
         let tw2 = Timer::start();
         for (tag, z, raw) in &extra {
@@ -726,6 +788,11 @@ impl<S: ScanSource, K: Sink, P: FnMut(u64, u64)> Builder<S, K, P> {
     pub(super) fn finish(&mut self) -> Result<BuildSummary, BuildError> {
         if self.scans.is_empty() || self.point_count == 0 {
             return Err(BuildError::NoMs1Data);
+        }
+        if !self.mobx.is_empty() && self.source.mobility_info().is_none() {
+            return Err(BuildError::Source(
+                "mobility blocks without mobility_info".into(),
+            ));
         }
         // MS2 plan 1.5: the last open peak block closes in finish().
         self.finish_ms2_input()?;

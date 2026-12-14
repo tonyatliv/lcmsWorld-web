@@ -1,6 +1,8 @@
 # lcmsWorld Web — progress
 
-Plan in progress: **none**. `PLAN_EMBED` (E0–E6) finished on 2026-12-03; its stages, gates
+Plan in progress: **none**. `PLAN_MOBILITY` (I0–I7, branch `mobility`) finished on 2026-12-12;
+its stages, gates and numbers are in `archive/progress-11-mobility.md`.
+`PLAN_EMBED` (E0–E6) finished on 2026-12-03; its stages, gates
 and numbers are in `archive/progress-10-embed.md`. Older entries and the finished-plan
 summaries live in `archive/`; the finished plan documents live in `plans/`.
 
@@ -25,6 +27,7 @@ summaries live in `archive/`; the finished plan documents live in `plans/`.
 | Organize (O1–O5, D1–D7) | [`plans/PLAN_ORGANIZE.md`](plans/PLAN_ORGANIZE.md) | [`archive/progress-8-organize.md`](archive/progress-8-organize.md) |
 | Fragments (R0–R7) | [`plans/PLAN_FRAGMENTS.md`](plans/PLAN_FRAGMENTS.md) | [`archive/progress-9-fragments.md`](archive/progress-9-fragments.md) |
 | Embed (E0–E6; E7/E8 dropped) | [`plans/PLAN_EMBED.md`](plans/PLAN_EMBED.md) | [`archive/progress-10-embed.md`](archive/progress-10-embed.md) — [summary](archive/progress-10-embed.md) |
+| Ion mobility (I0–I7, branch `mobility`) | [`plans/PLAN_MOBILITY.md`](plans/PLAN_MOBILITY.md) | [`archive/progress-11-mobility.md`](archive/progress-11-mobility.md) — [summary](archive/progress-11-mobility.md) |
 
 Older entries: see `archive/`. Finished plans: see `plans/`.
 
@@ -430,3 +433,57 @@ awaiting the user's eyes on real levels for tuning.
   lint clean; visual check in the embedded page (frag_demo fixture): ion-type peak
   colours, host ion names and colours, 3D label colours, pane shown via config.
   e2e: embed-*.spec.ts and fragment-labels(-dia).spec.ts 26/26.
+
+## 2026-12-12 — PLAN_MOBILITY complete (I0–I7)
+
+Detailed per-stage logs and command outputs: [`archive/progress-11-mobility.md`](archive/progress-11-mobility.md). Plan: [`plans/PLAN_MOBILITY.md`](plans/PLAN_MOBILITY.md) (branch `mobility`).
+
+### Per-stage results
+
+| Stage | Description | Result | Commit |
+|---|---|---|---|
+| `I0` | Preconditions, supplied code and baseline bookkeeping | **pass** | `60eda79` |
+| `I1` | Format: mobility sections `MOBX`, `MOIM`, `META.mobility` (`FORMAT_MINOR = 4`) | **pass** | `747727c` |
+| `I2` | Builder mobility blocks, `SynthMobilitySource`, `verify`/`info`, `small_mobility.lcms` | **pass** | `9c07ecb` |
+| `I3` | `lcms-tims` crate (`timsrust = "=0.6.8"`) and building `.lcms` from Bruker `.d` (DIA + DDA) | **pass** | `a9f1b2c` |
+| `I4` | Viewer data layer (`MOBX`/`MOIM`/`META.mobility`, `readRange.ts`, `mobilityWorker.ts`, `src/mobility/*`) | **pass** | `621334c` |
+| `I5` | Split layout (`#views`, `#mobdivider`, `#mobview`), settings, `View ▸ Ion mobility`, `i` shortcut | **pass** | `f1f2cf8` |
+| `I6` | Mobility 3D view (`ExactRenderer`, `OrbitCamera`, RT following, markers, title, hover read-out, `e2e:fast`) | **pass** | `8081d72` |
+| `I7` | Real-data per-frame viewer timing, documentation, `DECISIONS.md`, archive | **pass** | `(final commit)` |
+
+Not run: none (both the required `PXD029836` DIA run and the optional `PXD010012` DDA run were present in `$LCMS_TIMSTOF` and built, verified, and measured).
+
+### Commands run
+
+- Rust: `cargo build --workspace`, `cargo test --workspace` (176 passed, 0 failed), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo build -p lcms-wasm --target wasm32-unknown-unknown`, `cargo tree -p lcms-wasm | grep -c timsrust` (`0`), `/usr/bin/time -v cargo run --release -p lcms-cli -- build "$RUN" -o testdata/out/timstof_{dia,dda}.lcms`, `lcms verify`, `lcms info`.
+- Viewer: `cd viewer && npm run wasm && npm run build && npm test && npm run lint` (592 Vitest tests / 45 files, 0 lint errors), `npx playwright test e2e/mobility-view.spec.ts` (4/4 passed, including `@slow` on `timstof_dia.lcms`), `npm run e2e:fast` (105/105 passed in 44.8m).
+
+### Real-data numbers
+
+| Metric | DIA run (`PXD029836 / …_1418.d`, 6.8 GB `.d`) | DDA run (`PXD010012 / …_2767.d`, 14 GB `.d`) |
+|---|---|---|
+| Frames converted / MS2 skipped | 3,993 MS1 / 63,882 MS2 skipped | 8,163 MS1 / 57,224 MS2 skipped |
+| Mobility scans per frame & `1/K0` | 918 scans, `1/K0` `0.6000–1.6000` | 918 scans, `1/K0` `0.6015–1.6114` |
+| Total mobility points | 819,029,489 | 1,704,955,789 |
+| Build wall time (`/usr/bin/time -v`) | **1:48.49** (`99.29 s` internal, 67.0 MB/s) | **5:21.81** (`296.92 s` internal, 47.9 MB/s) |
+| Build peak memory (`Max RSS`) | **2,454,204 kB** (2.45 GB) | **9,031,332 kB** (9.03 GB) |
+| Mobility block bytes (zlib level 4) | **1,892,933,003 B** (1.89 GB, 2.31 B/pt) | **3,780,267,904 B** (3.78 GB, 2.22 B/pt) |
+| Total `.lcms` file size | **3,982,381,361 B** (3.98 GB; 65,618 tiles) | **7,849,150,445 B** (7.85 GB; 146,827 tiles) |
+| Viewer per-frame fetch + inflate + decode (`fetchMs`, 5 uncached frames) | **median 17.9 ms** (range `7.4–19.9 ms`) | — |
+| Viewer per-frame slab sum + instance build (`buildMs`, group = 4, 55k–270k pts) | **median 28.1 ms** (range `24.2–47.6 ms`) | — |
+
+## 2026-12-14 — mobility viewer options, View menu, magnify lens, converter release track (user requests, no plan)
+
+- Smooth surface and noise floor per window; mobility m/z binning and m/z / 1/K0 /
+  intensity stretches; View menu restructured; magnify lens in the main view
+  (`viewer/src/app/magnify.ts`); converter release track (`scripts/make-converter-release.sh`).
+  Choices in DECISIONS.md (2026-12-14).
+- Checks: `npx tsc --noEmit`, `npm run lint`, `npm test` (596 passed); e2e specs touching the
+  menus and the mobility view (grid-lines-axes, orientation-marker, info-panel, ms2-pane,
+  stretch-shortcuts, stretch-slider, view-persistence, menus, ground-and-sky,
+  mobility-view, wireframe): 30 passed, 1 skipped (the deferred wireframe image test); `cargo fmt --check`, clippy,
+  `cargo test -p lcms-cli` pass.
+- The Windows `lcms.exe` (cross-compiled, x86_64-pc-windows-gnu) converted the dia `.d` run
+  in 2 min 24 s to a file byte-identical to the Linux build.
+- Not verified by looking: the open magnify lens (headless software rendering times out);
+  the user checks it in a browser.

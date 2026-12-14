@@ -444,6 +444,7 @@ impl<R: Read> ScanStreamReader<R> {
             type_key,
             scan_window: None,
             ms2: None,
+            mobility: None,
         })
     }
 
@@ -547,6 +548,7 @@ impl<R: Read> ScanStreamReader<R> {
                 collision_energy,
                 precursor_intensity,
             }),
+            mobility: None,
         })
     }
 
@@ -582,6 +584,7 @@ mod tests {
             type_key: String::new(),
             scan_window: None,
             ms2: None,
+            mobility: None,
         }
     }
 

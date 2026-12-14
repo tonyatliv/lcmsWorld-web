@@ -1,11 +1,12 @@
 // The `.lcms` v1 file format: header, directory, META, TIDX, SCAN and tile payloads
 // (PLAN.md Part B4, normative). All multi-byte values are little-endian.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use miniz_oxide::deflate::core::CompressorOxide;
+use miniz_oxide::deflate::stream::deflate;
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -80,6 +81,28 @@ pub enum FormatError {
     RawLengthMismatch { got: usize, expected: usize },
     #[error("{0}")]
     Pack(#[from] pack::PackError),
+    #[error("mobility block: varint runs past the end")]
+    MobilityVarintEof,
+    #[error("mobility block: varint longer than 5 bytes")]
+    MobilityVarintTooLong,
+    #[error("mobility block: varint above u32")]
+    MobilityVarintOverflow,
+    #[error("mobility frame: array lengths disagree")]
+    MobilityArrayLength,
+    #[error("mobility frame: scan {scan} has {count} points (> 65535)")]
+    MobilityScanTooManyPoints { scan: usize, count: u32 },
+    #[error("mobility frame: scan {scan}: TOF {tof} not above {prev}")]
+    MobilityTofNotAscending { scan: usize, tof: u32, prev: u32 },
+    #[error("mobility block: shorter than its header")]
+    MobilityHeaderShort,
+    #[error("mobility block: scan counts run past the end")]
+    MobilityCountsEof,
+    #[error("mobility block: scan counts do not add up to n_points")]
+    MobilityCountsSum,
+    #[error("mobility block: TOF overflow")]
+    MobilityTofOverflow,
+    #[error("mobility block: {0} bytes left over")]
+    MobilityTrailingBytes(usize),
 }
 
 pub const MAGIC: [u8; 8] = *b"LCMSWEB\0";
@@ -110,6 +133,10 @@ pub const TAG_M2IX: [u8; 4] = *b"M2IX";
 pub const TAG_M2WN: [u8; 4] = *b"M2WN";
 /// MS2 plan 1.5: MS2 peak block table.
 pub const TAG_M2BK: [u8; 4] = *b"M2BK";
+/// PLAN_MOBILITY 1.3: mobility frame index.
+pub const TAG_MOBX: [u8; 4] = *b"MOBX";
+/// PLAN_MOBILITY 1.2: 1/K0 per mobility scan.
+pub const TAG_MOIM: [u8; 4] = *b"MOIM";
 
 /// MS2 plan 1.3: CRC-32 (IEEE 802.3, the zlib crc32) of a byte slice.
 pub fn crc32(data: &[u8]) -> u32 {
@@ -229,14 +256,41 @@ fn decode_fixed_section<T>(
 
 /// Wraps `data` in a zlib stream (so browsers and `fflate.unzlibSync` can read it).
 ///
-/// The destination is an in-memory `Vec`, so the `io::Error` path cannot occur; if it
-/// somehow did, panicking is deliberate: a silent fallback would write corrupt files.
+/// Calls `miniz_oxide` directly with the same 32 KiB streaming chunks as `flate2`'s
+/// `rust_backend`, so Cargo feature unification with `timsrust` (`parquet` -> `flate2/zlib-rs`)
+/// never alters compressed bytes between native CLI and WASM builds.
 pub fn compress(data: &[u8]) -> Vec<u8> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(consts::TILE_ZLIB_LEVEL));
-    match enc.write_all(data).and_then(|_| enc.finish()) {
-        Ok(v) => v,
-        Err(e) => panic!("impossible: in-memory zlib compression failed: {e}"),
+    let mut comp = Box::<CompressorOxide>::default();
+    comp.set_format_and_level(DataFormat::Zlib, consts::TILE_ZLIB_LEVEL as u8);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut rest = data;
+    while !rest.is_empty() {
+        let res = deflate(&mut comp, rest, &mut buf, MZFlush::None);
+        match res.status {
+            Ok(MZStatus::Ok | MZStatus::StreamEnd) | Err(miniz_oxide::MZError::Buf) => {
+                out.extend_from_slice(&buf[..res.bytes_written]);
+                rest = &rest[res.bytes_consumed..];
+            }
+            Err(e) => panic!("impossible: in-memory zlib compression failed: {e:?}"),
+            Ok(s) => panic!("impossible: unexpected deflate status: {s:?}"),
+        }
     }
+    loop {
+        let res = deflate(&mut comp, &[], &mut buf, MZFlush::Finish);
+        match res.status {
+            Ok(MZStatus::StreamEnd) => {
+                out.extend_from_slice(&buf[..res.bytes_written]);
+                break;
+            }
+            Ok(MZStatus::Ok) | Err(miniz_oxide::MZError::Buf) => {
+                out.extend_from_slice(&buf[..res.bytes_written]);
+            }
+            Err(e) => panic!("impossible: in-memory zlib finish failed: {e:?}"),
+            Ok(s) => panic!("impossible: unexpected deflate finish status: {s:?}"),
+        }
+    }
+    out
 }
 
 /// Inflates a zlib stream and checks the result is exactly `raw_len` bytes.
@@ -264,6 +318,8 @@ mod scan;
 pub use scan::*;
 mod ms2;
 pub use ms2::*;
+mod mobility;
+pub use mobility::*;
 mod tiles;
 pub use tiles::*;
 mod packed;

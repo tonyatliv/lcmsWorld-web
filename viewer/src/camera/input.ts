@@ -13,10 +13,20 @@ export interface InputHooks {
   pickData?(px: number, py: number): { mz: number; rt: number } | null;
   /** F6 (D3): stretch sliders by keyboard/wheel, slider units per event */
   adjustStretch?(axis: "sx" | "sy" | "sz", delta: number): void;
+  /** Shift+wheel: stretch the magnify lens one wheel step (+1 more, -1 less); returns
+   * false when there is no lens (the wheel then zooms as usual) */
+  adjustMagnify?(dir: number): boolean;
+  /** how stretched the time axis is around the target (the magnify lens; 1 = not):
+   * panning along time is divided by it, so the data moves at its stretched scale */
+  timeStretch?(): number;
   /** MS2 view 1.8: a click (< 4 px, < 400 ms, not the first half of a double click) */
   onClick?(px: number, py: number, shift: boolean): void;
   /** MS2 view 1.8: Shift+left-drag rectangle on the ground (canvas CSS pixels) */
   onBoxSelect?(x0: number, y0: number, x1: number, y1: number): void;
+  /** Bind global window arrow/W/S keyboard controls (default true; false on secondary views). */
+  keyboard?: boolean;
+  /** Append the touch `#drag-mode` toggle button to the canvas parent (default true). */
+  dragModeButton?: boolean;
 }
 
 const ROTATE_SPEED = 0.006; // radians per pixel (C++ Globals::mouseSpeed equivalent)
@@ -104,7 +114,7 @@ export function attachCameraInput(
     }
     if (pend.mz !== 0 || pend.rt !== 0) {
       const cur = h.getTarget();
-      setClamped(h, cur.mz + pend.mz * k, cur.rt + pend.rt * k);
+      setClamped(h, cur.mz + pend.mz * k, cur.rt + (pend.rt * k) / (h.timeStretch?.() ?? 1));
     }
     for (const key of ["az", "el", "panX", "panY", "mz", "rt"] as const) pend[key] = k >= 1 ? 0 : pend[key] * (1 - k);
     return k < 1;
@@ -130,19 +140,21 @@ export function attachCameraInput(
   const touches = new Map<number, { x: number; y: number }>();
   let pinchDist = 0;
   canvas.style.touchAction = "none";
-  const modeBtn = document.createElement("button");
-  modeBtn.id = "drag-mode";
-  modeBtn.type = "button";
-  modeBtn.title = "Swap what dragging does: rotate or move";
-  const modeLabel = (): void => {
-    modeBtn.textContent = swapped ? "Drag: move" : "Drag: rotate";
-  };
-  modeLabel();
-  modeBtn.addEventListener("click", () => {
-    swapped = !swapped;
+  if (h.dragModeButton !== false) {
+    const modeBtn = document.createElement("button");
+    modeBtn.id = "drag-mode";
+    modeBtn.type = "button";
+    modeBtn.title = "Swap what dragging does: rotate or move";
+    const modeLabel = (): void => {
+      modeBtn.textContent = swapped ? "Drag: move" : "Drag: rotate";
+    };
     modeLabel();
-  });
-  canvas.parentElement?.append(modeBtn);
+    modeBtn.addEventListener("click", () => {
+      swapped = !swapped;
+      modeLabel();
+    });
+    canvas.parentElement?.append(modeBtn);
+  }
   const pinchSpan = (): number => {
     const p = [...touches.values()];
     return p.length < 2 ? 0 : Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
@@ -382,6 +394,13 @@ export function attachCameraInput(
       h.requestRender();
       return;
     }
+    // Shift+wheel stretches the magnify lens (app/magnify.ts); browsers may report a
+    // Shift+wheel as a sideways scroll (deltaX), so either delta counts
+    const shiftDelta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+    if (e.shiftKey && !e.altKey && h.adjustMagnify && shiftDelta !== 0 && h.adjustMagnify(shiftDelta < 0 ? 1 : -1)) {
+      h.requestRender();
+      return;
+    }
     cam.zoomToward(Math.exp(e.deltaY * 0.0015)); // animated multiplicative zoom (G-fix3)
     h.requestRender();
   });
@@ -420,76 +439,78 @@ export function attachCameraInput(
     h.requestRender();
   };
 
-  window.addEventListener("keydown", (e) => {
-    // never treat typing in a field (file input, dialog inputs) as camera keys (F2)
-    const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-    // F6 (D3): Ctrl-arrow stretch before plain-arrow panning (0.1 units/event,
-    // key repeat gives continuous change; clamped in the hook)
-    if ((e.ctrlKey || e.metaKey) && h.adjustStretch) {
-      let axis: "sx" | "sy" | "sz" | null = null;
-      let delta = 0;
+  if (h.keyboard !== false) {
+    window.addEventListener("keydown", (e) => {
+      // never treat typing in a field (file input, dialog inputs) as camera keys (F2)
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      // F6 (D3): Ctrl-arrow stretch before plain-arrow panning (0.1 units/event,
+      // key repeat gives continuous change; clamped in the hook)
+      if ((e.ctrlKey || e.metaKey) && h.adjustStretch) {
+        let axis: "sx" | "sy" | "sz" | null = null;
+        let delta = 0;
+        switch (e.key) {
+          case "ArrowLeft":
+            axis = "sx";
+            delta = -0.1;
+            break;
+          case "ArrowRight":
+            axis = "sx";
+            delta = 0.1;
+            break;
+          case "ArrowUp":
+            axis = e.shiftKey ? "sz" : "sy";
+            delta = 0.1;
+            break;
+          case "ArrowDown":
+            axis = e.shiftKey ? "sz" : "sy";
+            delta = -0.1;
+            break;
+        }
+        if (axis) {
+          e.preventDefault();
+          h.adjustStretch(axis, delta);
+          h.requestRender();
+          return;
+        }
+      }
+      const mx = (h.meta.mz_max - h.meta.mz_min) * ARROW_STEP;
+      const rt = (h.meta.rt_max - h.meta.rt_min) * ARROW_STEP;
+      let moved = true;
       switch (e.key) {
         case "ArrowLeft":
-          axis = "sx";
-          delta = -0.1;
+          pend.mz -= mx;
+          queue();
           break;
         case "ArrowRight":
-          axis = "sx";
-          delta = 0.1;
+          pend.mz += mx;
+          queue();
           break;
         case "ArrowUp":
-          axis = e.shiftKey ? "sz" : "sy";
-          delta = 0.1;
+          pend.rt -= rt;
+          queue();
           break;
         case "ArrowDown":
-          axis = e.shiftKey ? "sz" : "sy";
-          delta = -0.1;
+          pend.rt += rt;
+          queue();
           break;
+        case "w":
+        case "W":
+          cam.zoomBy(0.9);
+          break;
+        case "s":
+        case "S":
+          cam.zoomBy(1.1);
+          break;
+        default:
+          moved = false;
       }
-      if (axis) {
+      if (moved) {
         e.preventDefault();
-        h.adjustStretch(axis, delta);
         h.requestRender();
-        return;
       }
-    }
-    const mx = (h.meta.mz_max - h.meta.mz_min) * ARROW_STEP;
-    const rt = (h.meta.rt_max - h.meta.rt_min) * ARROW_STEP;
-    let moved = true;
-    switch (e.key) {
-      case "ArrowLeft":
-        pend.mz -= mx;
-        queue();
-        break;
-      case "ArrowRight":
-        pend.mz += mx;
-        queue();
-        break;
-      case "ArrowUp":
-        pend.rt -= rt;
-        queue();
-        break;
-      case "ArrowDown":
-        pend.rt += rt;
-        queue();
-        break;
-      case "w":
-      case "W":
-        cam.zoomBy(0.9);
-        break;
-      case "s":
-      case "S":
-        cam.zoomBy(1.1);
-        break;
-      default:
-        moved = false;
-    }
-    if (moved) {
-      e.preventDefault();
-      h.requestRender();
-    }
-  });
+    });
+  }
   return step;
 }
 
@@ -517,7 +538,7 @@ function panPixels(
   const rightX = -awayZ;
   const rightZ = awayX;
   const wx = -dx * gs * rightX + dy * gs * awayX;
-  const wz = -dx * gs * rightZ + dy * gs * awayZ;
+  const wz = (-dx * gs * rightZ + dy * gs * awayZ) / (h.timeStretch?.() ?? 1);
   const t = h.getTransform();
   const cur = h.getTarget();
   setClamped(h, worldToMz(wx, cur.mz, t), worldToRt(wz, cur.rt, t));

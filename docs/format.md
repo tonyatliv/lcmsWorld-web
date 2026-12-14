@@ -29,6 +29,14 @@ listed in a directory. The 4-byte section tags (see the `TAG_*` constants in
 | `M2IX` | Optional, MS2. MS2 index, one record per MS2 spectrum. | `plans/PLAN_MS2_CONVERT.md` (C2) |
 | `M2WN` | Optional, MS2. DIA window table (only when `ms2.acquisition == "dia"`). | `plans/PLAN_MS2_CONVERT.md` (C2) |
 | `M2BK` | Optional, MS2. MS2 peak block table. | `plans/PLAN_MS2_CONVERT.md` (C2) |
+| `MOIM` | Optional, ion mobility, zlib. `1/K0` (`f64`) per mobility scan index. | [`plans/PLAN_MOBILITY.md`](../plans/PLAN_MOBILITY.md) (Part 1) |
+| `MOBX` | Optional, ion mobility, zlib. Mobility frame index: one record per MS1 frame block. | [`plans/PLAN_MOBILITY.md`](../plans/PLAN_MOBILITY.md) (Part 1) |
+
+When ion-mobility sections are present (`FORMAT_MINOR` 4+), `META` also carries an optional
+`mobility` object (`META.mobility`: source kind, frame/scan/point counts, TOF-to-m/z model,
+`1/K0` bounds, and skipped MS2 frame count), and per-frame mobility blocks are stored in the
+payload body and indexed by `MOBX`; see [`plans/PLAN_MOBILITY.md`](../plans/PLAN_MOBILITY.md)
+Part 1.
 
 Two kinds of tile payload are stored in the body and indexed by `TIDX`: **grid** tiles (a fixed
 `grid_w × h` grid of peak maxima) and **exact** tiles (the real points of a set of scans).

@@ -36,11 +36,12 @@ use thiserror::Error;
 use crate::consts;
 use crate::format::{
     self, DiaWindow, DirEntry, ExactScan, ExactTile, GridTile, Header, Meta, MetaAcquisition,
-    MetaMs1Selection, MetaMs2, MetaOptions, MetaSource, MetaStorage, Ms2Acquisition, Ms2Block,
-    Ms2PeaksMode, Ms2Record, NativeId, ProvisionalInfo, ScanRecord, SpectrumMode as MetaMode,
-    TileRecord, ENCODING_RAW, ENCODING_ZLIB, FLAG_BUILD_COMPLETE, MS2_FLAG_CENTROID,
-    MS2_FLAG_PEAKS, MS2_FLAG_TARGET, MS2_NO_BLOCK, MS2_NO_PARENT, MS2_NO_WINDOW, TAG_M2BK,
-    TAG_M2IX, TAG_M2WN, TAG_META, TAG_SCAN, TAG_SIDS, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
+    MetaMobility, MetaMs1Selection, MetaMs2, MetaOptions, MetaSource, MetaStorage, MobilityInfo,
+    MobilityRecord, Ms2Acquisition, Ms2Block, Ms2PeaksMode, Ms2Record, NativeId, ProvisionalInfo,
+    ScanRecord, SpectrumMode as MetaMode, TileRecord, ENCODING_RAW, ENCODING_ZLIB,
+    FLAG_BUILD_COMPLETE, MS2_FLAG_CENTROID, MS2_FLAG_PEAKS, MS2_FLAG_TARGET, MS2_NO_BLOCK,
+    MS2_NO_PARENT, MS2_NO_WINDOW, TAG_M2BK, TAG_M2IX, TAG_M2WN, TAG_META, TAG_MOBX, TAG_MOIM,
+    TAG_SCAN, TAG_SIDS, TAG_TIDX, TILE_KIND_EXACT, TILE_KIND_GRID,
 };
 use crate::mzml::{MzmlReader, Scan, SpectrumMode};
 use crate::pack;
@@ -90,6 +91,10 @@ pub trait ScanSource {
     /// MS2 plan 1.7: the source decodes MS2 peak arrays only when asked;
     /// the builder asks once, before reading.
     fn set_ms2_peaks(&mut self, _on: bool) {}
+    /// PLAN_MOBILITY 2.1: run-wide ion-mobility metadata when the source produces mobility blocks.
+    fn mobility_info(&self) -> Option<MobilityInfo> {
+        None
+    }
 }
 
 impl ScanSource for Box<dyn ScanSource + Send + '_> {
@@ -111,6 +116,9 @@ impl ScanSource for Box<dyn ScanSource + Send + '_> {
     fn set_ms2_peaks(&mut self, on: bool) {
         (**self).set_ms2_peaks(on)
     }
+    fn mobility_info(&self) -> Option<MobilityInfo> {
+        (**self).mobility_info()
+    }
 }
 
 impl ScanSource for Box<dyn ScanSource + '_> {
@@ -131,6 +139,9 @@ impl ScanSource for Box<dyn ScanSource + '_> {
     }
     fn set_ms2_peaks(&mut self, on: bool) {
         (**self).set_ms2_peaks(on)
+    }
+    fn mobility_info(&self) -> Option<MobilityInfo> {
+        (**self).mobility_info()
     }
 }
 
@@ -275,6 +286,8 @@ pub struct BuilderOptions {
     /// Test-only: force the tile/block payload encoding (1 = the pre-P3
     /// encoding, for bit-identity tests). None = encoding 2 (PLAN_COMPRESS).
     pub encoding_override: Option<u8>,
+    /// PLAN_MOBILITY 2.1: store mobility blocks and MOBX/MOIM sections when present (default true).
+    pub mobility: bool,
 }
 
 impl Default for BuilderOptions {
@@ -299,6 +312,7 @@ impl Default for BuilderOptions {
                 rel_error: pack::SCHEME1_REL_ERROR,
             },
             encoding_override: None,
+            mobility: true,
         }
     }
 }
@@ -345,6 +359,7 @@ struct StripScan {
     rt_end: f64,
     mz: Vec<f64>,
     intensity: Vec<f32>,
+    mobx_index: Option<usize>,
 }
 
 struct NodeDraft {
@@ -489,6 +504,8 @@ struct Builder<S: ScanSource, K: Sink, P: FnMut(u64, u64)> {
     ms2_bare_seen: u64,
     /// MS2 plan 1.3: header generation, +1 for every tail written.
     generation: u32,
+    /// PLAN_MOBILITY 2.1: per-frame mobility block records (MOBX).
+    mobx: Vec<MobilityRecord>,
 }
 
 /// One MS2 spectrum held until the DDA/DIA decision is made (MS2 plan 1.6).

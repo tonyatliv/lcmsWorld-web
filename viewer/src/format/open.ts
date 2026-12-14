@@ -31,7 +31,8 @@ import {
   type Ms2Index,
   type Ms2Spectrum,
 } from "./ms2.ts";
-import { decodeMeta, type Meta } from "./meta.ts";
+import { decodeMeta, type Meta, type MetaMobility } from "./meta.ts";
+import { decodeMobx, decodeMoim, type MobilityRecord } from "./mobility.ts";
 import type { ScanTable } from "./scans.ts";
 import type { TileIndex } from "./tidx.ts";
 import { FormatError } from "./header.ts";
@@ -56,12 +57,22 @@ export interface LcmsFile {
   ms2(): Promise<Ms2Data | null>;
   /** MS2 view 1.2: SIDS map native id -> spectrum_index; null without SIDS. */
   ids(): Promise<Map<string, number> | null>;
+  /** PLAN_MOBILITY 3.1: decode MOBX/MOIM lazily; null when the file has no MOBX. */
+  mobility(): Promise<MobilityData | null>;
   /**
    * MS2 view 1.2: install the block fetcher (tile worker, message kind
    * "ms2block"). Without it `spectrum()` falls back to reading and inflating
    * the block on the calling thread (unit tests; small blocks).
    */
   setMs2BlockFetch(fetch: (blk: Ms2Block) => Promise<Ms2BlockPeaks>): void;
+}
+
+/** PLAN_MOBILITY 3.1: decoded MOBX records, scanId -> record map, and 1/K0 per scan. */
+export interface MobilityData {
+  meta: MetaMobility;
+  records: MobilityRecord[];
+  recordOfScan: Map<number, number>;
+  oneOverK0: Float64Array;
 }
 
 /** MS2 view 1.2: decoded MS2 index + blocks + windows + lazy spectrum access. */
@@ -226,6 +237,7 @@ export async function openFile(source: ByteSource, opts: OpenOptions = {}): Prom
   }
   let ms2Promise: Promise<Ms2Data | null> | null = null;
   let idsPromise: Promise<Map<string, number> | null> | null = null;
+  let mobilityPromise: Promise<MobilityData | null> | null = null;
   const blockCache = new Map<number, Ms2BlockPeaks>();
   let blockFetch: ((blk: Ms2Block) => Promise<Ms2BlockPeaks>) | null = null;
   const file: LcmsFile = {
@@ -264,6 +276,27 @@ export async function openFile(source: ByteSource, opts: OpenOptions = {}): Prom
       }
       return idsPromise;
     }) as LcmsFile["ids"],
+    mobility: (async (): Promise<MobilityData | null> => {
+      if (mobilityPromise === null) {
+        mobilityPromise = (async (): Promise<MobilityData | null> => {
+          if (!dir.some((e) => e.tag === "MOBX")) return null;
+          if (!meta.mobility) {
+            throw new FormatError("MOBX present in directory without META.mobility");
+          }
+          if (!dir.some((e) => e.tag === "MOIM")) {
+            throw new FormatError("MOBX present in directory without MOIM");
+          }
+          const records = decodeMobx(await section("MOBX"));
+          const oneOverK0 = decodeMoim(await section("MOIM"));
+          const recordOfScan = new Map<number, number>();
+          for (let i = 0; i < records.length; i++) {
+            recordOfScan.set(records[i].scanId, i);
+          }
+          return { meta: meta.mobility, records, recordOfScan, oneOverK0 };
+        })();
+      }
+      return mobilityPromise;
+    }) as LcmsFile["mobility"],
     setMs2BlockFetch: (fetch: (blk: Ms2Block) => Promise<Ms2BlockPeaks>): void => {
       blockFetch = fetch;
     },

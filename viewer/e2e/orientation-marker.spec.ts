@@ -23,19 +23,21 @@ async function waitStreamed(page: import("@playwright/test").Page): Promise<void
 
 async function toggleMenuItem(page: import("@playwright/test").Page, label: string): Promise<void> {
   await page.click('.menu-top:has-text("View")');
+  // View > Show holds the overlay toggles
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show")').first().hover();
   await page.locator(".menu-popup").last().locator(`.menu-row:has-text("${label}")`).click();
   await page.keyboard.press("Escape");
   await page.waitForTimeout(300);
 }
 
 test.describe("F5 orientation marker", () => {
-  test("View > Show orientation marker hides and shows it", async ({ page }) => {
+  test("View > Show > Orientation marker hides and shows it", async ({ page }) => {
     await page.goto("/?url=/fixtures/small.lcms");
     await waitStreamed(page);
     await expect(page.locator("#orient")).toBeVisible(); // on by default
-    await toggleMenuItem(page, "Show orientation marker");
+    await toggleMenuItem(page, "Orientation marker");
     await expect(page.locator("#orient")).toBeHidden();
-    await toggleMenuItem(page, "Show orientation marker");
+    await toggleMenuItem(page, "Orientation marker");
     await expect(page.locator("#orient")).toBeVisible();
   });
 

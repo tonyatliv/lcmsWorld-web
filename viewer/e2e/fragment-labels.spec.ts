@@ -19,7 +19,7 @@ interface Exp {
 
 const exp = JSON.parse(fs.readFileSync("public/fixtures/frag_demo.json", "utf8")) as Exp[];
 // 3.7's label colours
-const COLORS: Record<string, string> = { b: "#1864ab", y: "#c92a2a", a: "#2b8a3e" };
+const COLORS: Record<string, string> = { b: "#1d4ed8", y: "#e03131", a: "#1c7ed6" }; // a: its label text colour
 
 test.beforeEach(async ({ page }) => {
   test.setTimeout(120_000);

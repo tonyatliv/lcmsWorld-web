@@ -33,10 +33,36 @@
       /* build progress bar (under the menu bar, hidden when idle) */
       #buildbar { display: none; gap: 8px; align-items: center; padding: 3px 8px; background: color-mix(in srgb, var(--bg) 94%, var(--ink) 6%); font: 12px monospace; }
       #buildprog { width: 40%; }
-      /* main row: canvas stage + information panel */
+      /* main row: views container (main stage + optional mobility view) + information panel */
       #main { flex: 1; display: flex; min-height: 0; }
+      #views { flex: 1; display: flex; min-width: 0; min-height: 0; }
+      #views.side-right { flex-direction: row; }
+      #views.side-left { flex-direction: row-reverse; }
+      #views.side-bottom { flex-direction: column; }
+      #views.side-top { flex-direction: column-reverse; }
       #stage { position: relative; flex: 1; min-width: 0; min-height: 0; background: var(--bg);
         display: flex; flex-direction: column; }
+      /* ion-mobility split view (PLAN_MOBILITY 3.2) */
+      #mobdivider { display: none; flex: none; touch-action: none;
+        background: color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); }
+      #mobdivider.on { display: block; }
+      #views.side-right > #mobdivider, #views.side-left > #mobdivider { width: 7px; cursor: col-resize; }
+      #views.side-bottom > #mobdivider, #views.side-top > #mobdivider { height: 7px; cursor: row-resize; }
+      #mobview { display: none; flex: none; position: relative; min-width: 0; min-height: 0;
+        background: var(--bg); overflow: hidden; }
+      #mobview.on { display: flex; flex-direction: column; }
+      #mobgl { width: 100%; height: 100%; flex: 1 1 auto; min-height: 0; display: block;
+        background: var(--bg); touch-action: none; }
+      #mobaxes { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+      #mobtitle { position: absolute; top: 6px; left: 8px; right: 8px; font: 11px monospace;
+        color: var(--ink); background: color-mix(in srgb, var(--bg) 82%, transparent);
+        padding: 2px 6px; border-radius: 4px; pointer-events: none;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #mobtitle:empty { display: none; }
+      #mobreadout { position: absolute; bottom: 6px; left: 8px; font: 11px monospace;
+        color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, transparent);
+        padding: 2px 6px; border-radius: 4px; pointer-events: none; white-space: nowrap; }
+      #mobreadout:empty { display: none; }
       /* drag-mode switch (touch screens have no right-button drag) */
       #drag-mode { position: absolute; top: 10px; right: 10px; z-index: 6; padding: 8px 12px; font: 13px system-ui, sans-serif;
         color: var(--ink); background: color-mix(in srgb, var(--bg) 85%, var(--ink) 15%); border: 1px solid color-mix(in srgb, var(--bg) 60%, var(--ink) 40%); border-radius: 6px; opacity: .85; cursor: pointer; }
@@ -208,23 +234,32 @@
       <button id="buildcancel">Cancel</button>
     </div>
     <div id="main">
-      <div id="stage">
-        <canvas id="gl"></canvas>
-        <canvas id="overlay3d"></canvas>
-        <div id="axes"></div>
-        <div id="annotations"></div>
-        <div id="banner" hidden><span id="banner-text"></span></div>
-        <span id="cam-link" hidden>linked</span>
-        <div id="landing">
-          <p class="drop">Drop an mzML or .lcms file here</p>
-          <div class="row">
-            <button id="landing-open" type="button">Open</button>
-            <a id="demo" href="?url=demo/small.lcms">Load demo</a>
+      <div id="views" class="side-right">
+        <div id="stage">
+          <canvas id="gl"></canvas>
+          <canvas id="overlay3d"></canvas>
+          <div id="axes"></div>
+          <div id="annotations"></div>
+          <div id="banner" hidden><span id="banner-text"></span></div>
+          <span id="cam-link" hidden>linked</span>
+          <div id="landing">
+            <p class="drop">Drop an mzML or .lcms file here</p>
+            <div class="row">
+              <button id="landing-open" type="button">Open</button>
+              <a id="demo" href="?url=demo/small.lcms">Load demo</a>
+            </div>
+            <div id="stored"></div>
           </div>
-          <div id="stored"></div>
+          <div id="ms2divider"></div>
+          <section id="ms2pane"></section>
         </div>
-        <div id="ms2divider"></div>
-        <section id="ms2pane"></section>
+        <div id="mobdivider"></div>
+        <section id="mobview">
+          <canvas id="mobgl"></canvas>
+          <div id="mobaxes"></div>
+          <div id="mobtitle"></div>
+          <div id="mobreadout"></div>
+        </section>
       </div>
       <aside id="infopanel" hidden></aside>
     </div>

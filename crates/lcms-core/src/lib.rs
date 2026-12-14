@@ -9,4 +9,5 @@ pub mod pack;
 pub mod reader;
 pub mod scanstream;
 pub mod synth;
+pub mod synth_mobility;
 pub mod verify;

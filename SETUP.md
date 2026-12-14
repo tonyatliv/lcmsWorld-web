@@ -31,6 +31,7 @@ open a new terminal. Keep the quotes: the path contains spaces.
 export LCMS_DROPBOX="/mnt/c/Users/you/Dropbox/lcmsworld"
 export LCMS_CPP_SRC="$LCMS_DROPBOX/lcmsWorld/src"
 export LCMS_TESTDATA="/mnt/d/mzml"
+export LCMS_TIMSTOF="/mnt/d/timstof"
 ```
 
 Wait until Dropbox has finished syncing (green ticks) before continuing.
@@ -114,9 +115,11 @@ extension), or browse to `\\wsl$\Ubuntu-24.04\home\<you>\dev\lcmsworld-web` in F
 
 ## Test data
 
-Real mzML files are expected in `D:\mzml` (`/mnt/d/mzml`). If they are elsewhere, set
-`LCMS_TESTDATA` as in step 2. Without them everything still builds; only the checks that need
-real data are skipped.
+Real mzML files are expected in `D:\mzml` (`/mnt/d/mzml`), and public PRIDE Bruker timsTOF
+`.d` folders (one sub-folder per dataset, e.g. `PXD029836/…_1418.d`, read-only) in
+`D:\timstof` (`/mnt/d/timstof`). If either folder is elsewhere, set `LCMS_TESTDATA` and
+`LCMS_TIMSTOF` as in step 2. Without them everything still builds; only the checks that need
+real data are skipped or reported as not run.
 
 ## If something goes wrong
 

@@ -11,7 +11,11 @@ deployed page lists ES-module plugins whose file extensions join the Open/drop r
 feed the existing scan-stream build path, with a per-plugin notice dialog. No
 vendor-specific code lives in this repository; with no plugin installed the viewer behaves
 exactly as before. Plugins themselves are developed outside this repository.
-**Current work: none in progress.** On 2026-12-05, at the user's request (no plan): the
+`PLAN_MOBILITY` (timsTOF ion mobility: build `.lcms` from Bruker `.d` with summed profile MS1
+plus per-frame mobility blocks, and a split-view 3D mobility view; I0–I7, on branch `mobility`
+only) finished on 2026-12-12 (`plans/PLAN_MOBILITY.md`, `archive/progress-11-mobility.md`).
+No plan is in progress.
+Earlier: on 2026-12-05, at the user's request (no plan): the
 embedded viewer gained `pointerMoved` (hover coordinates to the host) and `overlay3d`
 (host 3D chunks drawn as received); choices in DECISIONS.md, record in PROGRESS.md.
 `PLAN_EMBED` (embeddable viewer driven by a host application, E0–E6) finished on
@@ -82,6 +86,8 @@ format, the builder and the viewer architecture.
   and points `LCMS_TESTDATA` there. Public PRIDE files keep their own names.
 - `LCMS_CPP_SRC` (default `/mnt/d/Dropbox/lcmsworld/lcmsWorld/src`)
 - `LCMS_DROPBOX` (default `/mnt/d/Dropbox/lcmsworld`)
+- `LCMS_TIMSTOF` (default `/mnt/d/timstof`): public PRIDE timsTOF runs (`.d` folders), one
+  sub-folder per dataset (e.g. `PXD029836/…_1418.d`). Read-only.
 
 The defaults are neutral placeholders (this repository is published) and do not exist on the
 user's machine. Always use the environment variables, which point to the real folders; if one

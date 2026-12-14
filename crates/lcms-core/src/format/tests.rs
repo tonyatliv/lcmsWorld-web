@@ -145,6 +145,7 @@ fn direntry_bad_encoding() {
 fn meta_samples() -> Meta {
     Meta {
         storage: None,
+        mobility: None,
         format_version: consts::FORMAT_VERSION,
         builder: "lcms-core 0.1.0".to_string(),
         source: MetaSource {
@@ -1067,4 +1068,139 @@ fn meta_storage_key_round_trips() {
         .unwrap()
         .contains("intensity_rel_error"));
     assert_eq!(Meta::decode(&b).unwrap(), m);
+}
+
+#[test]
+fn mobility_frame_golden_bytes_and_summary() {
+    let frame = MobilityFrame {
+        offsets: vec![0, 0, 3, 3, 5],
+        tof: vec![0, 5, 400_000, 7, 8],
+        intensity: vec![9, 300, u32::MAX, 1, 0],
+    };
+    let expected: [u8; 33] = [
+        4, 0, 0, 0, 5, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 5, 251, 180, 24, 7, 1, 9, 172, 2, 255,
+        255, 255, 255, 15, 1, 0,
+    ];
+    let encoded = encode_frame(&frame).unwrap();
+    assert_eq!(encoded.as_slice(), &expected);
+    assert_eq!(decode_frame(&encoded).unwrap(), frame);
+    assert_eq!(frame_summary(&encoded).unwrap(), (5, u32::MAX));
+}
+
+#[test]
+fn mobility_frame_error_cases() {
+    // Equal TOFs within a scan -> encode error
+    let bad_tof = MobilityFrame {
+        offsets: vec![0, 2],
+        tof: vec![10, 10],
+        intensity: vec![9, 9],
+    };
+    let err = encode_frame(&bad_tof).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "mobility frame: scan 0: TOF 10 not above 10"
+    );
+
+    let expected: [u8; 33] = [
+        4, 0, 0, 0, 5, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 5, 251, 180, 24, 7, 1, 9, 172, 2, 255,
+        255, 255, 255, 15, 1, 0,
+    ];
+    // Minus last byte -> decode error
+    let short = &expected[..expected.len() - 1];
+    assert!(decode_frame(short).is_err());
+
+    // Plus one zero byte -> decode error
+    let mut extra = expected.to_vec();
+    extra.push(0);
+    let err = decode_frame(&extra).unwrap_err();
+    assert_eq!(err.to_string(), "mobility block: 1 bytes left over");
+}
+
+#[test]
+fn mobx_round_trip_and_record_size_tolerance() {
+    let records = vec![
+        MobilityRecord {
+            scan_id: 0,
+            n_points: 1024,
+            offset: 64,
+            length: 2500,
+            raw_length: 4100,
+            max_intensity: 12345.0,
+            encoding: 1,
+        },
+        MobilityRecord {
+            scan_id: 1,
+            n_points: 2048,
+            offset: 2564,
+            length: 4800,
+            raw_length: 8200,
+            max_intensity: 34232.0,
+            encoding: 1,
+        },
+    ];
+    let encoded = encode_mobx(&records);
+    assert_eq!(encoded.len(), 8 + 2 * 32);
+    assert_eq!(decode_mobx(&encoded).unwrap(), records);
+
+    // record_size = 40 (8 unknown bytes per record) decodes
+    let mut wider = Vec::new();
+    wider.extend_from_slice(&2u32.to_le_bytes());
+    wider.extend_from_slice(&40u32.to_le_bytes());
+    for r in &records {
+        wider.extend_from_slice(&r.encode());
+        wider.extend_from_slice(&[0xAA; 8]);
+    }
+    assert_eq!(decode_mobx(&wider).unwrap(), records);
+
+    // record_size = 28 is refused
+    let mut smaller = Vec::new();
+    smaller.extend_from_slice(&1u32.to_le_bytes());
+    smaller.extend_from_slice(&28u32.to_le_bytes());
+    smaller.extend_from_slice(&[0u8; 28]);
+    assert!(matches!(
+        decode_mobx(&smaller),
+        Err(FormatError::BadRecordSize {
+            section: "MOBX",
+            expected: 32,
+            got: 28,
+        })
+    ));
+}
+
+#[test]
+fn moim_and_meta_mobility_round_trip() {
+    let k0: Vec<f64> = vec![1.6, 1.35, 1.1, 0.85, 0.6];
+    let encoded = encode_moim(&k0);
+    assert_eq!(encoded.len(), 40);
+    assert_eq!(decode_moim(&encoded).unwrap(), k0);
+    assert!(decode_moim(&encoded[..39]).is_err());
+
+    // META without mobility still decodes and omits "mobility" key
+    let m_plain = meta_samples();
+    let plain_bytes = m_plain.encode().unwrap();
+    let plain_json = String::from_utf8(plain_bytes.clone()).unwrap();
+    assert!(!plain_json.contains("\"mobility\""), "{plain_json}");
+    assert_eq!(Meta::decode(&plain_bytes).unwrap(), m_plain);
+
+    // META with mobility round trips
+    let mut m_mob = meta_samples();
+    m_mob.mobility = Some(MetaMobility {
+        source: "bruker-tdf".to_string(),
+        scan_count: 918,
+        frame_count: 3993,
+        point_count: 819_029_489,
+        mz_model: MzModel {
+            kind: "sqrt-linear".to_string(),
+            intercept: 10.0,
+            slope: 7.853768e-5,
+        },
+        one_over_k0_min: 0.6,
+        one_over_k0_max: 1.6,
+        ms2_frames_skipped: 63882,
+    });
+    let mob_bytes = m_mob.encode().unwrap();
+    let mob_json = String::from_utf8(mob_bytes.clone()).unwrap();
+    assert!(mob_json.contains("\"source\":\"bruker-tdf\""), "{mob_json}");
+    assert!(mob_json.contains("\"kind\":\"sqrt-linear\""), "{mob_json}");
+    assert_eq!(Meta::decode(&mob_bytes).unwrap(), m_mob);
 }

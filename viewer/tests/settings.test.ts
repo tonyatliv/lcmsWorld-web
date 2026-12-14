@@ -146,3 +146,60 @@ test("unknown render distance or resolution values fall back to automatic", () =
   expect(s.renderDistance).toBe("auto");
   expect(s.resolution).toBe("auto");
 });
+
+test("mobility settings: defaults, round trip, frac clamping, and invalid fallbacks (PLAN_MOBILITY 3.3)", () => {
+  const d = loadSettings();
+  expect(d.mobilityView).toBe(true);
+  expect(d.mobilitySide).toBe("right");
+  expect(d.mobilityFrac).toBe(0.5);
+  expect(d.mobilityFrames).toBe(1);
+  expect(d.mobilityGroup).toBe(4);
+  expect(d.mobilityPrefetch).toBe(true);
+
+  saveSettings({
+    ...DEFAULT_SETTINGS,
+    mobilityView: false,
+    mobilitySide: "bottom",
+    mobilityFrac: 0.3,
+    mobilityFrames: 5,
+    mobilityGroup: 16,
+    mobilityPrefetch: false,
+  });
+  const rt = loadSettings();
+  expect(rt.mobilityView).toBe(false);
+  expect(rt.mobilitySide).toBe("bottom");
+  expect(rt.mobilityFrac).toBeCloseTo(0.3, 6);
+  expect(rt.mobilityFrames).toBe(5);
+  expect(rt.mobilityGroup).toBe(16);
+  expect(rt.mobilityPrefetch).toBe(false);
+
+  for (const [stored, want] of [
+    [-1, 0.15],
+    [0.05, 0.15],
+    [0.15, 0.15],
+    [0.62, 0.62],
+    [0.85, 0.85],
+    [0.99, 0.85],
+    ["wide", 0.5],
+    [null, 0.5],
+  ] as [unknown, number][]) {
+    stubStorage({ [SETTINGS_KEY]: JSON.stringify({ mobilityFrac: stored }) });
+    expect(loadSettings().mobilityFrac).toBeCloseTo(want, 6);
+  }
+
+  stubStorage({
+    [SETTINGS_KEY]: JSON.stringify({
+      mobilityView: "yes",
+      mobilitySide: "diagonal",
+      mobilityFrames: 7,
+      mobilityGroup: 3,
+      mobilityPrefetch: 1,
+    }),
+  });
+  const bad = loadSettings();
+  expect(bad.mobilityView).toBe(true);
+  expect(bad.mobilitySide).toBe("right");
+  expect(bad.mobilityFrames).toBe(1);
+  expect(bad.mobilityGroup).toBe(4);
+  expect(bad.mobilityPrefetch).toBe(true);
+});

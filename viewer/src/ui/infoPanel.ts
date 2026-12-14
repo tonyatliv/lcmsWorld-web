@@ -54,7 +54,7 @@ export function buildInfoPanel(root: HTMLElement, ctx: InfoPanelCtx): () => void
   closeBtn.id = "ip-close";
   closeBtn.type = "button";
   closeBtn.textContent = "\u00d7";
-  closeBtn.title = "Close (View > Show information panel brings it back)";
+  closeBtn.title = "Close (View > Show > Information panel brings it back)";
   closeBtn.setAttribute("aria-label", "Close information panel");
   closeBtn.addEventListener("click", () => ctx.onClose());
   root.append(closeBtn);

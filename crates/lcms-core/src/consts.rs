@@ -28,7 +28,8 @@ pub const FORMAT_VERSION: u32 = 1;
 /// version; the builder writes this one. Old files have 0.
 /// MS2 plan 1.2: minor 2 adds SIDS/M2IX/M2WN/M2BK, header generation/dir_crc32
 /// and the META acquisition/ms1_selection/ms2 keys.
-pub const FORMAT_MINOR: u32 = 3;
+/// PLAN_MOBILITY Part 1: minor 4 adds optional MOBX/MOIM and META.mobility.
+pub const FORMAT_MINOR: u32 = 4;
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 64;
 /// Directory entry size in bytes.
@@ -45,6 +46,8 @@ pub const M2IX_RECORD_SIZE: u32 = 56;
 pub const M2WN_RECORD_SIZE: u32 = 16;
 /// MS2 peak block table record size in bytes.
 pub const M2BK_RECORD_SIZE: u32 = 32;
+/// Mobility frame index record size in bytes (PLAN_MOBILITY 1.3).
+pub const MOBX_RECORD_SIZE: u32 = 32;
 /// MS2 peak block closes at 2048 spectra or 1,000,000 peaks (MS2 plan 1.5).
 pub const M2BK_MAX_SPECTRA: usize = 2048;
 pub const M2BK_MAX_PEAKS: usize = 1_000_000;

@@ -20,9 +20,13 @@ ones listed in **Help > Controls and shortcuts**.
 | Ctrl+Up / Ctrl+Down | Intensity stretch up / down |
 | Ctrl+Shift+Up / Ctrl+Shift+Down | Time stretch up / down |
 | Ctrl+wheel, Ctrl+Shift+wheel | m/z stretch, time stretch |
+| `i` | Show / hide the ion-mobility split view (when the file has mobility data) |
+| `m` | Open / close the magnify lens in the main view (when the file has mobility data) |
+| Shift+wheel | Stretch the magnify lens (opens it if closed) |
 
 MS2 selection keys (click, Shift+click, Shift+drag, `[` `]` `{` `}`) are described in
-[ms2-pane.md](ms2-pane.md); Alt+drag and Alt+wheel with linked cameras in
+[ms2-pane.md](ms2-pane.md); the ion-mobility split view in
+[mobility-view.md](mobility-view.md); Alt+drag and Alt+wheel with linked cameras in
 [cameras.md](cameras.md).
 
 ## File
@@ -37,20 +41,33 @@ MS2 selection keys (click, Shift+click, Shift+drag, `[` `]` `{` `}`) are describ
 
 ## View
 
-- **Reset view**.
+- **Reset view** (both views).
 - **Link cameras across windows**, **Reset camera offset**: see [cameras.md](cameras.md).
-- **Show grid lines**, **Show axis numbering**, **Show information panel**, **Show
-  orientation marker**.
-- **Wireframe**, **Show small values**, **Small-value decimals** (when small values are
-  hidden).
-- **Render distance** and **Resolution**: Automatic (chosen for this device), or a fixed
-  level.
-- **MS2 spectrum pane**, **Show MS2 precursors** (for files with MS2 data).
-- **Uniform lighting**.
-- **Intensity transform**: Linear, Square root, Log.
-- **Background colour**: five presets or a custom colour.
-- **View controls**: sliders for m/z, time and intensity stretch (double-click returns a
-  stretch to x1), intensity gain, maximum peak height, zero gap (m/z) and amount of detail.
+- **Show**: **Grid lines**, **Axis numbering** (both apply to the main view and the
+  ion-mobility view), **Information panel**, **Orientation marker**,
+  **MS2 precursors** (files with MS2 data).
+- **Main view** (the main 3D landscape only):
+  - surface: **Wireframe**, **Smooth surface**, **Show small values**, **Small-value
+    decimals** (when small values are hidden);
+  - scale: **m/z stretch**, **Time stretch**, **Intensity stretch** (double-click a stretch
+    to return it to x1), **Intensity gain**, **Max peak height**, **Noise floor**;
+  - detail: **Zero gap (m/z)**, **Amount of detail**, **Render distance** and
+    **Resolution** (Automatic, chosen for this device, or a fixed level).
+- **Ion mobility view** (files with ion-mobility data; see [mobility-view.md](mobility-view.md)):
+  window, what is summed, surface and scale of the mobility view, and the **Magnify in main
+  view** lens.
+- **MS2 spectrum pane** (files with MS2 data; see [ms2-pane.md](ms2-pane.md)): **Show MS2
+  spectrum pane**, **Fragment labels**, **a ions**, **Fragment tolerance**, **IDs from
+  merged selection**.
+- **Both views**: **Intensity transform** (Linear, Square root, Log), **Uniform lighting**,
+  **Background colour** (five presets or a custom colour).
+
+**Smooth surface** draws no wireframe in that view and lights the surface with normals
+averaged between neighbouring faces: in both directions on zoomed-out tiles, along m/z only
+on exact peaks (each scan is a separate step in time, so the steps between scans stay
+flat-shaded). **Noise floor** draws heights as intensity minus the floor (never below zero),
+so data under the floor lies flat; zoomed-out tiles hold the largest value of each cell, so
+the same floor removes less there than on exact peaks.
 
 ## Annotations
 

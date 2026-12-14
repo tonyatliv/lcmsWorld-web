@@ -139,6 +139,9 @@ pub enum Tile {
     Exact { record: TileRecord, tile: ExactTile },
 }
 
+/// Decoded ion-mobility metadata and index sections: `(META.mobility, MOBX, MOIM)`.
+pub type MobilitySections = (format::MetaMobility, Vec<format::MobilityRecord>, Vec<f64>);
+
 /// An opened `.lcms` file: header, directory, META, TIDX and SCAN in memory.
 /// Tile payloads are fetched on demand through the byte source.
 pub struct LcmsFile<S: ByteSource> {
@@ -160,6 +163,10 @@ pub struct LcmsFile<S: ByteSource> {
     pub m2wn: Option<Vec<format::DiaWindow>>,
     /// MS2 peak block records (M2BK).
     pub m2bk: Option<Vec<format::Ms2Block>>,
+    /// PLAN_MOBILITY 1.3: mobility frame index records (MOBX).
+    pub mobx: Option<Vec<format::MobilityRecord>>,
+    /// PLAN_MOBILITY 1.2: 1/K0 per mobility scan (MOIM).
+    pub moim: Option<Vec<f64>>,
     src: S,
 }
 
@@ -240,6 +247,12 @@ impl<S: ByteSource> LcmsFile<S> {
         let m2bk = optional(format::TAG_M2BK)?
             .map(|raw| format::decode_m2bk(&raw))
             .transpose()?;
+        let mobx = optional(format::TAG_MOBX)?
+            .map(|raw| format::decode_mobx(&raw))
+            .transpose()?;
+        let moim = optional(format::TAG_MOIM)?
+            .map(|raw| format::decode_moim(&raw))
+            .transpose()?;
         let provisional = meta.provisional;
         Ok(LcmsFile {
             header,
@@ -251,6 +264,8 @@ impl<S: ByteSource> LcmsFile<S> {
             m2ix,
             m2wn,
             m2bk,
+            mobx,
+            moim,
             root_count,
             tiles,
             scans,
@@ -384,6 +399,35 @@ impl<S: ByteSource> LcmsFile<S> {
                 tile: ExactTile::decode(&payload)?,
             }),
         }
+    }
+
+    /// PLAN_MOBILITY I2: returns `(META.mobility, MOBX records, MOIM 1/K0 values)` when
+    /// the file carries ion-mobility sections, or `Ok(None)` when it has none.
+    pub fn mobility(&self) -> Result<Option<MobilitySections>, ReadError> {
+        match (&self.meta.mobility, &self.mobx, &self.moim) {
+            (None, None, None) => Ok(None),
+            (Some(m), Some(records), Some(k0)) => {
+                Ok(Some((m.clone(), records.clone(), k0.clone())))
+            }
+            (None, _, _) => Err(ReadError::MissingSection("META.mobility".to_string())),
+            (_, None, _) => Err(ReadError::MissingSection("MOBX".to_string())),
+            (_, _, None) => Err(ReadError::MissingSection("MOIM".to_string())),
+        }
+    }
+
+    /// PLAN_MOBILITY I2: reads and decodes one mobility frame block referenced by `rec`.
+    pub fn read_mobility_frame(
+        &mut self,
+        rec: &format::MobilityRecord,
+    ) -> Result<format::MobilityFrame, ReadError> {
+        if u32::from(rec.encoding) != format::ENCODING_ZLIB {
+            return Err(ReadError::Format(format::FormatError::BadEncoding(
+                u32::from(rec.encoding),
+            )));
+        }
+        let stored = self.src.read(rec.offset, rec.length as usize)?;
+        let raw = format::decompress(&stored, rec.raw_length as usize)?;
+        Ok(format::decode_frame(&raw)?)
     }
 }
 
@@ -547,6 +591,7 @@ impl<'a, S: ByteSource> ScanReindex<'a, S> {
             type_key: self.type_key.clone(),
             scan_window: None,
             ms2: None,
+            mobility: None,
         }))
     }
 }

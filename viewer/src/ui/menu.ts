@@ -9,9 +9,9 @@
 
 export type MenuItem =
   | { kind: "action"; label: string; shortcut?: string; run(): void; enabled?(): boolean; title?: string }
-  | { kind: "check"; label: string; get(): boolean; set(v: boolean): void; enabled?(): boolean; title?: string }
-  | { kind: "radio"; label: string; group: string; get(): boolean; choose(): void }
-  | { kind: "submenu"; label: string; items(): MenuItem[] }
+  | { kind: "check"; label: string; shortcut?: string; get(): boolean; set(v: boolean): void; enabled?(): boolean; title?: string }
+  | { kind: "radio"; label: string; group: string; get(): boolean; choose(): void; enabled?(): boolean }
+  | { kind: "submenu"; label: string; items(): MenuItem[]; enabled?(): boolean }
   /** a slider inside the menu; the menu stays open while it is used */
   | {
       kind: "slider";
@@ -50,7 +50,7 @@ interface Level {
 }
 
 function isEnabled(item: MenuItem): boolean {
-  if (item.kind === "check" || item.kind === "action" || item.kind === "slider") return item.enabled?.() ?? true;
+  if (item.kind !== "separator") return item.enabled?.() ?? true;
   return true;
 }
 
@@ -159,7 +159,7 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
         move(-1);
         break;
       case "ArrowRight":
-        if (focused?.item.kind === "submenu") openSubmenu(level, focused);
+        if (focused?.item.kind === "submenu" && isEnabled(focused.item)) openSubmenu(level, focused);
         else if (idx === 0 && openTop + 1 < menus.length) openTopMenu(openTop + 1);
         break;
       case "ArrowLeft":
@@ -263,7 +263,7 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
         }
         row.append(inp, val);
       }
-      if (item.kind === "action" && item.shortcut) {
+      if ((item.kind === "action" || item.kind === "check") && item.shortcut) {
         const sc = document.createElement("span");
         sc.className = "menu-shortcut";
         sc.textContent = item.shortcut;
@@ -276,7 +276,7 @@ export function buildMenuBar(root: HTMLElement, menus: TopMenu[]): void {
         row.append(arrow);
         row.addEventListener("mouseenter", () => {
           closeDeeperThan(level);
-          openSubmenu(level, r);
+          if (enabled) openSubmenu(level, r);
         });
       }
       const r: Row = { el: row, item };

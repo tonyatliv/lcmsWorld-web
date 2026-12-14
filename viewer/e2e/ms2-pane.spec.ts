@@ -90,7 +90,8 @@ test("pane shows a spectrum, zooms and hides (small_ms2.lcms)", async ({ page })
 
   // hide via View menu: the 3D canvas takes the full stage height again
   await page.click('.menu-top:has-text("View")');
-  await page.click('.menu-row:has-text("MS2 spectrum pane")');
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("MS2 spectrum pane")').hover();
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show MS2 spectrum pane")').click();
   await page.keyboard.press("Escape");
   await expect(page.locator("#ms2pane")).not.toHaveClass(/on/);
   const sizes = await page.evaluate(() => {

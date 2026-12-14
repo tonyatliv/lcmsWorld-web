@@ -118,6 +118,9 @@ pub struct Meta {
     /// PLAN_COMPRESS 1.6: absent in files older than minor 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<MetaStorage>,
+    /// PLAN_MOBILITY 1.1: absent in files without mobility sections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobility: Option<MetaMobility>,
 }
 
 /// PLAN_COMPRESS 1.6: how intensities and grids are stored in the file.

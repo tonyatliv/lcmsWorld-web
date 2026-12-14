@@ -31,8 +31,8 @@ test("side panel exists and m/z stretch pulls in finer tiles (no reloads)", asyn
   await page.goto("/?url=/fixtures/small.lcms");
   await waitStreamed(page);
   await page.click('.menu-top:has-text("View")');
-  await page.click('.menu-row:has-text("View controls")');
-  // sliders are found by label: the View menu has its own slider (Small-value decimals) above these
+  await page.click('.menu-row:has-text("Main view")');
+  // sliders are found by label: View > Main view also has the Small-value decimals slider
   const mzRow = page.locator('.menu-slider:has-text("m/z stretch")');
   await expect(mzRow).toHaveCount(1);
   // FIX4/H1-H2 deviation: with two-way splits the DRAW COUNT stops being the

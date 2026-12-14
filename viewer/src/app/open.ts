@@ -18,6 +18,7 @@ import { TileLoader } from "../tiles/Loader.ts";
 import { invalidateAnnotations } from "../annotations/draw.ts";
 import type { FetchReply } from "../workers/tileWorker.ts";
 import { setupMs2Pane } from "./ms2pane.ts";
+import { closeMobility, setupMobility } from "./mobility.ts";
 import { app, canvas, requestRender, showBanner, state, viewMeta, type GpuResources } from "./state.ts";
 import type { InputHooks } from "../camera/input.ts";
 import { annotationPanelRefresh, cancelAnnotationParse, loadCompanionFromStore } from "./annotations.ts";
@@ -68,6 +69,7 @@ export function createOpener(deps: OpenDeps) {
       state.loader = makeLoader(newFile);
       bindMs2Fetch(newFile);
       void setupMs2Pane(newFile);
+      void setupMobility(newFile);
       if (state.loader) {
         state.loader.isResidentLike = (idx) => state.cache!.has(idx);
         state.loader.onDone = (idx, reply) => {
@@ -203,6 +205,7 @@ export function createOpener(deps: OpenDeps) {
       state.file = file;
       bindMs2Fetch(file);
       void setupMs2Pane(file);
+      void setupMobility(file);
       state.annotations = null; // a new .lcms file: its annotations are not carried over (M2)
       invalidateAnnotations(); // N3: stale overlay key
       state.prevRefined = new Set();
@@ -310,6 +313,7 @@ export function createOpener(deps: OpenDeps) {
     }
     state.cache?.clear(freedGpu);
     state.cache = null;
+    closeMobility();
     state.file = null;
     state.annotations = null;
     invalidateAnnotations();

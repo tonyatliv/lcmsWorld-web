@@ -48,12 +48,18 @@ export interface PaneIonShort {
   labelColor?: string;
 }
 
-/** label colour per ion type (3.7) */
+/** peak and label colour per ion type (3.7): the host application's hues (b blue, y red, a light
+ * blue; user 2026-12-11), softened for the light-grey pane */
 export const ION_COLORS: Record<PaneIonLabel["type"], string> = {
-  b: "#1864ab",
-  y: "#c92a2a",
-  a: "#2b8a3e",
+  b: "#1d4ed8",
+  y: "#e03131",
+  a: "#4dabf7",
   other: "#868e96",
+};
+
+/** label text where the peak colour is too pale to read on the pane (a ions) */
+const ION_TEXT_COLORS: Partial<Record<PaneIonLabel["type"], string>> = {
+  a: "#1c7ed6",
 };
 
 /** the colour of an ion's peak (or strip tick): the host's, else its type's */
@@ -61,9 +67,10 @@ export function ionPeakColor(l: PaneIonShort): string {
   return l.color ?? ION_COLORS[l.type];
 }
 
-/** the colour of an ion's label text: the host's label colour, else the peak colour */
+/** the colour of an ion's label text: the host's label colour, else the host's peak
+ * colour, else the type's text colour */
 export function ionTextColor(l: PaneIonShort): string {
-  return l.labelColor ?? ionPeakColor(l);
+  return l.labelColor ?? l.color ?? ION_TEXT_COLORS[l.type] ?? ION_COLORS[l.type];
 }
 
 /** `b5` at charge 1, `y3 2+` above: the short name drawn on the peak.
@@ -451,16 +458,23 @@ export function attachSpectrumPane(
       }
       g.fillStyle = ink;
     }
-    // spectra; while ion labels are shown (single spectrum, 3.7), peaks no ion
-    // matched are drawn at 40 % opacity
+    // spectra; while ion labels are shown (single spectrum, 3.7), a matched peak takes
+    // its ion's colour and peaks no ion matched are drawn in the ink colour at 40 %
+    // opacity (the host application draws them light grey), so only ions carry colour
     const dimUnmatched = labelled ? ionLabelByPeak : null;
     for (let s = 0; s < spectra.length; s++) {
       const sp = spectra[s];
       const seriesColor = sp.color ?? SERIES_COLORS[s % SERIES_COLORS.length];
-      // a matched peak takes its ion's colour (the host's, else the type's), as its label
       const peakColor = (i: number): string => {
         const ion = dimUnmatched?.get(i);
-        return ion === undefined ? seriesColor : ionPeakColor(ion);
+        return ion === undefined ? ink : ionPeakColor(ion);
+      };
+      // unmatched peaks first, matched ones last: a neighbour never covers an ion's colour
+      const labelledOrder = (): number[] => {
+        const out: number[] = [];
+        for (let i = 0; i < sp.mz.length; i++) if (!dimUnmatched!.has(i)) out.push(i);
+        for (const i of dimUnmatched!.keys()) out.push(i);
+        return out;
       };
       g.strokeStyle = seriesColor;
       g.lineWidth = 1.4 * dpr;
@@ -469,11 +483,12 @@ export function attachSpectrumPane(
         // merged: peaks present in few of the spectra are drawn fainter; the
         // 0.45 floor keeps them clearly darker than the 0.25 gridlines
         g.stroke();
-        for (let i = 0; i < sp.mz.length; i++) {
+        const order = dimUnmatched ? labelledOrder() : sp.mz.keys();
+        for (const i of order) {
           const px = X(sp.mz[i]);
           if (px < mL - 1 || px > mL + pw + 1) continue;
           g.globalAlpha = (0.45 + 0.55 * sp.fraction[i]) * (dimUnmatched && !dimUnmatched.has(i) ? 0.4 : 1);
-          g.strokeStyle = peakColor(i);
+          if (dimUnmatched) g.strokeStyle = peakColor(i);
           g.beginPath();
           g.moveTo(px, Y(0));
           g.lineTo(px, H(sp.intensity[i] / yMax));
@@ -484,7 +499,7 @@ export function attachSpectrumPane(
       } else if (sp.centroid) {
         if (dimUnmatched) {
           // one stroke per peak: unmatched ones carry a different alpha
-          for (let i = 0; i < sp.mz.length; i++) {
+          for (const i of labelledOrder()) {
             const px = X(sp.mz[i]);
             if (px < mL - 1 || px > mL + pw + 1) continue;
             g.globalAlpha = dimUnmatched.has(i) ? 1 : 0.4;

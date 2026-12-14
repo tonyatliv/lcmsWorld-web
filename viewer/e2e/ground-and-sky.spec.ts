@@ -135,6 +135,7 @@ test("ground plane is the ramp base, sky is the background, and the two differ",
 
   // (c) changing the background preset moves the sky, not the plane
   await page.click('.menu-top:has-text("View")');
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("Both views")').hover();
   await page.click('.menu-row:has-text("Background colour")');
   await page.locator(".menu-popup").last().locator('.menu-row:has-text("Dark")').click();
   await page.keyboard.press("Escape");

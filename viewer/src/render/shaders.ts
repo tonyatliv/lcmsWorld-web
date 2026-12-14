@@ -12,9 +12,10 @@ uniform int uMode;           // 0 linear, 1 sqrt, 2 log
 uniform float uIntensityMax;
 uniform float uSy;           // height stretch
 uniform float uHEIGHT;
+uniform float uFloor;        // noise floor: heights and colours use max(0, intensity - floor); 0 = off
 
 float heightT(float intensity) {
-  float n = min(intensity * uGain / uIntensityMax, uClampN);
+  float n = min(max(intensity - uFloor, 0.0) * uGain / uIntensityMax, uClampN);
   float t;
   if (uMode == 0) t = n;
   else if (uMode == 1) t = sqrt(n);
@@ -22,6 +23,31 @@ float heightT(float intensity) {
   return t;
 }
 `;
+
+/**
+ * "Magnify" lens (app/magnify.ts): the main view's time axis is stretched by a factor M
+ * inside a window around the screen centre and shifted outwards beyond it, so the data
+ * either side stays continuous. Applied to world z (camera-relative) before projection.
+ * uWarp = (window centre z, half width, M, mode); M <= 1 is off. mode: 0 draw everything,
+ * 1 hide what touches the window (the summed MS1 tiles), 2 hide what lies outside it
+ * (the mobility slabs drawn inside the lens).
+ */
+export const WARP_FN = `
+uniform vec4 uWarp;
+float warpZ(float z) {
+  if (uWarp.z <= 1.0 || uWarp.y <= 0.0) return z;
+  float d = z - uWarp.x;
+  if (abs(d) <= uWarp.y) return uWarp.x + d * uWarp.z;
+  return z + sign(d) * (uWarp.z - 1.0) * uWarp.y;
+}
+// true when the z range [z0, z1] touches the window
+bool touchesWindow(float z0, float z1) {
+  return uWarp.z > 1.0 && max(z0, z1) > uWarp.x - uWarp.y && min(z0, z1) < uWarp.x + uWarp.y;
+}
+`;
+
+/** No lens: uWarp for draws outside the magnify mode. */
+export const NO_WARP: [number, number, number, number] = [0, 0, 1, 0];
 
 /* ======================================================================================
  * LIGHTING CONFIGURATION  -  edit the numbers here; reload the page to see the change.
@@ -129,9 +155,10 @@ const glsl = (x: number): string => (Number.isFinite(x) ? x : 0).toFixed(6);
 /**
  * Shared fragment code. The colour is taken from the 512-entry ramp with linear
  * interpolation between neighbouring entries, so a face shows a continuous gradient
- * (not one band per ramp entry). The normal is one per triangle (from screen-space
- * derivatives); it is never averaged or smoothed between faces, so every face of a
- * data point is a distinct flat shade.
+ * (not one band per ramp entry). By default the normal is one per triangle (from
+ * screen-space derivatives), so every face of a data point is a distinct flat shade.
+ * With "Smooth surface" on, the renderers pass a per-vertex normal averaged from the
+ * neighbouring faces instead (litColour), interpolated across each face.
  * "Uniform lighting" (uFlatLighting = 1) shows the plain colour.
  */
 export const FRAG_COMMON = `
@@ -168,16 +195,20 @@ vec4 wireColour(float coord, float fade) {
   return vec4(rampColour(coord) * ${glsl(WIREFRAME_CONFIG.brightness)}, ${glsl(WIREFRAME_CONFIG.opacity)} * fade);
 }
 
-vec4 shaded(vec3 vWorld, float vColorCoord) {
-  vec3 base = rampColour(vColorCoord);
-  if (uFlatLighting > 0.5) return vec4(base, 1.0);
-  // flat: one normal per triangle. Very zoomed in, the change of vWorld from one pixel to
-  // the next can round to exactly zero on some mobile GPUs (seen on a Mali phone), which
-  // made the normal zero/NaN and drew dark screen-vertical stripes over flat ground.
-  // A degenerate derivative falls back to the ground's normal (straight up).
+// One normal per triangle. Very zoomed in, the change of vWorld from one pixel to
+// the next can round to exactly zero on some mobile GPUs (seen on a Mali phone), which
+// made the normal zero/NaN and drew dark screen-vertical stripes over flat ground.
+// A degenerate derivative falls back to the ground's normal (straight up).
+vec3 flatNormal(vec3 vWorld) {
   vec3 c = cross(dFdx(vWorld), dFdy(vWorld));
   float c2 = dot(c, c);
-  vec3 n = (c2 > 0.0 && c2 == c2) ? c * inversesqrt(c2) : vec3(0.0, 1.0, 0.0);
+  return (c2 > 0.0 && c2 == c2) ? c * inversesqrt(c2) : vec3(0.0, 1.0, 0.0);
+}
+
+// Lit colour for a given normal (either side of the face; the side facing the viewer is used).
+vec4 litColour(vec3 vWorld, float vColorCoord, vec3 n) {
+  vec3 base = rampColour(vColorCoord);
+  if (uFlatLighting > 0.5) return vec4(base, 1.0);
   vec3 toEye = normalize(uEyePos - vWorld);
   if (dot(n, toEye) < 0.0) n = -n;                        // always the side facing the viewer
   vec3 toLight = uLightPos - vWorld;
@@ -189,5 +220,15 @@ vec4 shaded(vec3 vWorld, float vColorCoord) {
   float spec = SPECULAR * power * pow(max(cosAlpha, 1e-4), SHININESS);
   vec3 col = base * (AMBIENT + power * cosTheta) + vec3(spec);
   return vec4(min(col, vec3(1.0)), 1.0);
+}
+
+vec4 shaded(vec3 vWorld, float vColorCoord) {
+  return litColour(vWorld, vColorCoord, flatNormal(vWorld));
+}
+
+// A smooth normal from the vertex shader, or the flat one if it is unusable (zero length).
+vec3 smoothOr(vec3 vNormal, vec3 vWorld) {
+  float n2 = dot(vNormal, vNormal);
+  return (n2 > 1e-12 && n2 == n2) ? vNormal * inversesqrt(n2) : flatNormal(vWorld);
 }
 `;

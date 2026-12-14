@@ -10,7 +10,7 @@ test("stretch sliders snap back to x1 and reset on double-click", async ({ page 
   await page.goto("/?url=/fixtures/small.lcms");
   await page.waitForFunction(() => window.lcmsStats().draw > 0, undefined, { timeout: 120_000 });
   await page.click('.menu-top:has-text("View")');
-  await page.locator(".menu-popup").last().locator('.menu-row:has-text("View controls")').hover();
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("Main view")').hover();
   const row = page.locator(".menu-popup").last().locator('.menu-row:has-text("m/z stretch")');
   const input = row.locator('input[type="range"]');
   const setTo = (v: number) =>

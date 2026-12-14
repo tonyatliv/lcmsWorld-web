@@ -11,6 +11,7 @@ import { tOf } from "../render/GridRenderer.ts";
 import { drawGrid, stickHalfMz } from "../render/scene.ts";
 import type { LcmsFile } from "../format/open.ts";
 import { canvas, state, viewMeta } from "./state.ts";
+import { settings } from "../ui/settings.ts";
 
 export function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
   if (!state.file || !state.cache) return null;
@@ -21,7 +22,7 @@ export function pickSurfaceCtx(worldPerMz: number): SurfaceCtx | null {
     cache: state.cache,
     transform: makeTransform(viewMeta(), state.ui.sx, state.ui.sz),
     target: state.target,
-    ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy },
+    ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy, floor: settings().floorMain },
     stickHalfMz: stickHalfMz(state, canvas, worldPerMz),
     zeroGap: state.ui.zeroGap,
     drawList: state.lastDraw,
@@ -130,7 +131,7 @@ function resolvePick(req: PickRequest, pixels: Uint8Array): PickResult | null {
       cache: state.cache,
       transform: req.transform,
       target: req.target,
-      ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy },
+      ui: { gain: state.ui.gain, clampN: state.ui.clampN, mode: state.ui.mode, sy: state.ui.sy, floor: settings().floorMain },
       vp: req.vp,
       viewW: req.viewW,
       viewH: req.viewH,

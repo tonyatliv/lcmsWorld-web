@@ -3,8 +3,8 @@
 _Audience: users._
 
 For `.lcms` files built with MS2 spectra (`lcms build --ms2 …`), the viewer can show MS2
-spectra next to the 3D view. The menu items are **View > MS2 spectrum pane** and **View >
-Show MS2 precursors**; both are available only when the open file has MS2 data. (Code:
+spectra next to the 3D view. The menu items are **View > MS2 spectrum pane > Show MS2 spectrum
+pane** and **View > Show > MS2 precursors**; both are available only when the open file has MS2 data. (Code:
 `viewer/src/app/ms2pane.ts`, the pane widget `viewer/src/ui/spectrumPane.ts`.)
 
 ## Selecting spectra
@@ -50,8 +50,9 @@ switches between drawing them on top of each other and one merged spectrum.
 
 With identifications loaded (see [annotations](annotations.md)), a single spectrum or a
 merged spectrum is drawn with its peptide's fragment ions: peaks an ion explains are
-drawn and labelled in the ion's colour (`b` blue, `y` red, `a` green — at most 30 labels,
-most intense first, never overlapping) and peaks none explains are drawn faint; an overlay of several spectra has
+drawn and labelled in the ion's colour (`b` blue, `y` red, `a` light blue — at most 30
+labels, most intense first, never overlapping), on top of the rest, and peaks none explains
+are drawn faint grey; an overlay of several spectra has
 no labels. The line under the title names the peptide with modification masses in
 brackets, the charge, how many ions matched ("18 of 46 ions"), where the ions came from,
 and how the identification was picked for that spectrum (its spectrum ID,

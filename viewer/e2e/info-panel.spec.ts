@@ -93,13 +93,14 @@ test.describe("F3 information panel", () => {
     expect(mz).toBeLessThanOrEqual(meta.mz_max);
   });
 
-  test("View > Show information panel hides the panel and widens the canvas", async ({ page }) => {
+  test("View > Show > Information panel hides the panel and widens the canvas", async ({ page }) => {
     await page.goto("/?url=/fixtures/small.lcms");
     await waitStreamed(page);
     await expect(page.locator("#infopanel")).toBeVisible();
     const w0 = (await page.locator("#gl").boundingBox())!.width;
     await page.click('.menu-top:has-text("View")');
-    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show information panel")').click();
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show")').first().hover();
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Information panel")').click();
     await expect(page.locator("#infopanel")).toBeHidden();
     await page.waitForFunction(
       (w: number) => document.querySelector("#gl")!.getBoundingClientRect().width > w + 20,
@@ -107,7 +108,8 @@ test.describe("F3 information panel", () => {
     );
     await page.keyboard.press("Escape"); // checkbox toggles keep the menu open
     await page.click('.menu-top:has-text("View")');
-    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show information panel")').click();
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show")').first().hover();
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Information panel")').click();
     await expect(page.locator("#infopanel")).toBeVisible();
     // the setting persisted for the next reload
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lcmsworld.settings")!).showInfoPanel)).toBe(
@@ -123,7 +125,8 @@ test.describe("F3 information panel", () => {
     await expect(page.locator("#infopanel")).toBeHidden();
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lcmsworld.settings")!).showInfoPanel)).toBe(false);
     await page.click('.menu-top:has-text("View")');
-    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show information panel")').click();
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show")').first().hover();
+    await page.locator(".menu-popup").last().locator('.menu-row:has-text("Information panel")').click();
     await expect(page.locator("#infopanel")).toBeVisible();
   });
 

@@ -30,6 +30,7 @@ fn stream_bytes() -> Vec<u8> {
             type_key: String::new(),
             scan_window: None,
             ms2: None,
+            mobility: None,
         });
         if i > 0 && i % 7 == 3 {
             let half = sc.mz.len() / 2;
@@ -53,6 +54,7 @@ fn stream_bytes() -> Vec<u8> {
                     collision_energy: 30.0,
                     precursor_intensity: 1.0e6,
                 }),
+                mobility: None,
             });
         }
     }

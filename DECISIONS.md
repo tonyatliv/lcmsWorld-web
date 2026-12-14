@@ -1964,3 +1964,105 @@ user chose three changes:
   item with a named reason.
 - `ionsForAnnotation` now returns `source: "host" | "file" | "calculated"` in place of
   the `fromFile` flag.
+- Amended 2026-12-11 (user): the default ion colours take the host application's hues
+  (the host application `DefaultIonColorProvider`: b Blue, y Red, a LightBlue, unassigned LightGray),
+  softened at the user's request: b `#1d4ed8`, y `#e03131`, a `#4dabf7` with label text
+  `#1c7ed6` (LightBlue text is unreadable on the light-grey pane), other `#868e96`. In a
+  labelled spectrum unmatched peaks are the ink colour at 40 % (the host application's grey, and
+  it follows a dark background), and matched peaks are drawn last so no neighbour covers
+  them. The pane background is unchanged (it follows the 3D view's background).
+
+## 2026-12-12 — PLAN_MOBILITY I3: `lcms-tims` crate and Bruker `.d` conversion (plan 0.2 / 0.3)
+
+- **Native-only `crates/lcms-tims` crate:** all `timsrust` (`=0.6.8`) usage is isolated in
+  `crates/lcms-tims`, which only `lcms-cli` depends on. `lcms-core` and `lcms-wasm` have
+  zero dependency on `timsrust` (`cargo tree -p lcms-wasm | grep -c timsrust` = 0) and
+  continue to build unchanged for `wasm32-unknown-unknown`. `TimsSource` is `Send`, so
+  `lcms build` wraps it in `ThreadedSource::spawn` like the mzML and scan-stream readers.
+- **Summed MS1 spectra use spectrum mode `Profile`:** summing detector counts per TOF bin
+  across a frame's mobility scans leaves adjacent TOF bins across each chromatographic peak,
+  so marking summed MS1 scans `SpectrumMode::Profile` joins adjacent bins into continuous peak
+  profiles rather than isolated centroid spikes.
+- **`timsrust` default m/z and 1/K0 conversions:** `lcms-tims` uses `timsrust`'s built-in TDF
+  `mz_converter` (recovered and verified as `(intercept + slope * tof)^2` to within 1e-12
+  relative error) and `im_converter` without adding `timsrust-calibration`. On the measured
+  run (`PXD029836 / …_1418.d`), `timsrust`'s default m/z is closer to 3,000 DIA-NN-identified
+  theoretical precursor m/z values (median +8.4 ppm vs −17.9 ppm with `timsrust-calibration`),
+  while its default 1/K0 sits ~0.026 low (median −0.026 vs DIA-NN's IM, ~2.6 % of the
+  0.6–1.6 range). Keeping the single approved dependency avoids extra dependencies and keeps
+  the closer m/z; the 1/K0 offset is documented for users.
+- **`format::compress` pinned directly to `miniz_oxide` (user decision, 2026-12-12):**
+  `timsrust = "=0.6.8"` pulls in `filemanager` → `parquet 57` with default features, which
+  enables `flate2/zlib-rs` across the Cargo workspace and would switch `flate2::write::ZlibEncoder`
+  away from `miniz_oxide` in native `--workspace` / `lcms-cli` builds while `lcms-wasm` kept
+  `miniz_oxide`. Calling `miniz_oxide` directly in `format::compress` (approved in `PLAN.md`
+  Part B2) preserves bit-identical deflate payloads across native CLI, WASM, and the C2
+  baseline fixture.
+
+## 2026-12-12 — PLAN_MOBILITY I5: mobility split view defaults and shortcut (plan 0.2)
+
+- **Mobility view defaults and `i` shortcut:** the split view defaults to shown (`true`) when
+  a `.lcms` file with mobility sections is opened in standalone mode, placed on the `right`
+  at `50 %` of `#views`' width (`mobilityFrac = 0.5`, clamped to `0.15 .. 0.85`), summing `1`
+  MS1 frame and `4` mobility scans per slab with neighbour prefetch `on` (`±1` frame). Pressing
+  `i` (without modifiers and outside text inputs or flight mode) toggles `mobilityView`.
+
+## 2026-12-12 — PLAN_MOBILITY I6: mobility 3D view following the main view (plan 0.2)
+
+- **Followed frame = MS1 scan nearest `state.target.rt`:** on every render while the mobility
+  view is shown, `framesFor(scans.rt, recordOfScan, state.target.rt, settings().mobilityFrames)`
+  selects the `1`/`3`/`5`/`9` MS1 frames with mobility records centred on the main camera's
+  orbit target RT (screen centre). At most one `view` request is in flight to
+  `mobilityWorker.ts` at a time; newer changes replace a single queued slot and the previous
+  GPU buffer continues drawing until the reply lands so the view never blanks while panning.
+- **Hover read-out m/z tolerance matches drawn thin-peak shoulders:** `nearestPoint` uses
+  `mzTol = max(3 × 2·sqrt(mz)·slope, minShoulderMz)` where `minShoulderMz` is the ground
+  half-width of `THIN_PEAK_CONFIG.minShoulderPx` (`1.5` CSS px). At deep zoom `3` TOF bin
+  widths dominates; at full-frame zoom (`~1.25–2.5 Da/px`) a peak's `1.5 px` drawn shoulder is
+  wider than `3` TOF bins (`~0.013 Da`), so hovering any pixel visibly covered by a peak on
+  `#mobgl` finds it while empty background outside the shoulder clears `#mobreadout`.
+- **Secondary camera input isolation:** `attachCameraInput` gained optional `keyboard` and
+  `dragModeButton` flags (both default `true`), set `false` on `#mobgl` so window arrow/W/S
+  shortcuts drive only the main view and `#drag-mode` is not duplicated over `#mobtitle`.
+- **Lazy, signature-cached `nonBackgroundFrac` on `window.lcmsMobility()`:** `nonBackgroundFrac`
+  is exposed as an enumerable getter cached by the mobility render signature, so `waitForFunction`
+  polls checking `pending`/`scanIds` on 250k-point real timsTOF frames do not stall software
+  rendering with repeated `gl.readPixels` passes while `page.evaluate(() => window.lcmsMobility())`
+  still serializes the exact pixel fraction.
+
+## 2026-12-14 — mobility viewer options, View menu, magnify lens, converter releases (user requests, no plan)
+
+- **Smooth surface** (per window, off by default): no wireframe in that window, and normals
+  averaged between neighbouring faces: both directions on grid tiles (a connected height
+  map), along m/z only on exact peaks (each scan is its own step in time, so the faces
+  between scans stay flat). My choice: the steps are not smoothed, because they are not
+  connected faces.
+- **Noise floor** (per window, off by default): heights and colours use
+  `max(0, intensity - floor)` in the shader (`uFloor`), and the CPU height twin
+  (`pick/surface.ts`) does the same so the cursor stays on the drawn surface. Subtracting,
+  not hiding, so peaks keep their shape. Zoomed-out tiles hold each cell's largest value,
+  so the same floor removes less there (documented).
+- **m/z binning for the mobility view:** measured on the dia run, neighbouring points in one
+  mobility scan are almost never in adjacent TOF bins (frame 1600: 0.0 % of gaps are 1 bin,
+  77 % are > 50), so the joins between points are correct and the spikes are the data.
+  Summing 1/2/4/8/16/32 TOF bins (drawn at the bin centre) is the m/z counterpart of scans
+  per slab; the join distance and hover tolerance scale with the bin size.
+- **View menu** (user agreed the layout): Show, Main view, Ion mobility view, MS2 spectrum
+  pane, Both views; "View controls" removed. The mobility view has its own m/z, 1/K0 and
+  intensity stretches.
+- **Magnify lens** (`app/magnify.ts`, `WARP_FN`), the user's "accordion" idea as an
+  alternative to the split view. Choices made: the warp is piecewise linear in world z
+  (stretch M inside a window centred on the screen centre, shift beyond it); inside the
+  lens the summed tiles are hidden and each frame's slabs are laid across that frame's own
+  time interval with 1/K0 increasing with time; a frame splits into about M slabs (at least
+  2, never finer than Scans per slab) so a slab stays about one unstretched frame wide;
+  heights are normalised per frame (tallest slab = the frame's tallest summed point; the
+  user asked for heights similar to the summed peaks); a warm colour map and alternating
+  purple ground strips mark the lens data; panning along time is divided by the stretch.
+  Not yet placed through the lens: time-axis numbers and annotations (hidden while open),
+  the cursor's retention time.
+- **Converter release track** (user request): tags `lcms-v<version>`, built by
+  `scripts/make-converter-release.sh` (Windows x64 zip, static Linux x64 tarball, README,
+  LICENSE, third-party licence notices from `scripts/third_party_licenses.py`). All 259
+  third-party crates declare permissive licences. The static Linux build needs musl-gcc
+  (C code in timsrust's dependencies).

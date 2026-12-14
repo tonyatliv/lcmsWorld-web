@@ -23,6 +23,8 @@ async function waitStreamed(page: import("@playwright/test").Page): Promise<void
 
 async function toggleMenuItem(page: import("@playwright/test").Page, label: string): Promise<void> {
   await page.click('.menu-top:has-text("View")');
+  // View > Show holds the overlay toggles
+  await page.locator(".menu-popup").last().locator('.menu-row:has-text("Show")').first().hover();
   await page.locator(".menu-popup").last().locator(`.menu-row:has-text("${label}")`).click();
   await page.keyboard.press("Escape"); // checkbox toggles keep the menu open
   await page.waitForTimeout(300);
@@ -85,30 +87,30 @@ async function compositorFresh(page: import("@playwright/test").Page): Promise<b
 }
 
 test.describe("F4 grid lines + axis numbering", () => {
-  test("View > Show axis numbering hides and shows the numbers", async ({ page }) => {
+  test("View > Show > Axis numbering hides and shows the numbers", async ({ page }) => {
     await page.goto("/?url=/fixtures/small.lcms");
     await settled(page);
     // on by default
     expect(await page.locator("#axes .label-mz").count()).toBeGreaterThanOrEqual(2);
     expect(await page.locator("#axes .axis-title").count()).toBe(2);
-    await toggleMenuItem(page, "Show axis numbering");
+    await toggleMenuItem(page, "Axis numbering");
     await expect(page.locator("#axes .label-mz")).toHaveCount(0);
     await expect(page.locator("#axes .axis-title")).toHaveCount(0);
-    await toggleMenuItem(page, "Show axis numbering");
+    await toggleMenuItem(page, "Axis numbering");
     await expect.poll(() => page.locator("#axes .label-mz").count()).toBeGreaterThanOrEqual(2);
     expect(await page.locator("#axes .axis-title").count()).toBe(2);
   });
 
-  test("View > Show grid lines paints ground lines and hides them again", async ({ page }) => {
+  test("View > Show > Grid lines paints ground lines and hides them again", async ({ page }) => {
     await page.goto("/?url=/fixtures/small.lcms");
     await settled(page);
     const canvas = page.locator("#gl");
     // grid lines are on by default (D4); toggle hides them, toggle back restores
     const on = await canvas.screenshot();
-    await toggleMenuItem(page, "Show grid lines");
+    await toggleMenuItem(page, "Grid lines");
     const off = await canvas.screenshot();
     expect(Buffer.compare(on, off)).not.toBe(0);
-    await toggleMenuItem(page, "Show grid lines");
+    await toggleMenuItem(page, "Grid lines");
     const on2 = await canvas.screenshot();
     expect(Buffer.compare(on, on2)).toBe(0);
     // the setting persisted

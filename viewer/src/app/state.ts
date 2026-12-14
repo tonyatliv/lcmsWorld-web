@@ -32,11 +32,12 @@ export interface GpuResources {
   gl: WebGL2RenderingContext;
   program: WebGLProgram;
   litProgram: WebGLProgram;
-  litU: Record<"uVP" | "uRamp" | "uLightPos" | "uEyePos" | "uLightGain" | "uFlatLighting", WebGLUniformLocation | null>;
+  litU: Record<"uVP" | "uRamp" | "uLightPos" | "uEyePos" | "uLightGain" | "uFlatLighting" | "uWarp", WebGLUniformLocation | null>;
   vao: WebGLVertexArrayObject;
   vbo: WebGLBuffer;
   uVP: WebGLUniformLocation;
   uColor: WebGLUniformLocation;
+  uWarp: WebGLUniformLocation;
 }
 
 export const state = {
@@ -67,7 +68,11 @@ export const state = {
   pixelProbe: null as null | { samples: [number, number][] },
   pixelProbeResult: null as null | Uint8Array,
   minWidthOff: false, // F10 debug flag: disables the per-depth minimum width
+  /** magnify lens of the main view (shaders.ts WARP_FN; mode 1 = the summed tiles leave the
+   * window), set each frame by app/magnify.ts; M = 1 is off */
+  warp: [0, 0, 1, 0] as [number, number, number, number],
   ms2Avail: false, // V3: the open file has an M2IX with stored peaks
+  mobilityAvail: false, // PLAN_MOBILITY: the open file has MOBX/MOIM on a URL/Blob source
   ms2Sel: [] as number[], // V4: selected MS2 index rows
   // (3.11) DIA: the identification the user chose to label the shown spectrum
   // (clicked annotation label, or peptide list entry); null = no labels

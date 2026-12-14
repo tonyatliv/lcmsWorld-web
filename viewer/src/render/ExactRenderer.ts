@@ -1,12 +1,14 @@
-import { FRAG_COMMON, HEIGHT_FN, lighting, THIN_PEAK_CONFIG, WIREFRAME_CONFIG } from "./shaders.ts";
+import { FRAG_COMMON, HEIGHT_FN, lighting, NO_WARP, THIN_PEAK_CONFIG, WARP_FN, WIREFRAME_CONFIG } from "./shaders.ts";
 
 /**
  * Exact tiles as instanced pieces, revision 2 (PLAN_FIX2 E2/E3). Shared unit
  * mesh: two boxes per point - sub 0 = the right piece, sub 1 = the left piece.
  * The instance buffer holds [dummy, per-scan points + ghost?, dummy] (dummy
- * has rt0 = -1; a ghost stores -(intensity + 1)) and is bound three times: aP
- * at byte offset 0, aA at 16, aB at 32, stride 16, divisor 1. The vertex
- * shader mirrors render/exactShape.ts pieces(), revision 2.
+ * has rt0 = -1; a ghost stores -(intensity + 1)) and is bound four times: aP
+ * at byte offset 0, aA at 16, aB at 32, aC at 48, stride 16, divisor 1 (the GPU
+ * copy gets one more dummy at the end so aC stays inside the buffer). aC is only
+ * used for the "Smooth surface" normals. The vertex shader mirrors
+ * render/exactShape.ts pieces(), revision 2.
  */
 
 const VERT_SRC = `#version 300 es
@@ -15,6 +17,7 @@ in vec4 aCorner;   // (u, v, w, sub); v is the height axis; sub 0 = right piece,
 in vec4 aP;        // dmz, intensity, rt0, rt1 - the record before this one
 in vec4 aA;        // this record
 in vec4 aB;        // the record after this one
+in vec4 aC;        // the record after aB (smooth normals only)
 uniform mat4 uVP;
 uniform vec2 uOrigin;       // tile mz_min/rt_min in camera-relative world (x,z)
 uniform float uWorldPerMz;
@@ -26,10 +29,13 @@ uniform float uLine;        // 1 = wireframe pass
 uniform float uShowSmall;   // draw lines whose top is below the small-value cutoff
 uniform float uSmallCutoff; // lines are left off below this fraction of the height scale
 uniform float uMinWidthOff; // debug: 1 disables the per-depth minimum width
+uniform float uSmooth;      // 1 = "Smooth surface": output vNormal for the fragment shader
 ${HEIGHT_FN}
+${WARP_FN}
 out vec3 vWorld;
 out float vColorCoord;
 out float vFade;
+out vec3 vNormal;           // smooth normal (zero when uSmooth is off)
 
 const float SHOULDER_MAX = 0.05; // m/z; must equal SHOULDER_MAX_MZ in exactShape.ts
 
@@ -39,11 +45,58 @@ void hide() {
   vColorCoord = 0.0;
 }
 
+// ---- "Smooth surface" normals --------------------------------------------------------
+// Each scan's top surface is a profile along m/z (flat along time), so a vertex normal is
+// the average of the normals of the profile segments either side of its point. A segment
+// is a step (d m/z, d height t). Neighbours in another tile are unknown here: that side
+// is left out of the average. Faces across scans are not connected, so the steps between
+// scans keep their flat shading (fragment shader).
+float recIntensity(vec4 r) { return r.y < 0.0 ? -r.y - 1.0 : r.y; } // a ghost stores -(intensity + 1)
+bool sameScan(vec4 a, vec4 b) { return b.z >= 0.0 && b.z == a.z && b.w == a.w; }
+bool joinedGap(float gap) { return uZeroGap <= 0.0 || gap <= uZeroGap; }
+
+// step from point X to its right neighbour Y (or down X's right shoulder if not joined)
+vec2 stepRight(vec4 X, vec4 Y, bool hasY) {
+  float tX = heightT(recIntensity(X));
+  float gap = Y.x - X.x;
+  if (hasY && joinedGap(gap)) return vec2(gap, heightT(recIntensity(Y)) - tX);
+  return vec2(hasY ? min(gap * 0.5, SHOULDER_MAX) : SHOULDER_MAX, -tX);
+}
+
+// step from X's left neighbour W to X (or up X's left shoulder if not joined)
+vec2 stepLeft(vec4 W, vec4 X, bool hasW) {
+  float tX = heightT(recIntensity(X));
+  float gap = X.x - W.x;
+  if (hasW && joinedGap(gap)) return vec2(gap, tX - heightT(recIntensity(W)));
+  return vec2(hasW ? min(gap * 0.5, SHOULDER_MAX) : SHOULDER_MAX, tX);
+}
+
+// world-space normal (x, y) of a step; points upwards
+vec2 stepNormal(vec2 st) {
+  vec2 d = vec2(st.x * uWorldPerMz, st.y * uHEIGHT * uSy);
+  float l2 = dot(d, d);
+  return l2 > 0.0 ? vec2(-d.y, d.x) * inversesqrt(l2) : vec2(0.0, 1.0);
+}
+
+// average of the known sides' normals, as a 3D normal (no time component)
+vec3 vertexNormal(bool leftKnown, vec2 left, bool rightKnown, vec2 right) {
+  vec2 n = vec2(0.0);
+  if (leftKnown) n += stepNormal(left);
+  if (rightKnown) n += stepNormal(right);
+  return vec3(n, 0.0);
+}
+
 // Mirrors render/exactShape.ts pieces(). Keep the two in step.
 void main() {
   vFade = 0.0;
   // dummy records have rt0 < 0; ghost records have intensity < 0. Neither is drawn as a point.
   if (aA.z < 0.0 || aA.y < 0.0) { hide(); return; }
+  // magnify lens (WARP_FN): the summed tiles leave the window to the slabs, and the slabs
+  // stay inside it
+  if (uWarp.w > 0.5) {
+    bool touches = touchesWindow(uOrigin.y + aA.z * uWorldPerSec, uOrigin.y + aA.w * uWorldPerSec);
+    if ((uWarp.w < 1.5 && touches) || (uWarp.w > 1.5 && !touches)) { hide(); return; }
+  }
   // B: next record of the same scan (a real point or the scan's ghost)
   bool hasB = aB.z >= 0.0 && aB.z == aA.z && aB.w == aA.w;
   // P: previous real point of the same scan
@@ -53,6 +106,29 @@ void main() {
   bool joinB = hasB && (uZeroGap <= 0.0 || gapB <= uZeroGap);
   bool joinP = hasP && (uZeroGap <= 0.0 || gapP <= uZeroGap);
   float tA = heightT(aA.y);
+
+  // smooth normals at the piece's two ends (u = 0 and u = 1); see vertexNormal
+  vNormal = vec3(0.0);
+  if (uSmooth > 0.5) {
+    bool leftOfAKnown = hasP || uHasGhosts < 0.5; // no P and ghosts: P is in the next tile
+    vec2 leftOfA = stepLeft(aP, aA, hasP);
+    vec2 rightOfA = stepRight(aA, aB, hasB);
+    vec3 nA = vertexNormal(leftOfAKnown, leftOfA, true, rightOfA);
+    vec3 nEnd;
+    if (aCorner.w < 0.5 && joinB) {
+      // right piece A..B: B's own right side needs C (unknown when B is a ghost)
+      bool bIsGhost = aB.y < 0.0;
+      vec2 rightOfB = stepRight(aB, aC, sameScan(aB, aC));
+      nEnd = vertexNormal(true, rightOfA, !bIsGhost, rightOfB);
+    } else if (aCorner.w < 0.5) {
+      nEnd = vertexNormal(false, vec2(0.0), true, rightOfA); // foot of the right shoulder
+    } else {
+      nEnd = vertexNormal(true, leftOfA, false, vec2(0.0));  // foot of the left shoulder
+    }
+    // right piece: u = 0 at A, u = 1 at its end; left piece: u = 0 at its foot, u = 1 at A
+    if (aCorner.w < 0.5) vNormal = aCorner.x < 0.5 ? nA : nEnd;
+    else vNormal = aCorner.x < 0.5 ? nEnd : nA;
+  }
 
   float mz0;
   float mz1;
@@ -103,7 +179,7 @@ void main() {
   float t = mix(h0, h1, aCorner.x);
   float y = aCorner.y * t * uHEIGHT * uSy;
   float x = uOrigin.x + mzPos * uWorldPerMz;
-  float z = uOrigin.y + mix(aA.z, aA.w, aCorner.z) * uWorldPerSec;
+  float z = warpZ(uOrigin.y + mix(aA.z, aA.w, aCorner.z) * uWorldPerSec);
   vec3 world = vec3(x, y, z);
   gl_Position = uVP * vec4(world, 1.0);
   // Wireframe lines lie exactly in the faces they outline. They are drawn at their true
@@ -123,16 +199,21 @@ precision highp float;
 in vec3 vWorld;
 in float vColorCoord;
 in float vFade;
+in vec3 vNormal;
 out vec4 outColor;
 ${FRAG_COMMON}
 uniform float uMixBlack; // unused (kept so the uniform list is unchanged)
 uniform float uUseFade;  // 1 for the wireframe pass
+uniform float uSmooth;   // 1 = "Smooth surface"
 void main() {
   // wireframe pass: as in the C++ original the lines are not lit; they are a dark
   // version of the surface colour (see WIREFRAME_CONFIG in shaders.ts)
   if (uPickDepth > 0.5) { outColor = packDepth24(gl_FragCoord.z); return; }
   if (uUseFade > 0.5) { outColor = wireColour(vColorCoord, vFade); return; }
-  outColor = shaded(vWorld, vColorCoord);
+  vec3 nFlat = flatNormal(vWorld);
+  // faces facing along time are the steps between scans: not connected, so kept flat
+  if (uSmooth > 0.5 && abs(nFlat.z) < 0.5) outColor = litColour(vWorld, vColorCoord, smoothOr(vNormal, vWorld));
+  else outColor = litColour(vWorld, vColorCoord, nFlat);
 }
 `;
 
@@ -217,7 +298,7 @@ export class ExactRenderer {
       "uVP", "uOrigin", "uWorldPerMz", "uWorldPerSec", "uZeroGap",
       "uHasGhosts", "uPxScale", "uGain", "uClampN", "uTClampN", "uMode", "uIntensityMax",
       "uSy", "uHEIGHT", "uRamp", "uLightPos", "uEyePos", "uLightGain", "uFlatLighting", "uPickDepth", "uLine", "uShowSmall",
-      "uSmallCutoff", "uMixBlack", "uUseFade", "uMinWidthOff",
+      "uSmallCutoff", "uMixBlack", "uUseFade", "uMinWidthOff", "uSmooth", "uFloor", "uWarp",
     ]) {
       this.u[name] = gl.getUniformLocation(this.program, name);
     }
@@ -241,7 +322,11 @@ export class ExactRenderer {
     const gl = this.gl;
     const vbo = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, instances, gl.STATIC_DRAW);
+    // one extra dummy record (rt0 = rt1 = -1) after the data, so that aC (offset 48)
+    // of the last instance still reads inside the buffer
+    gl.bufferData(gl.ARRAY_BUFFER, instances.byteLength + 16, gl.STATIC_DRAW);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, instances);
+    gl.bufferSubData(gl.ARRAY_BUFFER, instances.byteLength, new Float32Array([0, 0, -1, -1]));
     const bind = (program: WebGLProgram, ibo: WebGLBuffer): WebGLVertexArrayObject => {
       const vao = gl.createVertexArray()!;
       gl.bindVertexArray(vao);
@@ -254,7 +339,8 @@ export class ExactRenderer {
       const locP = gl.getAttribLocation(program, "aP");
       const locA2 = gl.getAttribLocation(program, "aA");
       const locB2 = gl.getAttribLocation(program, "aB");
-      for (const [loc, byteOff] of [[locP, 0], [locA2, 16], [locB2, 32]] as const) {
+      const locC2 = gl.getAttribLocation(program, "aC");
+      for (const [loc, byteOff] of [[locP, 0], [locA2, 16], [locB2, 32], [locC2, 48]] as const) {
         gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 16, byteOff);
         gl.vertexAttribDivisor(loc, 1);
@@ -292,6 +378,9 @@ export class ExactRenderer {
       flatLighting: boolean;
       smallCutoff: number;
       pickDepth?: boolean;
+      smooth?: boolean;
+      floor?: number;
+      warp?: [number, number, number, number];
     },
     rampTex: WebGLTexture,
     height: number,
@@ -323,6 +412,9 @@ export class ExactRenderer {
       flatLighting: boolean;
       smallCutoff: number;
       pickDepth?: boolean;
+      smooth?: boolean;
+      floor?: number;
+      warp?: [number, number, number, number];
     },
     rampTex: WebGLTexture,
     height: number,
@@ -350,7 +442,7 @@ export class ExactRenderer {
     worldPerMz: number,
     worldPerSec: number,
     opts: { zeroGap: number; hasGhosts: boolean; pxScale: number; minWidthOff?: boolean },
-    ui: { gain: number; clampN: number; mode: number; intensityMax: number; sy: number; flatLighting: boolean; smallCutoff: number; pickDepth?: boolean },
+    ui: { gain: number; clampN: number; mode: number; intensityMax: number; sy: number; flatLighting: boolean; smallCutoff: number; pickDepth?: boolean; smooth?: boolean; floor?: number; warp?: [number, number, number, number] },
     rampTex: WebGLTexture,
     height: number,
     line: number,
@@ -388,6 +480,10 @@ export class ExactRenderer {
     gl.uniform1f(u.uLightGain, lighting.gain);
     gl.uniform1f(u.uFlatLighting, ui.flatLighting ? 1 : 0);
     gl.uniform1f(u.uPickDepth, ui.pickDepth ? 1 : 0);
+    gl.uniform1f(u.uSmooth, ui.smooth ? 1 : 0);
+    gl.uniform1f(u.uFloor, ui.floor ?? 0);
+    const w = ui.warp ?? NO_WARP;
+    gl.uniform4f(u.uWarp, w[0], w[1], w[2], w[3]);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, rampTex);
     gl.uniform1i(u.uRamp, 2);

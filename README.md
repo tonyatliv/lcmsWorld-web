@@ -32,11 +32,22 @@ For the server, build one static Linux executable that runs on any 64-bit Linux
 without installing anything:
 
 ```bash
+sudo apt-get install -y musl-tools    # musl-gcc, for the C code in the timsTOF reader
 rustup target add x86_64-unknown-linux-musl
-cargo build --release -p lcms-cli --target x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p lcms-cli --target x86_64-unknown-linux-musl
 ```
 
 The result is `target/x86_64-unknown-linux-musl/release/lcms`.
+
+### Converter releases
+
+The `lcms` converter has its own release track, tagged `lcms-v<version>` (the viewer's
+releases are tagged `v<version>`). `bash scripts/make-converter-release.sh <version>`
+builds `release/lcms-converter-<version>-windows-x64.zip` and `-linux-x64.tar.gz`, each with
+the binary, a README (`docs/release/converter-README.md`), the licence and the third-party
+licence notices (`scripts/third_party_licenses.py`). Run it in the public repository, from
+the commit to be tagged: the packages name that commit. One-off set-up:
+`bash scripts/install-release-tools.sh`.
 
 ### Viewer
 
